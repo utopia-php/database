@@ -4,6 +4,7 @@ namespace Utopia\Database\Builder;
 
 use Utopia\Database\Database;
 use Utopia\Database\Exception\Query as QueryException;
+use Utopia\Database\Storage;
 use Utopia\Database\Validator\ObjectPath;
 use Utopia\Query\Builder\PostgreSQL as Base;
 use Utopia\Query\Builder\SpatialDistanceFilter;
@@ -15,9 +16,14 @@ use Utopia\Query\Schema\ColumnType;
  * The PostgreSQL builder, which also compiles filters on their own, prepares search terms and matches containsAll() as
  * 7.x did, writes a filter on a path into an object attribute only when every key of the path is a plain key, and lets
  * a distanceLessThan() filter use the spatial index.
+ *
+ * The `_uid` unique index, and the `_perms` unique index outside shared tables, are built in the non-deterministic
+ * utf8_ci_ai collation. PostgreSQL only uses an index for a comparison in the index's collation, so equality on those
+ * columns compares in it.
  */
 class Postgres extends Base implements Filtering, Scoping
 {
+    use CollatesDocumentIds;
     use CompilesFilters;
     use MatchesContainsAllPatterns;
     use PreparesSearchTerms;
@@ -26,6 +32,15 @@ class Postgres extends Base implements Filtering, Scoping
     private const float METERS_PER_LATITUDE_DEGREE = 110574;
 
     private const float METERS_PER_EQUATORIAL_LONGITUDE_DEGREE = 111319;
+
+    public const string COLLATION = 'utf8_ci_ai';
+
+    /**
+     * @param  bool  $sharedTables  Whether the `_perms` unique index is the shared-tables one, built without the collation
+     */
+    public function __construct(private readonly bool $sharedTables = false)
+    {
+    }
 
     /**
      * @throws QueryException On a builder that read a collection, whose tenant scope does not reach the second table
@@ -145,5 +160,23 @@ class Postgres extends Base implements Filtering, Scoping
         }
 
         return [$longitudeDegrees, $latitudeDegrees];
+    }
+
+    #[\Override]
+    private function isCollated(string $column): bool
+    {
+        $name = $this->columnName($column);
+
+        return $name === Storage::UID || ($name === Storage::PERMISSIONS_DOCUMENT && ! $this->sharedTables);
+    }
+
+    /**
+     * Only a join between two id columns: a plain column such as a relationship key has an index in the default
+     * collation, which a collated comparison could not use.
+     */
+    #[\Override]
+    private function collatesJoin(string $left, string $right): bool
+    {
+        return $this->isCollated($left) && $this->isCollated($right);
     }
 }

@@ -1807,7 +1807,13 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
     #[\Override]
     protected function dialectBuilder(): SQLBuilder&Scoping
     {
-        return new PostgresBuilder();
+        return new PostgresBuilder($this->sharedTables);
+    }
+
+    #[\Override]
+    protected function collateDocumentId(string $column): string
+    {
+        return $column.' COLLATE '.PostgresBuilder::COLLATION;
     }
 
     #[\Override]

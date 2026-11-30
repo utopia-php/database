@@ -216,6 +216,24 @@ class Database
     protected static bool $defaultFiltersRegistered = false;
 
     /**
+     * The filter signatures last built and the inputs they were built from, kept because cache keys need them on
+     * every read. An input that has not changed is the same array, which compares in constant time.
+     *
+     * @var array{filters: array<string, mixed>, codecs: array<string, string>, exclusions: array<string, bool>, signatures: array<string, string>}|null
+     */
+    private static ?array $filterSignatures = null;
+
+    /**
+     * Document cache key hashes under the filter signatures last built, by whether filters apply, the relationships
+     * flag and the sorted selects.
+     *
+     * @var array<string, string>
+     */
+    private static array $documentKeyHashes = [];
+
+    private const int DOCUMENT_KEY_HASHES_LIMIT = 1024;
+
+    /**
      * @var array<int, list<Attribute>>
      */
     private static array $internalAttributes = [];
@@ -2785,12 +2803,27 @@ class Database
             $sortedSelects = $selects;
             \sort($sortedSelects);
 
-            $payload = \json_encode([
-                'selects' => $sortedSelects,
-                'relationships' => $collectionId !== self::METADATA && ($this->relationshipHook?->isEnabled() ?? false),
-                'filters' => $this->getActiveFilterSignatures(),
-            ]) ?: '';
-            $documentHashKey = $documentKey . ':' . \md5($payload);
+            $relationships = $collectionId !== self::METADATA && ($this->relationshipHook?->isEnabled() ?? false);
+            $filters = $this->getActiveFilterSignatures();
+            $memoKey = ($filters === [] ? '-' : '+')
+                .($relationships ? '1' : '0')
+                .($sortedSelects === [] ? '' : (\json_encode($sortedSelects) ?: "\0"));
+
+            $hash = self::$documentKeyHashes[$memoKey] ?? null;
+            if ($hash === null) {
+                $payload = \json_encode([
+                    'selects' => $sortedSelects,
+                    'relationships' => $relationships,
+                    'filters' => $filters,
+                ]) ?: '';
+                $hash = \md5($payload);
+
+                if (\count(self::$documentKeyHashes) >= self::DOCUMENT_KEY_HASHES_LIMIT) {
+                    self::$documentKeyHashes = [];
+                }
+                self::$documentKeyHashes[$memoKey] = $hash;
+            }
+            $documentHashKey = $documentKey . ':' . $hash;
         }
 
         return [
@@ -2947,14 +2980,37 @@ class Database
             return [];
         }
 
+        $codecs = $this->codecs?->signatures() ?? [];
+        $exclusions = $this->filterExclusions()->get() ?? [];
+
+        $built = self::$filterSignatures;
+        if (
+            $built !== null
+            && $built['filters'] === self::$filters
+            && $built['codecs'] === $codecs
+            && $built['exclusions'] === $exclusions
+        ) {
+            return $built['signatures'];
+        }
+
         $signatures = [];
 
         foreach (self::$filters as $name => $callbacks) {
             $signatures[$name] = $callbacks['signature'];
         }
 
-        $signatures = \array_diff_key(($this->codecs?->signatures() ?? []) + $signatures, $this->filterExclusions()->get() ?? []);
+        $signatures = \array_diff_key($codecs + $signatures, $exclusions);
         \ksort($signatures);
+
+        if ($built === null || $built['signatures'] !== $signatures) {
+            self::$documentKeyHashes = [];
+        }
+        self::$filterSignatures = [
+            'filters' => self::$filters,
+            'codecs' => $codecs,
+            'exclusions' => $exclusions,
+            'signatures' => $signatures,
+        ];
 
         return $signatures;
     }

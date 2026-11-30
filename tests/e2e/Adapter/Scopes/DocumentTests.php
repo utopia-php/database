@@ -5979,6 +5979,7 @@ trait DocumentTests
             ],
         ]);
         $database->upsertDocuments($collection, [$document]);
+        $updatedAt = $auth->skip(fn () => $database->getDocument($collection, 'private'))->getUpdatedAt();
 
         try {
             $auth->cleanRoles();
@@ -5997,6 +5998,8 @@ trait DocumentTests
                 } catch (AuthorizationException) {
                 }
             }
+
+            $this->assertSame($updatedAt, $auth->skip(fn () => $database->getDocument($collection, 'private'))->getUpdatedAt(), 'A refused upsert must not touch the document');
 
             $auth->cleanRoles();
             $auth->addRole(Role::any()->toString());

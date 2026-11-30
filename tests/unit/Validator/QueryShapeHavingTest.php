@@ -34,6 +34,8 @@ class QueryShapeHavingTest extends TestCase
             'maximum compared as its attribute' => [[Query::max('name', 'last'), Query::groupBy(['price']), Query::having([Query::greaterThan('last', 'm')])]],
             'grouped attribute' => [[Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::equal('name', ['a', 'b'])])]],
             'grouped attributes in a logical group' => [[Query::sum('price', 'total'), Query::groupBy(['name', 'price']), Query::having([Query::or([Query::equal('name', ['a']), Query::greaterThan('price', 5)])])]],
+            'aliases in a logical group' => [[Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::or([Query::greaterThan('total', 10), Query::lessThan('total', 1)])])]],
+            'aliases and grouped attributes in nested logical groups' => [[Query::count('*', 'rows'), Query::max('name', 'last'), Query::groupBy(['name']), Query::having([Query::or([Query::greaterThan('rows', 2), Query::and([Query::equal('name', ['a']), Query::lessThan('last', 'm')])])])]],
             'several conditions' => [[Query::count('*', 'rows'), Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::greaterThanEqual('rows', 2), Query::lessThan('total', 500)])]],
             'grouped attribute of a join' => [[Query::leftJoin('orders', 'ord', [Query::on('$id', 'customer')]), Query::count('*', 'rows'), Query::groupBy(['ord.status']), Query::having([Query::equal('ord.status', ['paid'])])]],
         ];
@@ -104,9 +106,21 @@ class QueryShapeHavingTest extends TestCase
                 [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::startsWith('total', '1')])],
                 'Aggregate alias "total" cannot be compared with startsWith',
             ],
-            'alias inside a logical group' => [
-                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::or([Query::greaterThan('total', 10), Query::lessThan('total', 1)])])],
-                'Aggregate alias "total" can only be compared at the top level of having',
+            'alias inside a logical group compared with text' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::or([Query::greaterThan('total', 10), Query::lessThan('total', 'abc')])])],
+                'Query value is invalid for aggregate alias "total"',
+            ],
+            'logical group with one condition' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::or([Query::greaterThan('total', 10)])])],
+                'Or queries require at least two queries',
+            ],
+            'logical group of a value that is not a query' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([new Query(Method::And, '', ['total', Query::greaterThan('total', 10)])])],
+                'And queries can only contain filter queries',
+            ],
+            'alias inside a logical group with an operator an aggregate cannot take' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::and([Query::equal('name', ['x']), Query::startsWith('total', '1')])])],
+                'Aggregate alias "total" cannot be compared with startsWith',
             ],
             'alias comparison with too many values' => [
                 [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([new Query(Method::GreaterThan, 'total', [1, 2])])],

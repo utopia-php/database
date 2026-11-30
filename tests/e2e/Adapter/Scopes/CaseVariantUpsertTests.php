@@ -41,17 +41,23 @@ trait CaseVariantUpsertTests
             $auth->addRole(Role::any()->toString());
             $auth->addRole(Role::user('intruder')->toString());
 
-            try {
-                $database->upsertDocuments('caseVariantUpsert', [new Document([
-                    '$id' => 'ABC',
-                    '$permissions' => [
-                        Permission::read(Role::user('intruder')),
-                        Permission::update(Role::user('intruder')),
-                    ],
-                    'name' => 'overwritten',
-                ])]);
-                $this->fail('A case-variant upsert must be authorized as an update of the stored document');
-            } catch (AuthorizationException) {
+            $variant = new Document([
+                '$id' => 'ABC',
+                '$permissions' => [
+                    Permission::read(Role::user('intruder')),
+                    Permission::update(Role::user('intruder')),
+                ],
+                'name' => 'overwritten',
+            ]);
+            // An unchanged copy of the stored document, requested by its exact id, must not hide the variant
+            $unchanged = new Document(['$id' => 'abc', 'name' => 'original']);
+
+            foreach ([[$unchanged, $variant], [$variant]] as $batch) {
+                try {
+                    $database->upsertDocuments('caseVariantUpsert', $batch);
+                    $this->fail('A case-variant upsert must be authorized as an update of the stored document');
+                } catch (AuthorizationException) {
+                }
             }
 
             $auth->cleanRoles();

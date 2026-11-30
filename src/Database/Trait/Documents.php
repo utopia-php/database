@@ -2741,27 +2741,29 @@ trait Documents
 
         // The engine compares ids in its own collation, which can ignore case and accents: a request for
         // `ABC` then finds the stored `abc`, keyed under the stored spelling. The request would miss it,
-        // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. So, only when
-        // the read returned a row no request named exactly, look each missed id up on its own.
-        $requested = [];
-        foreach ($documents as $document) {
-            if ($document->getId() !== '') {
-                $requested[$this->upsertKey($document)] = true;
-            }
-        }
-        if (\array_diff_key($existing, $requested) === []) {
-            return $existing;
-        }
-
-        foreach ($documents as $document) {
-            $key = $this->upsertKey($document);
-            if ($document->getId() === '' || isset($existing[$key])) {
-                continue;
+        // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
+        // was also requested exactly does not matter, so read the missed ids again on their own: any row
+        // that comes back is a variant of one of them, and only then is each missed id looked up alone.
+        foreach ($batches as $batch) {
+            $missed = [];
+            foreach (\array_unique($batch['ids']) as $id) {
+                $key = $perTenant ? $batch['tenant'].':'.$id : $id;
+                if (! isset($existing[$key])) {
+                    $missed[$key] = $id;
+                }
             }
 
-            $stored = $find([$document->getId()], $perTenant ? $document->getTenant() : null)[0] ?? null;
-            if ($stored instanceof Document) {
-                $existing[$key] = $stored;
+            foreach (\array_chunk($missed, \max(1, $this->maxQueryValues), true) as $chunk) {
+                if ($find(\array_values($chunk), $batch['tenant']) === []) {
+                    continue;
+                }
+
+                foreach ($chunk as $key => $id) {
+                    $stored = $find([$id], $batch['tenant'])[0] ?? null;
+                    if ($stored instanceof Document) {
+                        $existing[$key] = $stored;
+                    }
+                }
             }
         }
 

@@ -9,6 +9,7 @@ use Utopia\Database\Capability;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception\Authorization as AuthorizationException;
 use Utopia\Database\Exception\Restricted as RestrictedException;
 use Utopia\Database\Exception\Structure;
 use Utopia\Database\Id;
@@ -2804,5 +2805,64 @@ trait OneToManyTests
 
         $database->deleteCollection($parentCollection);
         $database->deleteCollection($childCollection);
+    }
+
+    public function testUnlinkingAOneToManyDocumentNeedsUpdatePermission(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! ($database->getAdapter()->hasFeature(Feature\Relationships::class))) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $parents = Id::unique();
+        $children = Id::unique();
+        $database->createCollection(Collection::create(id: $parents, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ]));
+        $database->createCollection(Collection::create(id: $children, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: true));
+        $database->createRelationship($parents, Relationship::oneToMany(relatedCollection: $children, key: 'children', twoWay: true, twoWayKey: 'parent', onDelete: RelationshipDeleteAction::SetNull));
+
+        $database->createDocument($children, new Document([
+            '$id' => 'locked',
+            '$permissions' => [Permission::read(Role::any()), Permission::update(Role::user('childOwner'))],
+        ]));
+        $database->getAuthorization()->skip(fn () => $database->createDocument($parents, new Document(['$id' => 'parent1', 'children' => ['locked']])));
+
+        $authorization = $database->getAuthorization();
+        $roles = $authorization->getRoles();
+        $authorization->cleanRoles();
+        $authorization->addRole(Role::any()->toString());
+
+        try {
+            // Unlinking writes the child's own parent key, so it needs the same update permission as linking it
+            try {
+                $database->updateDocument($parents, 'parent1', new Document(['children' => []]));
+                $this->fail('Unlinking a one-to-many document the caller cannot update must be refused');
+            } catch (AuthorizationException) {
+            }
+            $this->assertSame('parent1', $database->getDocument($children, 'locked')->getAttribute('parent')?->getId());
+
+            $authorization->addRole(Role::user('childOwner')->toString());
+
+            $database->updateDocument($parents, 'parent1', new Document(['children' => []]));
+            $this->assertNull($database->getDocument($children, 'locked')->getAttribute('parent'));
+        } finally {
+            $authorization->cleanRoles();
+            foreach ($roles as $role) {
+                $authorization->addRole($role);
+            }
+
+            $database->deleteCollection($parents);
+            $database->deleteCollection($children);
+        }
     }
 }

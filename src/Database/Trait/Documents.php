@@ -2721,6 +2721,10 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
+        /**
+         * @param  array<string>  $ids
+         * @return array<Document>
+         */
         $find = function (array $ids, int|string|null $tenant) use ($collection, $perTenant): array {
             $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
                 Query::equal(Document::ID, $ids),
@@ -2731,10 +2735,12 @@ trait Documents
         };
 
         $existing = [];
-        foreach ($batches as $batch) {
+        $found = [];
+        foreach ($batches as $batchKey => $batch) {
             foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
                 foreach ($find($chunk, $batch['tenant']) as $document) {
                     $existing[$this->upsertKey($document)] = $document;
+                    $found[$batchKey] = true;
                 }
             }
         }
@@ -2744,7 +2750,12 @@ trait Documents
         // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
         // was also requested exactly does not matter, so read the missed ids again on their own: any row
         // that comes back is a variant of one of them, and only then is each missed id looked up alone.
-        foreach ($batches as $batch) {
+        // A variant is among the rows the batch already read, so a batch that read none has no variant.
+        foreach ($batches as $batchKey => $batch) {
+            if (! isset($found[$batchKey])) {
+                continue;
+            }
+
             $missed = [];
             foreach (\array_unique($batch['ids']) as $id) {
                 $key = $perTenant ? $batch['tenant'].':'.$id : $id;

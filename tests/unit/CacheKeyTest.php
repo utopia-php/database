@@ -172,10 +172,8 @@ class CacheKeyTest extends TestCase
      */
     private function expectedHashKey(Database $db, array $selects, array $exclusions = []): string
     {
-        /** @var array<string, array{signature: string}> $filters */
-        $filters = (new \ReflectionProperty(Database::class, 'filters'))->getValue();
         $signatures = [];
-        foreach ($filters as $name => $callbacks) {
+        foreach (FilterRegistry::filters() as $name => $callbacks) {
             $signatures[$name] = $callbacks['signature'];
         }
         $signatures = \array_diff_key($db->getFilters()->signatures() + $signatures, $exclusions);
@@ -207,12 +205,20 @@ class CacheKeyTest extends TestCase
     {
         $db = $this->createDatabase();
         $before = $this->getHashKey($db);
+        $filters = FilterRegistry::filters();
+        $defaultsRegistered = FilterRegistry::defaultsRegistered();
 
-        Database::addFilter('cacheKeyLateFilter'.\uniqid(), static fn (mixed $value): mixed => $value, static fn (mixed $value): mixed => $value);
+        try {
+            Database::addFilter('cacheKeyLateFilter', static fn (mixed $value): mixed => $value, static fn (mixed $value): mixed => $value);
 
-        $after = $this->getHashKey($db);
-        $this->assertNotSame($before, $after);
-        $this->assertSame($this->expectedHashKey($db, []), $after);
+            $after = $this->getHashKey($db);
+            $this->assertNotSame($before, $after);
+            $this->assertSame($this->expectedHashKey($db, []), $after);
+        } finally {
+            FilterRegistry::restore($filters, $defaultsRegistered);
+        }
+
+        $this->assertSame($before, $this->getHashKey($db));
     }
 
     public function testCodecRegisteredOnASharedRegistryAfterAKeyWasBuiltChangesTheKey(): void

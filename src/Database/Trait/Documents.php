@@ -2721,11 +2721,8 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
-        /**
-         * @param  array<string>  $ids
-         * @return array<Document>
-         */
         $find = function (array $ids, int|string|null $tenant) use ($collection, $perTenant): array {
+            /** @var list<string> $ids */
             $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
                 Query::equal(Document::ID, $ids),
                 Query::limit($this->maxQueryValues),

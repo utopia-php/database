@@ -2843,6 +2843,13 @@ trait OneToManyTests
         $authorization->addRole(Role::any()->toString());
 
         try {
+            // The pre-check must refuse what updateDocument() refuses
+            try {
+                $database->authorizeUpdate($parents, $database->getDocument($parents, 'parent1'), new Document(['children' => []]));
+                $this->fail('authorizeUpdate() must refuse unlinking a one-to-many document the caller cannot update');
+            } catch (AuthorizationException) {
+            }
+
             // Unlinking writes the child's own parent key, so it needs the same update permission as linking it
             try {
                 $database->updateDocument($parents, 'parent1', new Document(['children' => []]));
@@ -2855,6 +2862,7 @@ trait OneToManyTests
 
             $authorization->addRole(Role::user('childOwner')->toString());
 
+            $database->authorizeUpdate($parents, $database->getDocument($parents, 'parent1'), new Document(['children' => []]));
             $database->updateDocument($parents, 'parent1', new Document(['children' => []]));
             $this->assertNull($database->getDocument($children, 'locked')->getAttribute('parent'));
         } finally {

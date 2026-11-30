@@ -3639,14 +3639,29 @@ class Relationships implements Attachable, Hook
                 $value = $value->isArrayOperation() ? $this->applyRelationshipOperator($value, $linked) : [];
             }
 
+            $kept = [];
             foreach (self::relatedValues($value) as $related) {
                 if (\is_string($related)) {
+                    $kept[] = $related;
                     $this->authorizeLinkById($relatedCollection, $related, $linked, $writes, $resolve);
 
                     continue;
                 }
 
+                $kept[] = $related->getId();
                 $this->authorizeRelatedDocument($collection, $relatedCollection, $related, $linked, $writes, $writeStack, $resolve);
+            }
+
+            // Unlinking a one-to-many child writes the child's own key, so it needs what the write's authorizeUnlink() checks
+            $operator = $document->getAttribute($key);
+            if ($writes && ! ($operator instanceof Operator && ! $operator->isArrayOperation()) && ($relationship->type === RelationshipType::OneToMany || $relationship->type === RelationshipType::ManyToOne)) {
+                foreach (\array_diff($linked, $kept) as $removed) {
+                    $staged = $resolve === null ? null : $resolve($relatedCollection->getId(), $removed);
+                    $stored = $staged ?? $this->database->getAuthorization()->skip(fn () => $this->database->skipRelationships(fn () => $this->database->skipQueryHooks(fn () => $this->database->getDocument($relatedCollection->getId(), $removed))));
+                    if (! $stored->isEmpty()) {
+                        $this->authorizeLink($relatedCollection, $stored);
+                    }
+                }
             }
         }
     }

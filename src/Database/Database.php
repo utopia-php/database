@@ -216,24 +216,6 @@ class Database
     protected static bool $defaultFiltersRegistered = false;
 
     /**
-     * The filter signatures last built and the inputs they were built from, kept because cache keys need them on
-     * every read. An input that has not changed is the same array, which compares in constant time.
-     *
-     * @var array{filters: array<string, mixed>, codecs: array<string, string>, exclusions: array<string, bool>, signatures: array<string, string>}|null
-     */
-    private static ?array $filterSignatures = null;
-
-    /**
-     * Document cache key hashes under the filter signatures last built, by whether filters apply, the relationships
-     * flag and the sorted selects.
-     *
-     * @var array<string, string>
-     */
-    private static array $documentKeyHashes = [];
-
-    private const int DOCUMENT_KEY_HASHES_LIMIT = 1024;
-
-    /**
      * @var array<int, list<Attribute>>
      */
     private static array $internalAttributes = [];
@@ -2970,6 +2952,24 @@ class Database
         return $this->adapter->getDatabase().'::'.$this->adapter->getNamespace()
             .'::'.$tenantKey.'::'.$collection;
     }
+
+    /**
+     * The filter signatures last built and the inputs they were built from, kept because cache keys need them on
+     * every read. An input that has not changed is the same array, which compares in constant time.
+     *
+     * @var array{filters: array<string, mixed>, codecs: array<string, string>, exclusions: array<string, bool>, signatures: array<string, string>}|null
+     */
+    private static ?array $filterSignatures = null;
+
+    /**
+     * Document cache key hashes under the filter signatures last built, by whether filters apply, the relationships
+     * flag and the sorted selects.
+     *
+     * @var array<string, string>
+     */
+    private static array $documentKeyHashes = [];
+
+    private const int DOCUMENT_KEY_HASHES_LIMIT = 1024;
 
     /**
      * @return array<string, string>

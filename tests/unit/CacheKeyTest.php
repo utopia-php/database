@@ -166,9 +166,13 @@ class CacheKeyTest extends TestCase
     /**
      * The digest other readers of the cache (such as the Rust port) rebuild: md5 of the JSON of the sorted
      * selects, the relationships flag and the active filter signatures sorted by name.
+     *
+     * @param  list<string>  $selects
+     * @param  array<string, bool>  $exclusions
      */
     private function expectedHashKey(Database $db, array $selects, array $exclusions = []): string
     {
+        /** @var array<string, array{signature: string}> $filters */
         $filters = (new \ReflectionProperty(Database::class, 'filters'))->getValue();
         $signatures = [];
         foreach ($filters as $name => $callbacks) {

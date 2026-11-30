@@ -3655,13 +3655,17 @@ class Relationships implements Attachable, Hook
             // Unlinking a one-to-many child writes the child's own key, so it needs what the write's authorizeUnlink() checks
             $operator = $document->getAttribute($key);
             if ($writes && ! ($operator instanceof Operator && ! $operator->isArrayOperation()) && ($relationship->type === RelationshipType::OneToMany || $relationship->type === RelationshipType::ManyToOne)) {
-                foreach (\array_diff($linked, $kept) as $removed) {
+                $unstaged = [];
+                foreach (\array_values(\array_diff($linked, $kept)) as $removed) {
                     $staged = $resolve === null ? null : $resolve($relatedCollection->getId(), $removed);
-                    $stored = $staged ?? $this->database->getAuthorization()->skip(fn () => $this->database->skipRelationships(fn () => $this->database->skipQueryHooks(fn () => $this->database->getDocument($relatedCollection->getId(), $removed))));
-                    if (! $stored->isEmpty()) {
-                        $this->authorizeLink($relatedCollection, $stored);
+                    if ($staged === null) {
+                        $unstaged[] = $removed;
+                    } elseif (! $staged->isEmpty()) {
+                        $this->authorizeLink($relatedCollection, $staged);
                     }
                 }
+                // Stored children are read in chunks, as the write reads them
+                $this->authorizeUnlink($relatedCollection, $unstaged);
             }
         }
     }

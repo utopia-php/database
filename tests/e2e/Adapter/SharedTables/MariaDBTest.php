@@ -4,6 +4,7 @@ namespace Tests\E2E\Adapter\SharedTables;
 
 use Redis;
 use Tests\E2E\Adapter\Base;
+use Tests\E2E\Adapter\Scopes\CaseVariantUpsertTests;
 use Utopia\Cache\Adapter\Redis as RedisAdapter;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\MariaDB;
@@ -12,6 +13,8 @@ use Utopia\Database\PDO;
 
 class MariaDBTest extends Base
 {
+    use CaseVariantUpsertTests;
+
     protected static ?Database $database = null;
 
     protected static ?PDO $pdo = null;

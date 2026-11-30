@@ -2412,6 +2412,11 @@ trait Documents
         foreach ($documents as $key => $document) {
             $old = $existing[$this->upsertKey($document)] ?? new Document();
 
+            // A case- or accent-variant id updates the stored document under its stored id, as updateDocument() does
+            if (! $old->isEmpty() && $old->getId() !== $document->getId()) {
+                $document->setAttribute(Document::ID, $old->getId());
+            }
+
             $document = $this->removeUnknownAttributes($collection, $document);
             $unchanged = $this->roundOperators($collection, $document);
             if (! $old->isEmpty()) {
@@ -2718,20 +2723,56 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
+        $find = function (array $ids, int|string|null $tenant) use ($collection, $perTenant): array {
+            /** @var list<string> $ids */
+            $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
+                Query::equal(Document::ID, $ids),
+                Query::limit($this->maxQueryValues),
+            ], forPermission: PermissionType::Update))));
+
+            return $perTenant ? $this->withTenant($tenant, $read) : $read();
+        };
+
         $existing = [];
-        foreach ($batches as $batch) {
+        $found = [];
+        foreach ($batches as $batchKey => $batch) {
             foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
-                $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
-                    Query::equal(Document::ID, $chunk),
-                    Query::limit($this->maxQueryValues),
-                ], forPermission: PermissionType::Update))));
-
-                $found = $perTenant
-                    ? $this->withTenant($batch['tenant'], $read)
-                    : $read();
-
-                foreach ($found as $document) {
+                foreach ($find($chunk, $batch['tenant']) as $document) {
                     $existing[$this->upsertKey($document)] = $document;
+                    $found[$batchKey] = true;
+                }
+            }
+        }
+
+        // The engine compares ids in its own collation, which can ignore case and accents: a request for
+        // `ABC` then finds the stored `abc`, keyed under the stored spelling. The request would miss it,
+        // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
+        // was also requested exactly does not matter, so read the missed ids again on their own: any row
+        // that comes back is a variant of one of them, and only then is each missed id looked up alone.
+        // A variant is among the rows the batch already read, so a batch that read none has no variant.
+        foreach ($batches as $batchKey => $batch) {
+            if (! isset($found[$batchKey])) {
+                continue;
+            }
+
+            $missed = [];
+            foreach (\array_unique($batch['ids']) as $id) {
+                $key = $perTenant ? $batch['tenant'].':'.$id : $id;
+                if (! isset($existing[$key])) {
+                    $missed[$key] = $id;
+                }
+            }
+
+            foreach (\array_chunk($missed, \max(1, $this->maxQueryValues), true) as $chunk) {
+                if ($find(\array_values($chunk), $batch['tenant']) === []) {
+                    continue;
+                }
+
+                foreach ($chunk as $key => $id) {
+                    $stored = $find([$id], $batch['tenant'])[0] ?? null;
+                    if ($stored instanceof Document) {
+                        $existing[$key] = $stored;
+                    }
                 }
             }
         }

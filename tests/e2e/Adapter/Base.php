@@ -6,6 +6,7 @@ use PDO;
 use PHPUnit\Framework\TestCase;
 use Tests\E2E\Adapter\Scopes\AggregationTests;
 use Tests\E2E\Adapter\Scopes\AttributeTests;
+use Tests\E2E\Adapter\Scopes\CaseVariantUpsertTests;
 use Tests\E2E\Adapter\Scopes\CollectionTests;
 use Tests\E2E\Adapter\Scopes\CursorTests;
 use Tests\E2E\Adapter\Scopes\CustomDocumentTypeTests;
@@ -51,6 +52,7 @@ abstract class Base extends TestCase
 {
     use AggregationTests;
     use AttributeTests;
+    use CaseVariantUpsertTests;
     use CollectionTests;
     use CursorTests;
     use CustomDocumentTypeTests;

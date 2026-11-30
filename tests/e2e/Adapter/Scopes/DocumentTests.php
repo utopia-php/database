@@ -5952,6 +5952,63 @@ trait DocumentTests
         $this->assertEquals(0, $count);
     }
 
+    public function testUpsertDocumentsNoopStillRequiresPermission(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! ($database->getAdapter()->hasFeature(Feature\Upserts::class))) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $auth = $database->getAuthorization();
+        $collection = 'upsertNoopPermission';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+        ], documentSecurity: true));
+        $database->createAttribute($collection, Attribute::string(key: 'secret', size: 128, required: true));
+
+        $document = new Document([
+            '$id' => 'private',
+            'secret' => 'hunter2',
+            '$permissions' => [
+                Permission::read(Role::user('owner')),
+                Permission::update(Role::user('owner')),
+            ],
+        ]);
+        $database->upsertDocuments($collection, [$document]);
+
+        try {
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+            $auth->addRole(Role::user('intruder')->toString());
+
+            // An unchanged copy must be refused like any other payload, or the refusal tells a guess apart
+            foreach (['hunter2', 'guess'] as $secret) {
+                try {
+                    $database->upsertDocuments($collection, [new Document([
+                        '$id' => 'private',
+                        'secret' => $secret,
+                        '$permissions' => $document->getPermissions(),
+                    ])]);
+                    $this->fail('An upsert of a document the caller cannot update must be refused, changed or not');
+                } catch (AuthorizationException) {
+                }
+            }
+
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+            $auth->addRole(Role::user('owner')->toString());
+
+            $this->assertSame(0, $database->upsertDocuments($collection, [$document]), 'The owner\'s unchanged upsert is still a no-op');
+        } finally {
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+        }
+    }
+
     public function testUpsertDocumentsReadsStoredRowsInOneBatch(): void
     {
         $shared = $this->getDatabase();

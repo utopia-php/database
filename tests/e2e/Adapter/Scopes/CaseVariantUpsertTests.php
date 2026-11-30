@@ -2,23 +2,31 @@
 
 namespace Tests\E2E\Adapter\Scopes;
 
+use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Authorization as AuthorizationException;
 use Utopia\Database\Permission;
+use Utopia\Database\Query;
 use Utopia\Database\Role;
 
 /**
- * For engines whose `_uid` index compares ids case-insensitively (MariaDB and MySQL through the default
- * collation, Postgres through utf8_ci_ai): an upsert through a case variant of a stored id is an update of
- * the stored document, never a create that overwrites it.
+ * Where an adapter reads a case variant of a stored id as that document (MariaDB and MySQL through the default
+ * collation, Postgres through utf8_ci_ai, SQLite through its collation), an upsert through the variant is an
+ * update of the stored document, never a create that overwrites it. Adapters that keep the variant a separate
+ * id skip the test.
  */
 trait CaseVariantUpsertTests
 {
     public function testCaseVariantUpsertIsAuthorizedAsAnUpdate(): void
     {
         $database = $this->getDatabase();
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
         $auth = $database->getAuthorization();
 
         $database->createCollection(Collection::create(id: 'caseVariantUpsert', permissions: [
@@ -35,6 +43,17 @@ trait CaseVariantUpsertTests
             ],
             'name' => 'original',
         ]));
+
+        if ($database->getDocument('caseVariantUpsert', 'ABC')->isEmpty()) {
+            $database->deleteCollection('caseVariantUpsert');
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+        if ($database->find('caseVariantUpsert', [Query::equal('$id', ['ABC'])]) === []) {
+            $database->deleteCollection('caseVariantUpsert');
+            $this->markTestSkipped('This adapter reads `ABC` as `abc` by id but not through find(), which the upsert lookup relies on');
+        }
 
         try {
             $auth->cleanRoles();

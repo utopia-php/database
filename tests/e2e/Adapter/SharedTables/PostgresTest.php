@@ -4,7 +4,6 @@ namespace Tests\E2E\Adapter\SharedTables;
 
 use Redis;
 use Tests\E2E\Adapter\Base;
-use Tests\E2E\Adapter\Scopes\CaseVariantUpsertTests;
 use Tests\E2E\Adapter\Scopes\PostgresIdCollationTests;
 use Utopia\Cache\Adapter\Redis as RedisAdapter;
 use Utopia\Cache\Cache;
@@ -19,7 +18,6 @@ use Utopia\Database\Role;
 
 class PostgresTest extends Base
 {
-    use CaseVariantUpsertTests;
     use PostgresIdCollationTests;
 
     public static ?Database $database = null;

@@ -6,7 +6,6 @@ use PDO as PhpPDO;
 use Redis;
 use Swoole\Coroutine;
 use Swoole\Runtime;
-use Tests\E2E\Adapter\Scopes\CaseVariantUpsertTests;
 use Throwable;
 use Utopia\Cache\Adapter\None as NoCache;
 use Utopia\Cache\Adapter\Redis as RedisAdapter;
@@ -26,8 +25,6 @@ use function Swoole\Coroutine\run;
 
 class MariaDBTest extends Base
 {
-    use CaseVariantUpsertTests;
-
     protected static ?Database $database = null;
 
     protected static ?PDO $pdo = null;

@@ -2471,16 +2471,11 @@ trait Documents
                 }
             }
 
-            if (! $hasChanges) {
-                // If not updating a single attribute and the document is the same as the old one, skip it
-                unset($documents[$key]);
-
-                continue;
-            }
-
             // If old is empty, check if user has create permission on the collection
             // If old is not empty, check if user has update permission on the collection
             // If old is not empty AND documentSecurity is enabled, check if user has update permission on the collection or document
+            // Checked before the unchanged skip below: otherwise a caller without permission could tell an unchanged
+            // copy of a document it cannot read (skipped) from any other payload (refused), learning its contents
 
             if ($old->isEmpty()) {
                 if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
@@ -2491,6 +2486,13 @@ trait Documents
                 ((bool) $documentSecurity ? $old->getPermissionsByType(PermissionType::Update) : [])
             )))) {
                 throw new AuthorizationException($this->authorization->getDescription());
+            }
+
+            if (! $hasChanges) {
+                // If not updating a single attribute and the document is the same as the old one, skip it
+                unset($documents[$key]);
+
+                continue;
             }
 
             $updatedAt = $document->getUpdatedAt();

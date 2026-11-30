@@ -2849,7 +2849,9 @@ trait OneToManyTests
                 $this->fail('Unlinking a one-to-many document the caller cannot update must be refused');
             } catch (AuthorizationException) {
             }
-            $this->assertSame('parent1', $database->getDocument($children, 'locked')->getAttribute('parent')?->getId());
+            $parent = $database->getDocument($children, 'locked')->getAttribute('parent');
+            $this->assertInstanceOf(Document::class, $parent);
+            $this->assertSame('parent1', $parent->getId());
 
             $authorization->addRole(Role::user('childOwner')->toString());
 

@@ -912,17 +912,15 @@ trait AggregationTests
         $collection = 'having_logical';
         $this->createProducts($database, $collection);
 
-        $categories = fn (array $having): array => \array_map(
-            fn (Document $group): string => $group->getAttribute('category'),
-            $database->aggregate($collection, [
-                Query::sum('price', 'total'),
-                Query::min('price', 'cheapest'),
-                Query::max('price', 'priciest'),
-                Query::groupBy(['category']),
-                Query::having($having),
-                Query::orderAsc('category'),
-            ]),
-        );
+        /** @param array<Query> $having */
+        $categories = fn (array $having): array => \array_column($database->aggregate($collection, [
+            Query::sum('price', 'total'),
+            Query::min('price', 'cheapest'),
+            Query::max('price', 'priciest'),
+            Query::groupBy(['category']),
+            Query::having($having),
+            Query::orderAsc('category'),
+        ]), 'category');
 
         $this->assertSame(['books', 'electronics'], $categories([Query::or([Query::greaterThan('total', 1000), Query::lessThan('total', 100)])]));
         $this->assertSame(['clothing', 'electronics'], $categories([Query::or([Query::greaterThan('total', 1000), Query::and([Query::equal('category', ['clothing']), Query::lessThan('total', 300)])])]));

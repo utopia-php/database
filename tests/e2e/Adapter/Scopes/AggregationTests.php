@@ -912,8 +912,21 @@ trait AggregationTests
         $collection = 'having_logical';
         $this->createProducts($database, $collection);
 
-        /** @param array<Query> $having */
-        $categories = fn (array $having): array => \array_column($database->aggregate($collection, [
+        $this->assertSame(['books', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::greaterThan('total', 1000), Query::lessThan('total', 100)])]));
+        $this->assertSame(['clothing', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::greaterThan('total', 1000), Query::and([Query::equal('category', ['clothing']), Query::lessThan('total', 300)])])]));
+        $this->assertSame(['books', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::lessThan('cheapest', 12), Query::greaterThan('priciest', 1000)])]));
+        $this->assertSame(['clothing'], $this->havingCategories($database, $collection, [Query::greaterThan('total', 100), Query::or([Query::lessThan('total', 1000), Query::equal('category', ['books'])])]));
+
+        $database->deleteCollection($collection);
+    }
+
+    /**
+     * @param  array<Query>  $having
+     * @return array<mixed>
+     */
+    private function havingCategories(Database $database, string $collection, array $having): array
+    {
+        return \array_column($database->aggregate($collection, [
             Query::sum('price', 'total'),
             Query::min('price', 'cheapest'),
             Query::max('price', 'priciest'),
@@ -921,13 +934,6 @@ trait AggregationTests
             Query::having($having),
             Query::orderAsc('category'),
         ]), 'category');
-
-        $this->assertSame(['books', 'electronics'], $categories([Query::or([Query::greaterThan('total', 1000), Query::lessThan('total', 100)])]));
-        $this->assertSame(['clothing', 'electronics'], $categories([Query::or([Query::greaterThan('total', 1000), Query::and([Query::equal('category', ['clothing']), Query::lessThan('total', 300)])])]));
-        $this->assertSame(['books', 'electronics'], $categories([Query::or([Query::lessThan('cheapest', 12), Query::greaterThan('priciest', 1000)])]));
-        $this->assertSame(['clothing'], $categories([Query::greaterThan('total', 100), Query::or([Query::lessThan('total', 1000), Query::equal('category', ['books'])])]));
-
-        $database->deleteCollection($collection);
     }
 
     public function testInnerJoinBasic(): void

@@ -121,7 +121,7 @@ RUN echo extension=pcov.so >> /usr/local/etc/php/conf.d/pcov.ini
 # but not loaded. The extension lane in .github/workflows/tests.yml loads it by adding
 # /usr/local/etc/php/utopia to PHP_INI_SCAN_DIR. utopia.libraries limits it to the query classes;
 # without it the extension would also replace utopia-php/validators.
-COPY --from=appwrite/utopia-extension:main@sha256:75394352dcfdd67e5665e0ad732fb6619f2bde3d968a24b6da96b2492bfb56b0 /utopia.so /usr/local/lib/php/utopia.so
+COPY --from=appwrite/utopia-extension:main@sha256:9c15ea24ee5764b89902af6cc03b9f75cccab7fe25c748bd81767080b557d23b /utopia.so /usr/local/lib/php/utopia.so
 RUN apk add --no-cache libheif libstdc++ \
   && mkdir /usr/local/etc/php/utopia \
   && printf 'extension=/usr/local/lib/php/utopia.so\nutopia.libraries=query\n' > /usr/local/etc/php/utopia/utopia.ini

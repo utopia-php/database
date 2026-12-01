@@ -144,6 +144,15 @@ final class SharedCollectionTest extends TestCase
         $this->assertSame($fingerprint, (clone $frozen)->fingerprint());
     }
 
+    public function testReadingAMissingKeyDoesNotCreateIt(): void
+    {
+        $clone = clone $this->collection()->frozen();
+
+        $this->assertNull($clone->getAttribute('missing'));
+        $this->assertFalse($clone->offsetExists('missing'));
+        $this->assertArrayNotHasKey('missing', $clone->getArrayCopy());
+    }
+
     public function testANestedWriteSetBackRebuildsTheModels(): void
     {
         $clone = clone $this->collection()->frozen();

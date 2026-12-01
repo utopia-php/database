@@ -170,6 +170,12 @@ class Having extends Base
 
         $values = $condition->getValues();
 
+        if (! \array_is_list($values)) {
+            $this->message = \ucfirst($method->value).' query values must be a list';
+
+            return false;
+        }
+
         if (\in_array($aggregation->getMethod(), self::EXTREMA, true)) {
             return $this->isValidFilter(new Query($method, $aggregation->getAttribute(), $values), $filter);
         }

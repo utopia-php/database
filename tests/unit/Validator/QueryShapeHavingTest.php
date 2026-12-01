@@ -122,6 +122,14 @@ class QueryShapeHavingTest extends TestCase
                 [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([new Query(Method::Or, '', ['high' => Query::greaterThan('total', 10), 'low' => Query::lessThan('total', 1)])])],
                 'Or query values must be a list',
             ],
+            'alias compared with keyed values' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([new Query(Method::GreaterThan, 'total', ['x' => 10])])],
+                'GreaterThan query values must be a list',
+            ],
+            'alias inside a logical group compared with keyed values' => [
+                [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::or([new Query(Method::GreaterThan, 'total', ['x' => 10]), Query::lessThan('total', 1)])])],
+                'GreaterThan query values must be a list',
+            ],
             'alias inside a logical group with an operator an aggregate cannot take' => [
                 [Query::sum('price', 'total'), Query::groupBy(['name']), Query::having([Query::and([Query::equal('name', ['x']), Query::startsWith('total', '1')])])],
                 'Aggregate alias "total" cannot be compared with startsWith',

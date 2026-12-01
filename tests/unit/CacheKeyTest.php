@@ -163,6 +163,102 @@ class CacheKeyTest extends TestCase
         $this->assertNotEquals($hashEnabled, $hashDisabled);
     }
 
+    /**
+     * The digest other readers of the cache (such as the Rust port) rebuild: md5 of the JSON of the sorted
+     * selects, the relationships flag and the active filter signatures sorted by name.
+     *
+     * @param  list<string>  $selects
+     * @param  array<string, bool>  $exclusions
+     */
+    private function expectedHashKey(Database $db, array $selects, array $exclusions = []): string
+    {
+        $signatures = [];
+        foreach (FilterRegistry::filters() as $name => $callbacks) {
+            $signatures[$name] = $callbacks['signature'];
+        }
+        $signatures = \array_diff_key($db->getFilters()->signatures() + $signatures, $exclusions);
+        \ksort($signatures);
+        \sort($selects);
+
+        [, $documentKey] = $db->getCacheBaseKeys('col', 'doc1');
+
+        return $documentKey.':'.\md5(\json_encode([
+            'selects' => $selects,
+            'relationships' => false,
+            'filters' => $signatures,
+        ]) ?: '');
+    }
+
+    public function testRepeatedHashKeysMatchTheirDigest(): void
+    {
+        $db = $this->createDatabase();
+
+        foreach ([[], ['name'], ['email', 'name'], []] as $selects) {
+            for ($i = 0; $i < 2; $i++) {
+                [, , $hashKey] = $db->getCacheKeys('col', 'doc1', $selects);
+                $this->assertSame($this->expectedHashKey($db, $selects), $hashKey);
+            }
+        }
+    }
+
+    public function testFilterAddedAfterAKeyWasBuiltChangesTheKey(): void
+    {
+        $db = $this->createDatabase();
+        $before = $this->getHashKey($db);
+        $filters = FilterRegistry::filters();
+        $defaultsRegistered = FilterRegistry::defaultsRegistered();
+
+        try {
+            Database::addFilter('cacheKeyLateFilter', static fn (mixed $value): mixed => $value, static fn (mixed $value): mixed => $value);
+
+            $after = $this->getHashKey($db);
+            $this->assertNotSame($before, $after);
+            $this->assertSame($this->expectedHashKey($db, []), $after);
+        } finally {
+            FilterRegistry::restore($filters, $defaultsRegistered);
+        }
+
+        $this->assertSame($before, $this->getHashKey($db));
+    }
+
+    public function testCodecRegisteredOnASharedRegistryAfterAKeyWasBuiltChangesTheKey(): void
+    {
+        $db = $this->createDatabase();
+        $other = $this->createDatabase()->setFilters($db->getFilters());
+        $before = $this->getHashKey($db);
+
+        $noop = static fn (mixed $value): mixed => $value;
+        $other->getFilters()->register(new Callback('sharedLateCodec', $noop, $noop));
+
+        $after = $this->getHashKey($db);
+        $this->assertNotSame($before, $after);
+        $this->assertSame($this->expectedHashKey($db, []), $after);
+        $this->assertSame($after, $this->getHashKey($other));
+    }
+
+    public function testAlternatingFilterExclusionsKeepTheirOwnKeys(): void
+    {
+        $db = $this->createDatabase();
+        $skipJson = fn (): string => $db->skipFilters(fn (): string => $this->getHashKey($db), ['json']);
+
+        $enabled = $this->getHashKey($db);
+        $skipped = $skipJson();
+
+        $this->assertSame($this->expectedHashKey($db, [], ['json' => true]), $skipped);
+        for ($i = 0; $i < 3; $i++) {
+            $this->assertSame($enabled, $this->getHashKey($db));
+            $this->assertSame($skipped, $skipJson());
+        }
+
+        $db->setFiltering(false);
+        $off = $this->getHashKey($db);
+        $db->setFiltering(true);
+        $this->assertSame($enabled, $this->getHashKey($db));
+        $db->setFiltering(false);
+        $this->assertSame($off, $this->getHashKey($db));
+        $db->setFiltering(true);
+    }
+
     public function testQueryCacheKeyUsesQueryCacheShape(): void
     {
         $adapter = self::createStub(FeatureAdapterStub::class);

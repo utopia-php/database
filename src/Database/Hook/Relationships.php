@@ -1277,6 +1277,8 @@ class Relationships implements Attachable, Hook
                             $removedDocuments = \array_values(\array_diff($oldIds, $newIds));
 
                             if (! empty($removedDocuments)) {
+                                $this->authorizeUnlink($relatedCollection, $removedDocuments);
+
                                 // Chunk to honor the validator's maxQueryValues cap; without
                                 // this a relationship update with thousands of removed
                                 // children would throw QueryException.
@@ -3392,6 +3394,29 @@ class Relationships implements Attachable, Hook
     }
 
     /**
+     * Unlinking a related document changes it as much as linking it does, so it needs the same update
+     * permission on each one still stored. The unlink itself then writes with authorization skipped.
+     *
+     * @param  list<string>  $ids
+     *
+     * @throws AuthorizationException
+     */
+    private function authorizeUnlink(Document $relatedCollection, array $ids): void
+    {
+        foreach (\array_chunk(\array_values(\array_unique($ids)), $this->relationQueryChunkSize()) as $chunk) {
+            $stored = $this->database->getAuthorization()->skip(fn () => $this->database->skipRelationships(fn () => $this->database->skipQueryHooks(fn () => $this->database->find($relatedCollection->getId(), [
+                Query::select([Document::ID, Document::PERMISSIONS]),
+                Query::equal(Document::ID, $chunk),
+                Query::limit(\count($chunk)),
+            ]))));
+
+            foreach ($stored as $related) {
+                $this->authorizeLink($relatedCollection, $related);
+            }
+        }
+    }
+
+    /**
      * Prepare the related documents $document holds as documents, as deep as the write relates them, replacing its
      * relationship values with prepared copies so the caller's related documents are not changed. Each copy is first
      * given to the {@see Nested} hooks, in order, parent before children, and the document they return is the one
@@ -3614,14 +3639,33 @@ class Relationships implements Attachable, Hook
                 $value = $value->isArrayOperation() ? $this->applyRelationshipOperator($value, $linked) : [];
             }
 
+            $kept = [];
             foreach (self::relatedValues($value) as $related) {
                 if (\is_string($related)) {
+                    $kept[] = $related;
                     $this->authorizeLinkById($relatedCollection, $related, $linked, $writes, $resolve);
 
                     continue;
                 }
 
+                $kept[] = $related->getId();
                 $this->authorizeRelatedDocument($collection, $relatedCollection, $related, $linked, $writes, $writeStack, $resolve);
+            }
+
+            // Unlinking a one-to-many child writes the child's own key, so it needs what the write's authorizeUnlink() checks
+            $operator = $document->getAttribute($key);
+            if ($writes && ! ($operator instanceof Operator && ! $operator->isArrayOperation()) && ($relationship->type === RelationshipType::OneToMany || $relationship->type === RelationshipType::ManyToOne)) {
+                $unstaged = [];
+                foreach (\array_values(\array_diff($linked, $kept)) as $removed) {
+                    $staged = $resolve === null ? null : $resolve($relatedCollection->getId(), $removed);
+                    if ($staged === null) {
+                        $unstaged[] = $removed;
+                    } elseif (! $staged->isEmpty()) {
+                        $this->authorizeLink($relatedCollection, $staged);
+                    }
+                }
+                // Stored children are read in chunks, as the write reads them
+                $this->authorizeUnlink($relatedCollection, $unstaged);
             }
         }
     }

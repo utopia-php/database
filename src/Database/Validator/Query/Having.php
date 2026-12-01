@@ -226,6 +226,12 @@ class Having extends Base
         $method = $condition->getMethod();
         $children = $condition->getValues();
 
+        if (! \array_is_list($children)) {
+            $this->message = \ucfirst($method->value).' query values must be a list';
+
+            return false;
+        }
+
         foreach ($children as $child) {
             if (! $child instanceof Query) {
                 $this->message = \ucfirst($method->value).' queries can only contain filter queries';

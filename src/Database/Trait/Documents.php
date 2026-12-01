@@ -974,7 +974,7 @@ trait Documents
         if (\count(self::$definitionModels) >= self::DEFINITION_MODELS_LIMIT) {
             self::$definitionModels = [];
         }
-        $kept = clone $model;
+        $kept = $model instanceof Collection ? $model->frozen() : clone $model;
         try {
             $kept->getPermissions();
         } catch (StructureException) {

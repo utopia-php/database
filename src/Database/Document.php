@@ -610,7 +610,7 @@ class Document extends ArrayObject
                 continue;
             }
 
-            if (! \is_array($value) || $value === []) {
+            if (! \is_array($value) || $value === [] || $this->sharesOnClone($key)) {
                 continue;
             }
 
@@ -620,5 +620,13 @@ class Document extends ArrayObject
             }
             $this[$key] = $copy;
         }
+    }
+
+    /**
+     * Whether a clone keeps this key's list of nested documents shared with the original instead of cloning it.
+     */
+    protected function sharesOnClone(int|string $key): bool
+    {
+        return false;
     }
 }

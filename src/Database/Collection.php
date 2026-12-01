@@ -40,6 +40,12 @@ class Collection extends Document
 
     private mixed $fingerprintDocumentSecurity = null;
 
+    /** @var array<string, true> keys whose nested documents clones may share, as nothing writes to them */
+    private array $frozen = [];
+
+    /** @var array<string, true> keys still holding nested documents shared with the collection this was cloned from */
+    private array $shared = [];
+
     /**
      * @param  array<string, mixed>  $input
      */
@@ -140,7 +146,7 @@ class Collection extends Document
      */
     public function attributes(): array
     {
-        $source = $this->getAttribute(self::ATTRIBUTES);
+        $source = $this->raw(self::ATTRIBUTES);
         if ($this->attributeModels !== null && $source === $this->attributeSource) {
             return $this->attributeModels;
         }
@@ -194,7 +200,7 @@ class Collection extends Document
      */
     public function indexes(): array
     {
-        $source = $this->getAttribute(self::INDEXES);
+        $source = $this->raw(self::INDEXES);
         if ($this->indexModels !== null && $source === $this->indexSource) {
             return $this->indexModels;
         }
@@ -272,16 +278,40 @@ class Collection extends Document
         return $this->offsetExists(self::PERMISSIONS) ? $this->getPermissions() : null;
     }
 
+    /**
+     * A deep copy of this collection whose clones share its attribute and index documents, each clone copying them
+     * only when something reads them raw. Only for a copy nothing writes to, such as a cached definition's kept
+     * model.
+     *
+     * @internal
+     */
+    public function frozen(): SharedCollection
+    {
+        $frozen = new SharedCollection(\iterator_to_array((clone $this)->getIterator()));
+        $frozen->frozen = [self::ATTRIBUTES => true, self::INDEXES => true];
+
+        return $frozen;
+    }
+
     #[\Override]
     public function __clone()
     {
-        $attributes = $this->attributeModels !== null && $this->getAttribute(self::ATTRIBUTES) === $this->attributeSource
+        $attributes = $this->attributeModels !== null && $this->raw(self::ATTRIBUTES) === $this->attributeSource
             ? $this->attributeModels
             : null;
-        $indexes = $this->indexModels !== null && $this->getAttribute(self::INDEXES) === $this->indexSource
+        $indexes = $this->indexModels !== null && $this->raw(self::INDEXES) === $this->indexSource
             ? $this->indexModels
             : null;
         $fingerprint = $attributes !== null && $indexes !== null ? $this->fingerprint : null;
+
+        $shared = [];
+        foreach ([self::ATTRIBUTES, self::INDEXES] as $key) {
+            if ((isset($this->frozen[$key]) || isset($this->shared[$key])) && \is_array($this->raw($key))) {
+                $shared[$key] = true;
+            }
+        }
+        $this->frozen = [];
+        $this->shared = $shared;
 
         parent::__clone();
 
@@ -289,13 +319,19 @@ class Collection extends Document
         $this->forget(self::INDEXES);
         if ($attributes !== null) {
             $this->attributeModels = $attributes;
-            $this->attributeSource = $this->getAttribute(self::ATTRIBUTES);
+            $this->attributeSource = $this->raw(self::ATTRIBUTES);
         }
         if ($indexes !== null) {
             $this->indexModels = $indexes;
-            $this->indexSource = $this->getAttribute(self::INDEXES);
+            $this->indexSource = $this->raw(self::INDEXES);
         }
         $this->fingerprint = $fingerprint;
+    }
+
+    #[\Override]
+    protected function sharesOnClone(int|string $key): bool
+    {
+        return \is_string($key) && isset($this->shared[$key]);
     }
 
     #[\Override]
@@ -303,6 +339,9 @@ class Collection extends Document
     {
         parent::offsetSet($key, $value);
         $this->forget($key);
+        if ($key !== null) {
+            unset($this->shared[$key], $this->frozen[$key]);
+        }
     }
 
     #[\Override]
@@ -310,6 +349,7 @@ class Collection extends Document
     {
         parent::offsetUnset($key);
         $this->forget($key);
+        unset($this->shared[$key], $this->frozen[$key]);
     }
 
     /**
@@ -319,6 +359,8 @@ class Collection extends Document
     #[\Override]
     public function exchangeArray(array|object $array): array
     {
+        $this->unshareAll();
+        $this->frozen = [];
         $previous = parent::exchangeArray($array);
 
         if (($previous[self::ATTRIBUTES] ?? null) !== $this->getAttribute(self::ATTRIBUTES)) {
@@ -329,6 +371,51 @@ class Collection extends Document
         }
 
         return $previous;
+    }
+
+    /**
+     * The stored value without copying a shared list.
+     */
+    private function raw(string $key): mixed
+    {
+        return $this->offsetExists($key) ? parent::offsetGet($key) : null;
+    }
+
+    /**
+     * Gives this collection its own copies of every list it still shares.
+     */
+    protected function unshareAll(): void
+    {
+        foreach (\array_keys($this->shared) as $key) {
+            $this->unshare($key);
+        }
+    }
+
+    /**
+     * Gives this collection its own copies of a list it still shares, keeping the models built from it.
+     */
+    protected function unshare(mixed $key): void
+    {
+        if (! \is_string($key) || ! isset($this->shared[$key])) {
+            return;
+        }
+        unset($this->shared[$key]);
+        $value = parent::offsetGet($key);
+        if (! \is_array($value)) {
+            return;
+        }
+
+        $copy = [];
+        foreach ($value as $index => $item) {
+            $copy[$index] = $item instanceof Document ? clone $item : $item;
+        }
+        parent::offsetSet($key, $copy);
+
+        if ($key === self::ATTRIBUTES && $this->attributeModels !== null && $this->attributeSource === $value) {
+            $this->attributeSource = $copy;
+        } elseif ($key === self::INDEXES && $this->indexModels !== null && $this->indexSource === $value) {
+            $this->indexSource = $copy;
+        }
     }
 
     private function forget(mixed $key): void

@@ -104,9 +104,9 @@ final class QueryShapeDatabaseTest extends TestCase
                 [Query::sum('amount', 'total'), Query::groupBy(['status']), Query::having([Query::greaterThan('total', 'abc')])],
                 'Invalid query: Query value is invalid for aggregate alias "total"',
             ],
-            'having an alias inside a logical group' => [
-                [Query::sum('amount', 'total'), Query::groupBy(['status']), Query::having([Query::or([Query::greaterThan('total', 10), Query::lessThan('total', 1)])])],
-                'Invalid query: Aggregate alias "total" can only be compared at the top level of having',
+            'having an alias inside a logical group compared with text' => [
+                [Query::sum('amount', 'total'), Query::groupBy(['status']), Query::having([Query::or([Query::greaterThan('total', 10), Query::lessThan('total', 'abc')])])],
+                'Invalid query: Query value is invalid for aggregate alias "total"',
             ],
             'sum of a string attribute' => [
                 [Query::sum('status', 'total')],

@@ -901,6 +901,41 @@ trait AggregationTests
         $database->deleteCollection('having_cnt');
     }
 
+    public function testHavingComparesAliasesInsideLogicalGroups(): void
+    {
+        $database = static::getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations)) {
+            $this->expectNotToPerformAssertions();
+            return;
+        }
+
+        $collection = 'having_logical';
+        $this->createProducts($database, $collection);
+
+        $this->assertSame(['books', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::greaterThan('total', 1000), Query::lessThan('total', 100)])]));
+        $this->assertSame(['clothing', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::greaterThan('total', 1000), Query::and([Query::equal('category', ['clothing']), Query::lessThan('total', 300)])])]));
+        $this->assertSame(['books', 'electronics'], $this->havingCategories($database, $collection, [Query::or([Query::lessThan('cheapest', 12), Query::greaterThan('priciest', 1000)])]));
+        $this->assertSame(['clothing'], $this->havingCategories($database, $collection, [Query::greaterThan('total', 100), Query::or([Query::lessThan('total', 1000), Query::equal('category', ['books'])])]));
+
+        $database->deleteCollection($collection);
+    }
+
+    /**
+     * @param  array<Query>  $having
+     * @return array<mixed>
+     */
+    private function havingCategories(Database $database, string $collection, array $having): array
+    {
+        return \array_column($database->aggregate($collection, [
+            Query::sum('price', 'total'),
+            Query::min('price', 'cheapest'),
+            Query::max('price', 'priciest'),
+            Query::groupBy(['category']),
+            Query::having($having),
+            Query::orderAsc('category'),
+        ]), 'category');
+    }
+
     public function testInnerJoinBasic(): void
     {
         $database = static::getDatabase();
@@ -1967,7 +2002,6 @@ trait AggregationTests
             'Searching by attribute "name" requires a fulltext index.' => [Query::count('*', 'rows'), Query::groupBy(['name']), Query::having([Query::search('name', 'Laptop')])],
             'Invalid query: Having can only compare an aggregate alias or a groupBy attribute: no_such_attribute' => [Query::sum('price', 'total'), Query::groupBy(['category']), Query::having([Query::equal('no_such_attribute', ['x'])])],
             'Invalid query: Having can only compare an aggregate alias or a groupBy attribute: name' => [Query::sum('price', 'total'), Query::groupBy(['category']), Query::having([Query::equal('name', ['Laptop'])])],
-            'Invalid query: Aggregate alias "total" can only be compared at the top level of having' => [Query::sum('price', 'total'), Query::groupBy(['category']), Query::having([Query::or([Query::greaterThan('total', 1000), Query::lessThan('total', 100)])])],
             'Invalid query: Query value is invalid for aggregate alias "total"' => [Query::sum('price', 'total'), Query::groupBy(['category']), Query::having([Query::greaterThan('total', 'abc')])],
             'Invalid query: Query value is invalid for attribute "name"' => [Query::max('name', 'last'), Query::groupBy(['category']), Query::having([Query::greaterThan('last', 5)])],
         ];

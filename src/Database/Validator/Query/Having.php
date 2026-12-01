@@ -119,7 +119,7 @@ class Having extends Base
         }
 
         foreach ($queries as $condition) {
-            if (! $this->isValidCondition($condition, $this->filter, nested: false)) {
+            if (! $this->isValidCondition($condition, $this->filter)) {
                 return false;
             }
         }
@@ -127,7 +127,7 @@ class Having extends Base
         return true;
     }
 
-    private function isValidCondition(Query $condition, Filter $filter, bool $nested): bool
+    private function isValidCondition(Query $condition, Filter $filter): bool
     {
         $method = $condition->getMethod();
 
@@ -138,25 +138,13 @@ class Having extends Base
         }
 
         if ($method === Method::And || $method === Method::Or) {
-            foreach ($condition->getValues() as $child) {
-                if ($child instanceof Query && ! $this->isValidCondition($child, $filter, nested: true)) {
-                    return false;
-                }
-            }
-
-            return $this->isValidFilter($condition, $filter);
+            return $this->isValidLogicalCondition($condition, $filter);
         }
 
         $attribute = $condition->getAttribute();
         $aggregation = $this->aggregations[$attribute] ?? null;
 
         if ($aggregation !== null) {
-            if ($nested) {
-                $this->message = 'Aggregate alias "'.$attribute.'" can only be compared at the top level of having';
-
-                return false;
-            }
-
             return $this->isValidAliasCondition($condition, $aggregation, $filter);
         }
 
@@ -222,6 +210,36 @@ class Having extends Base
 
         if ($message !== null) {
             $this->message = \ucfirst($method->value).' queries '.$message;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Each condition of an and() or or() is checked as a having condition, so it may compare an
+     * aggregate alias, which the filter rules would look up as an attribute.
+     */
+    private function isValidLogicalCondition(Query $condition, Filter $filter): bool
+    {
+        $method = $condition->getMethod();
+        $children = $condition->getValues();
+
+        foreach ($children as $child) {
+            if (! $child instanceof Query) {
+                $this->message = \ucfirst($method->value).' queries can only contain filter queries';
+
+                return false;
+            }
+
+            if (! $this->isValidCondition($child, $filter)) {
+                return false;
+            }
+        }
+
+        if (\count($children) < 2) {
+            $this->message = \ucfirst($method->value).' queries require at least two queries';
 
             return false;
         }

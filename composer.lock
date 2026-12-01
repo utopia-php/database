@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "b171b6109cafaeb5236b1c7ad07960a6",
+    "content-hash": "edd24ce1023eaf651aa3ead92495a5d2",
     "packages": [
         {
             "name": "brick/math",
@@ -2292,16 +2292,16 @@
         },
         {
             "name": "utopia-php/query",
-            "version": "0.8.0",
+            "version": "0.8.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/utopia-php/query.git",
-                "reference": "aa6ea0415beae93abac10c36c3c644a9402e0c02"
+                "reference": "8ff24d006c864392a51b1ff14d39c964fe7de184"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/utopia-php/query/zipball/aa6ea0415beae93abac10c36c3c644a9402e0c02",
-                "reference": "aa6ea0415beae93abac10c36c3c644a9402e0c02",
+                "url": "https://api.github.com/repos/utopia-php/query/zipball/8ff24d006c864392a51b1ff14d39c964fe7de184",
+                "reference": "8ff24d006c864392a51b1ff14d39c964fe7de184",
                 "shasum": ""
             },
             "require": {
@@ -2333,10 +2333,10 @@
             ],
             "support": {
                 "issues": "https://github.com/utopia-php/query/issues",
-                "source": "https://github.com/utopia-php/query/tree/0.8.0"
+                "source": "https://github.com/utopia-php/query/tree/0.8.1"
             },
-            "time": "2026-11-24T16:14:05+00:00",
-            "published-time": "2026-11-24T16:17:02+00:00"
+            "time": "2026-12-01T01:16:26+00:00",
+            "published-time": "2026-12-01T01:16:38+00:00"
         },
         {
             "name": "utopia-php/telemetry",

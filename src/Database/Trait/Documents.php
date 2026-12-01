@@ -4444,6 +4444,9 @@ trait Documents
 
         foreach ($this->castAfter($collection, $results) as $index => $node) {
             $node = $this->casting($collection, $node);
+            if (! $node->isEmpty()) {
+                $node->setAttribute(Document::COLLECTION, $collectionId);
+            }
             $node = $this->decode($collection, $node, $selections);
             if ($joinedCollections !== []) {
                 $node = $this->decodeJoins($node, $joinedCollections);
@@ -4454,10 +4457,6 @@ trait Documents
 
             if ($hasCustomType) {
                 $node = $this->newDocument($collectionId, $node->getArrayCopy());
-            }
-
-            if (! $node->isEmpty()) {
-                $node->setAttribute(Document::COLLECTION, $collectionId);
             }
 
             $results[$index] = $node;

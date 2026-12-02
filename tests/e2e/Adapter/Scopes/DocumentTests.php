@@ -5848,18 +5848,6 @@ trait DocumentTests
         $this->assertEquals('second', $newDocument->getAttribute('first'));
         $this->assertEquals('', $newDocument->getAttribute('last'));
 
-        try {
-            $database->upsertDocuments(__FUNCTION__, [
-                $existingDocument->removeAttribute('first'),
-                $newDocument
-            ]);
-            $this->fail('Failed to throw exception');
-        } catch (Throwable $e) {
-            if ($database->getAdapter()->supports(Capability::DefinedAttributes)) {
-                $this->assertTrue($e instanceof StructureException, $e->getMessage());
-            }
-        }
-
         // Ensure missing optionals on existing document is allowed
         $docs = $database->upsertDocuments(__FUNCTION__, [
             $existingDocument
@@ -5921,6 +5909,95 @@ trait DocumentTests
         $this->assertEquals('last', $doc3->getAttribute('last'));
         $this->assertEquals('fourth', $doc4->getAttribute('first'));
         $this->assertEquals('last', $doc4->getAttribute('last'));
+    }
+
+    public function testUpsertKeepsStoredRequired(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (!($database->getAdapter()->hasFeature(Feature\Upserts::class))) {
+            $this->expectNotToPerformAssertions();
+            return;
+        }
+
+        $database->createCollection(Collection::create(id: __FUNCTION__, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+            Permission::delete(Role::any()),
+        ], documentSecurity: false));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'source', size: 128, required: true));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'name', size: 128, required: true));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'milestones', size: 128));
+
+        $database->createDocument(__FUNCTION__, new Document([
+            '$id' => 'existing',
+            'source' => 'github',
+            'name' => 'Existing',
+            'milestones' => 'none',
+        ]));
+
+        $count = $database->upsertDocuments(__FUNCTION__, [
+            new Document([
+                '$id' => 'existing',
+                'milestones' => 'first',
+            ]),
+            new Document([
+                '$id' => 'created',
+                'source' => 'gitlab',
+                'name' => 'Created',
+            ]),
+        ]);
+
+        $this->assertSame(2, $count);
+
+        $existing = $database->getDocument(__FUNCTION__, 'existing');
+        $this->assertSame('github', $existing->getAttribute('source'));
+        $this->assertSame('Existing', $existing->getAttribute('name'));
+        $this->assertSame('first', $existing->getAttribute('milestones'));
+
+        $created = $database->getDocument(__FUNCTION__, 'created');
+        $this->assertSame('gitlab', $created->getAttribute('source'));
+        $this->assertSame('Created', $created->getAttribute('name'));
+
+        $database->upsertDocument(__FUNCTION__, new Document([
+            '$id' => 'existing',
+            'name' => 'Renamed',
+        ]));
+
+        $existing = $database->getDocument(__FUNCTION__, 'existing');
+        $this->assertSame('github', $existing->getAttribute('source'));
+        $this->assertSame('Renamed', $existing->getAttribute('name'));
+        $this->assertSame('first', $existing->getAttribute('milestones'));
+
+        $count = $database->upsertDocuments(__FUNCTION__, [
+            new Document([
+                '$id' => 'existing',
+                'name' => 'Renamed',
+            ]),
+        ]);
+
+        $this->assertSame(0, $count);
+        $this->assertSame($existing->getUpdatedAt(), $database->getDocument(__FUNCTION__, 'existing')->getUpdatedAt());
+
+        if (!$database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            return;
+        }
+
+        try {
+            $database->upsertDocuments(__FUNCTION__, [
+                new Document([
+                    '$id' => 'missing',
+                    'milestones' => 'first',
+                ]),
+            ]);
+            $this->fail('Upserting a new document without its required attributes should throw');
+        } catch (StructureException $e) {
+            $this->assertStringContainsString('Missing required attribute', $e->getMessage());
+        }
+
+        $this->assertTrue($database->getDocument(__FUNCTION__, 'missing')->isEmpty());
     }
 
     public function testUpsertDocumentsNoop(): void

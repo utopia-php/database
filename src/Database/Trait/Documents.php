@@ -4459,6 +4459,12 @@ trait Documents
                 $node = $this->newDocument($collectionId, $node->getArrayCopy());
             }
 
+            if (! $node->isEmpty()) {
+                // Re-appended so $collection stays the last key, where find() has always returned it.
+                $node->removeAttribute(Document::COLLECTION);
+                $node->setAttribute(Document::COLLECTION, $collectionId);
+            }
+
             $results[$index] = $node;
         }
 

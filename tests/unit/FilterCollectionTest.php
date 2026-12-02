@@ -84,7 +84,9 @@ final class FilterCollectionTest extends TestCase
 
         $found = $database->find(self::COLLECTION);
 
-        $this->assertSame('ann', $found[0]->getAttribute('owner')->getId());
+        $owner = $found[0]->getAttribute('owner');
+        $this->assertInstanceOf(Document::class, $owner);
+        $this->assertSame('ann', $owner->getId());
         $this->assertSame(Document::COLLECTION, \array_key_last($found[0]->getArrayCopy()));
     }
 

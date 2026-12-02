@@ -14,8 +14,10 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
+use Utopia\Database\Relationship;
 use Utopia\Database\Role;
 
 final class FilterCollectionTest extends TestCase
@@ -61,6 +63,31 @@ final class FilterCollectionTest extends TestCase
         self::$seen = [];
         $selected = $database->find(self::COLLECTION, [Query::select(['name'])]);
         $this->assertSame(self::COLLECTION, $selected[0]->getCollection(), 'find() with a selection lost the collection');
+    }
+
+    /**
+     * @param  \Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testFindKeepsTheCollectionAsTheLastKey(\Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->addHook(new Relationships());
+        $database->createCollection(Collection::create(
+            id: 'owners',
+            attributes: [Attribute::string(key: 'name', size: 64)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+        $database->createRelationship(self::COLLECTION, Relationship::manyToOne(relatedCollection: 'owners', key: 'owner'));
+        $database->createDocument('owners', new Document([Document::ID => 'ann', 'name' => 'Ann']));
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'one', 'name' => 'one', 'derived' => '', 'owner' => 'ann']));
+
+        $found = $database->find(self::COLLECTION);
+
+        $owner = $found[0]->getAttribute('owner');
+        $this->assertInstanceOf(Document::class, $owner);
+        $this->assertSame('ann', $owner->getId());
+        $this->assertSame(Document::COLLECTION, \array_key_last($found[0]->getArrayCopy()));
     }
 
     private function database(Adapter $adapter): Database

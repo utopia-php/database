@@ -2518,15 +2518,18 @@ trait Documents
                 $document->setAttribute(Document::CREATED_AT, $createdAt);
             }
 
-            // Force matching optional parameter sets
             // Doesn't use decode as that intentionally skips null defaults to reduce payload size
             foreach ($collectionAttributes as $declared) {
-                if (! $declared->required && ! \array_key_exists($declared->key, (array) $document)) {
-                    $document->setAttribute(
-                        $declared->key,
-                        $old->getAttribute($declared->key, $declared->default)
-                    );
+                if (\array_key_exists($declared->key, (array) $document)) {
+                    continue;
                 }
+                if ($declared->required && $old->isEmpty()) {
+                    continue;
+                }
+                $document->setAttribute(
+                    $declared->key,
+                    $old->getAttribute($declared->key, $declared->default)
+                );
             }
 
             if ($skipPermissionsUpdate) {

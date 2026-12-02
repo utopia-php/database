@@ -2407,6 +2407,10 @@ trait Documents
             static fn (Attribute $attribute): string => $attribute->key,
             self::internalAttributesFor(true)
         ));
+        $declaredKeys = \array_flip(\array_map(
+            static fn (Attribute $attribute): string => $attribute->key,
+            $collectionAttributes
+        ));
         $existing = $this->findDocumentsToUpsert($collection->getId(), $documents);
 
         foreach ($documents as $key => $document) {
@@ -2462,9 +2466,9 @@ trait Documents
                     }
                 }
 
-                // Also check if old document has attributes that new document doesn't
+                // Omitted declared attributes keep their stored values, so only omitted undeclared ones are removals
                 if (! $hasChanges) {
-                    $oldUserAttributes = \array_diff_key($oldAttributes, $internalKeys);
+                    $oldUserAttributes = \array_diff_key($oldAttributes, $internalKeys, $declaredKeys);
 
                     foreach (array_keys($oldUserAttributes) as $oldAttrKey) {
                         if (! array_key_exists($oldAttrKey, $regularUpdatesUserOnly)) {

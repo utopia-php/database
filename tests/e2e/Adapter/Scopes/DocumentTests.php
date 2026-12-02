@@ -5971,6 +5971,16 @@ trait DocumentTests
         $this->assertSame('Renamed', $existing->getAttribute('name'));
         $this->assertSame('first', $existing->getAttribute('milestones'));
 
+        $count = $database->upsertDocuments(__FUNCTION__, [
+            new Document([
+                '$id' => 'existing',
+                'name' => 'Renamed',
+            ]),
+        ]);
+
+        $this->assertSame(0, $count);
+        $this->assertSame($existing->getUpdatedAt(), $database->getDocument(__FUNCTION__, 'existing')->getUpdatedAt());
+
         if (!$database->getAdapter()->supports(Capability::DefinedAttributes)) {
             return;
         }

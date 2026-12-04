@@ -67,7 +67,7 @@ final readonly class Mutation
             $held = $owners;
             $releasing = false;
             foreach ($unfinished as $left) {
-                if ($left !== $token && isset($owners[$left])) {
+                if ($left !== $token) {
                     unset($owners[$left]);
                     $releasing = true;
                 }

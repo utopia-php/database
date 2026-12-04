@@ -961,6 +961,29 @@ class QueryTest extends TestCase
         $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The first read after the cache recovers must release the owner');
     }
 
+    public function testAFailedFinishPastTheWriterTimeoutStillRetiresTheEpoch(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'expired_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'slow', 2);
+        \sleep(3);
+        $during = $mutation->read($key, 2)->value;
+        $this->assertNotNull($during, 'A writer past its timeout no longer blocks the collection');
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'slow', 2);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $this->assertNotSame($during, $mutation->read($key, 2)->value, 'Entries filled while the slow write ran must be retired once its finish can be applied');
+    }
+
     public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
     {
         Unfinished::reset();

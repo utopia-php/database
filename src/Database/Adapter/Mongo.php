@@ -170,13 +170,17 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * Points the client at the database too, so operations follow it like every other adapter's.
+     * Points the client at the database too, so operations follow it like every other adapter's. An empty name,
+     * which the client refuses, leaves the client where it was.
      */
     #[\Override]
     public function setDatabase(string $name): static
     {
         parent::setDatabase($name);
-        $this->client->setDatabase($this->getDatabase());
+
+        if ($this->getDatabase() !== '') {
+            $this->client->setDatabase($this->getDatabase());
+        }
 
         return $this;
     }

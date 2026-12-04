@@ -284,6 +284,11 @@ class MongoDBTest extends Base
             ])));
             $this->assertSame(2, $authorization->skip(fn (): int => $database->count($collection)));
 
+            $database->setDatabase('');
+            $this->assertNull($database->findCollection($collection), 'An empty name points the client back at the database it was built for');
+            $database->setDatabase($target);
+            $this->assertSame(2, $authorization->skip(fn (): int => $database->count($collection)));
+
             $database->setDatabase($source);
             $this->assertNull($database->findCollection($collection), 'The definition cached under the old name must not outlive the rename');
 

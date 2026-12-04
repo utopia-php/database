@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "edd24ce1023eaf651aa3ead92495a5d2",
+    "content-hash": "6752f09d34d6d5a06f6931364eb717dd",
     "packages": [
         {
             "name": "brick/math",
@@ -2178,16 +2178,16 @@
         },
         {
             "name": "utopia-php/mongo",
-            "version": "1.5.4",
+            "version": "1.6.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/utopia-php/mongo.git",
-                "reference": "34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88"
+                "reference": "135413e43d08f18030490d8d4f51acf856261101"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/utopia-php/mongo/zipball/34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88",
-                "reference": "34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88",
+                "url": "https://api.github.com/repos/utopia-php/mongo/zipball/135413e43d08f18030490d8d4f51acf856261101",
+                "reference": "135413e43d08f18030490d8d4f51acf856261101",
                 "shasum": ""
             },
             "require": {
@@ -2232,9 +2232,10 @@
             ],
             "support": {
                 "issues": "https://github.com/utopia-php/mongo/issues",
-                "source": "https://github.com/utopia-php/mongo/tree/1.5.4"
+                "source": "https://github.com/utopia-php/mongo/tree/1.6.1"
             },
-            "time": "2026-09-09T05:42:37+00:00"
+            "time": "2026-12-04T20:07:16+00:00",
+            "published-time": "2026-12-04T20:07:23+00:00"
         },
         {
             "name": "utopia-php/pools",

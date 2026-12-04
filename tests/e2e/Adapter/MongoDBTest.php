@@ -245,52 +245,60 @@ class MongoDBTest extends Base
         $occupied = $this->testDatabase.'_taken'.$suffix;
         $collection = 'renamedBooks';
 
-        $sourceDatabase = $this->databaseBoundTo($source);
-        $targetDatabase = $this->databaseBoundTo($target);
-        $occupiedDatabase = $this->databaseBoundTo($occupied);
-        $authorization = $sourceDatabase->getAuthorization();
+        $database = $this->databaseBoundTo($source);
+        $authorization = $database->getAuthorization();
 
         try {
-            $sourceDatabase->create();
-            $authorization->skip(function () use ($sourceDatabase, $collection): void {
-                $sourceDatabase->createCollection(Collection::create(
+            $database->create();
+            $authorization->skip(function () use ($database, $collection): void {
+                $database->createCollection(Collection::create(
                     id: $collection,
                     attributes: [Attribute::string(key: 'title', size: 64)],
                     indexes: [Index::unique(key: 'byTitle', attributes: ['title'])],
                     permissions: [],
                     documentSecurity: true,
                 ));
-                $sourceDatabase->createDocument($collection, new Document([
+                $database->createDocument($collection, new Document([
                     '$id' => 'hobbit',
                     'title' => 'The Hobbit',
                     '$permissions' => [Permission::read(Role::user('reader'))],
                 ]));
             });
-            $this->assertNotNull($sourceDatabase->findCollection($collection));
+            $this->assertNotNull($database->findCollection($collection));
 
-            $this->assertTrue($sourceDatabase->update($source, $target));
+            $this->assertTrue($database->update($source, $target));
+            $this->assertSame($target, $database->getDatabase(), 'A current database stays current under its new name');
 
-            $sourceDatabase->setDatabase($source);
-            $this->assertNull($sourceDatabase->findCollection($collection), 'The definition cached under the old name must not outlive the rename');
-
-            $moved = $targetDatabase->findCollection($collection);
-            $this->assertNotNull($moved);
+            $moved = $database->findCollection($collection);
             $this->assertContains('byTitle', \array_map(static fn (Index $index): string => $index->key, $moved->indexes()));
-            $this->assertSame('The Hobbit', $authorization->skip(fn (): Document => $targetDatabase->getDocument($collection, 'hobbit'))->getAttribute('title'));
-            $this->actAs('stranger', function () use ($targetDatabase, $collection): void {
-                $this->assertSame([], $targetDatabase->find($collection));
+            $this->assertSame('The Hobbit', $authorization->skip(fn (): Document => $database->getDocument($collection, 'hobbit'))->getAttribute('title'));
+            $this->actAs('stranger', function () use ($database, $collection): void {
+                $this->assertSame([], $database->find($collection));
             });
-            $this->actAs('reader', function () use ($targetDatabase, $collection): void {
-                $this->assertSame(['hobbit'], \array_map(static fn (Document $book): string => $book->getId(), $targetDatabase->find($collection)));
+            $this->actAs('reader', function () use ($database, $collection): void {
+                $this->assertSame(['hobbit'], \array_map(static fn (Document $book): string => $book->getId(), $database->find($collection)));
             });
+            $authorization->skip(fn (): Document => $database->createDocument($collection, new Document([
+                '$id' => 'silmarillion',
+                'title' => 'The Silmarillion',
+            ])));
+            $this->assertSame(2, $authorization->skip(fn (): int => $database->count($collection)));
 
-            $occupiedDatabase->create();
+            $database->setDatabase('');
+            $this->assertNull($database->findCollection($collection), 'An empty name points the client back at the database it was built for');
+            $database->setDatabase($target);
+            $this->assertSame(2, $authorization->skip(fn (): int => $database->count($collection)));
+
+            $database->setDatabase($source);
+            $this->assertNull($database->findCollection($collection), 'The definition cached under the old name must not outlive the rename');
+
+            $database->setDatabase($occupied)->create();
             $this->expectException(DuplicateException::class);
-            $occupiedDatabase->update($occupied, $target);
+            $database->update($occupied, $target);
         } finally {
-            $sourceDatabase->delete($source);
-            $targetDatabase->delete($target);
-            $occupiedDatabase->delete($occupied);
+            foreach ([$source, $target, $occupied] as $name) {
+                $database->delete($name);
+            }
         }
     }
 

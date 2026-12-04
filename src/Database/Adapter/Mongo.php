@@ -4185,38 +4185,35 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $isNot = in_array($query->getMethod(), [Method::NotContains, Method::NotEqual]);
         $values = $query->getValues();
         foreach ($values as $attribute => $value) {
-            $flattendQuery = $this->flattenWithDotNotation(is_string($attribute) ? $attribute : '', $value);
-            $flattenedObjectKey = array_key_first($flattendQuery);
-            if ($flattenedObjectKey === null) {
-                continue;
+            $flattened = $this->flattenWithDotNotation(is_string($attribute) ? $attribute : '', $value);
+            $leaves = [];
+            foreach ($flattened as $field => $queryValue) {
+                $key = $field === '' ? $query->getAttribute() : $query->getAttribute().'.'.$field;
+                switch ($query->getMethod()) {
+                    case Method::Contains:
+                    case Method::ContainsAny:
+                    case Method::ContainsAll:
+                    case Method::NotContains:
+                        $arrayValue = \is_array($queryValue) ? $queryValue : [$queryValue];
+                        $leaves[] = [$key => [$isNot ? '$nin' : '$in' => $arrayValue]];
+                        break;
+
+                    case Method::Equal:
+                    case Method::NotEqual:
+                        if (\is_array($queryValue)) {
+                            $leaves[] = [$key => [$isNot ? '$nin' : '$in' => $queryValue]];
+                        } else {
+                            $leaves[] = [$key => [$isNot ? '$ne' : '$eq' => $queryValue]];
+                        }
+                        break;
+                }
             }
-            $queryValue = $flattendQuery[$flattenedObjectKey];
-            $queryAttribute = $query->getAttribute();
-            $flattenedQueryField = array_key_first($flattendQuery);
-            $flattenedObjectKey = $flattenedQueryField === '' ? $queryAttribute : $queryAttribute.'.'.array_key_first($flattendQuery);
-            switch ($query->getMethod()) {
 
-                case Method::Contains:
-                case Method::ContainsAny:
-                case Method::ContainsAll:
-                case Method::NotContains:
-                    $arrayValue = \is_array($queryValue) ? $queryValue : [$queryValue];
-                    $operator = $isNot ? '$nin' : '$in';
-                    $conditions[] = [$flattenedObjectKey => [$operator => $arrayValue]];
-                    break;
-
-                case Method::Equal:
-                case Method::NotEqual:
-                    if (\is_array($queryValue)) {
-                        $operator = $isNot ? '$nin' : '$in';
-                        $conditions[] = [$flattenedObjectKey => [$operator => $queryValue]];
-                    } else {
-                        $operator = $isNot ? '$ne' : '$eq';
-                        $conditions[] = [$flattenedObjectKey => [$operator => $queryValue]];
-                    }
-
-                    break;
-
+            if (count($leaves) === 1) {
+                $conditions[] = $leaves[0];
+            } elseif (count($leaves) > 1) {
+                // An object matches when every field matches, so a negated one needs only one field to differ
+                $conditions[] = [$isNot ? '$or' : '$and' => $leaves];
             }
         }
 

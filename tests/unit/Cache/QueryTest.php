@@ -1036,6 +1036,28 @@ class QueryTest extends TestCase
         $this->assertSame(['fresh'], Unfinished::of('expiring'));
     }
 
+    public function testAShortTimeoutReadReleasingAFailedOwnerKeepsOtherWritersForLongerTimeouts(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $key = 'short_read_'.\uniqid();
+        $mutation = new Mutation(new Cache($adapter));
+        $mutation->begin($key, 'in-flight', Scope::WRITER_TIMEOUT);
+        $mutation->begin($key, 'failed', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'failed', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $mutation->read($key, 0);
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'A read with a shorter timeout must not drop a writer that a longer timeout still counts as in flight');
+    }
+
     public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
     {
         Unfinished::reset();

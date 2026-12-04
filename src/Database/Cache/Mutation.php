@@ -54,11 +54,13 @@ final readonly class Mutation
             }
             $epoch = $snapshot['version'];
             $owners = [];
+            $stored = [];
             $now = \time();
             foreach ($state['owners'] as $owner => $created) {
                 if (! \is_string($owner) || ! \is_int($created)) {
                     throw new Unavailable("Invalid cache writer in '{$record}'");
                 }
+                $stored[$owner] = $created;
                 if ($begin || $created + $timeout > $now) {
                     $owners[$owner] = $created;
                 } elseif ($token !== null) {
@@ -69,7 +71,7 @@ final readonly class Mutation
             $releasing = false;
             foreach ($unfinished as $left) {
                 if ($left !== $token) {
-                    unset($owners[$left]);
+                    unset($owners[$left], $stored[$left]);
                     $releasing = true;
                 }
             }
@@ -84,7 +86,7 @@ final readonly class Mutation
             if ($releasing && ! $changed) {
                 $optional = new Epoch(blockedAt: $held === [] ? $now : \min($held));
                 try {
-                    $epoch = $this->cache->compareAndSwap($record, ['owners' => $owners], $snapshot['version']);
+                    $epoch = $this->cache->compareAndSwap($record, ['owners' => $stored], $snapshot['version']);
                 } catch (\Throwable) {
                     return $optional;
                 }

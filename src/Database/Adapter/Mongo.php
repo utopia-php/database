@@ -1571,7 +1571,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $hasProjection = ! empty($selections) && ! \in_array('*', $selections);
 
         if ($hasProjection) {
-            $options['projection'] = $this->getAttributeProjection($selections);
+            $options['projection'] = $this->getAttributeProjection($collection, $selections);
         }
 
         try {
@@ -2428,7 +2428,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $selections = $this->getAttributeSelections($queries);
         $hasProjection = ! empty($selections) && ! \in_array('*', $selections);
         if ($hasProjection) {
-            $options['projection'] = $this->getAttributeProjection($selections);
+            $options['projection'] = $this->getAttributeProjection($collection, $selections);
         }
 
         $options = $this->getTransactionOptions($options);
@@ -3785,9 +3785,10 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @param  array<string>  $selections
      * @return array<string, int>
      */
-    private function getAttributeProjection(array $selections): array
+    private function getAttributeProjection(Document $collection, array $selections): array
     {
         $projection = [];
+        $escaped = $this->getEscapedAttributes($collection);
 
         $internalKeys = \array_map(
             static fn (Attribute $attribute): string => $attribute->key,
@@ -3800,7 +3801,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 continue;
             }
 
-            $projection[$selection] = 1;
+            $projection[$escaped[$selection] ?? $selection] = 1;
         }
 
         $projection[Storage::UID] = 1;

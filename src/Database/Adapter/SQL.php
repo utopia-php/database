@@ -3991,7 +3991,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $allColumnNames[$column] = true;
         }
 
-        $allColumnNames = \array_map(\strval(...), \array_keys($allColumnNames));
+        $allColumnNames = \array_keys($allColumnNames);
         \sort($allColumnNames);
 
         $spatialMap = \array_fill_keys($spatialAttributes, true);
@@ -4023,7 +4023,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         } else {
             $updateColumns = \array_values(\array_filter(
                 $allColumnNames,
-                static fn (string $column): bool => ! \in_array($column, $skipColumns)
+                static fn (int|string $column): bool => ! \in_array($column, $skipColumns)
             ));
         }
 

@@ -9,29 +9,33 @@ namespace Utopia\Database\Cache;
  */
 final class Unfinished
 {
-    /** @var array<string, array<string, int>> */
+    /** @var array<string, array<string, int>> expiry of each token, by record */
     private static array $tokens = [];
 
-    public static function add(string $key, string $token): void
+    public static function add(string $key, string $token, int $timeout): void
     {
-        self::$tokens[$key][$token] = \time();
+        $now = \time();
+        foreach (self::$tokens as $held => $tokens) {
+            self::$tokens[$held] = \array_filter($tokens, static fn (int $expiry): bool => $expiry > $now);
+            if (self::$tokens[$held] === []) {
+                unset(self::$tokens[$held]);
+            }
+        }
+
+        self::$tokens[$key][$token] = $now + $timeout;
     }
 
     /**
      * @return list<string>
      */
-    public static function of(string $key, int $timeout): array
+    public static function of(string $key): array
     {
         if (! isset(self::$tokens[$key])) {
             return [];
         }
 
         $now = \time();
-        foreach (self::$tokens[$key] as $token => $leftAt) {
-            if ($leftAt + $timeout <= $now) {
-                unset(self::$tokens[$key][$token]);
-            }
-        }
+        self::$tokens[$key] = \array_filter(self::$tokens[$key], static fn (int $expiry): bool => $expiry > $now);
 
         if (self::$tokens[$key] === []) {
             unset(self::$tokens[$key]);
@@ -54,6 +58,11 @@ final class Unfinished
         if ((self::$tokens[$key] ?? null) === []) {
             unset(self::$tokens[$key]);
         }
+    }
+
+    public static function count(): int
+    {
+        return \array_sum(\array_map('count', self::$tokens));
     }
 
     public static function reset(): void

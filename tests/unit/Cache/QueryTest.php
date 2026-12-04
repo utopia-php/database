@@ -1012,6 +1012,18 @@ class QueryTest extends TestCase
         $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The release is still applied on the next access that wins');
     }
 
+    public function testUnfinishedWritersOfKeysNeverAccessedAgainExpire(): void
+    {
+        Unfinished::reset();
+        Unfinished::add('once', 'first', 1);
+        \sleep(2);
+        Unfinished::add('other', 'second', 60);
+
+        $this->assertSame(1, Unfinished::count(), 'A writer past its timeout must not stay remembered because its record is never accessed again');
+        $this->assertSame([], Unfinished::of('once'));
+        $this->assertSame(['second'], Unfinished::of('other'));
+    }
+
     public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
     {
         Unfinished::reset();

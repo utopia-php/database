@@ -31,7 +31,7 @@ final readonly class Mutation
         try {
             $this->change($key, $timeout, $token);
         } catch (\Throwable $error) {
-            Unfinished::add($key, $token);
+            Unfinished::add($key, $token, $timeout);
 
             throw $error;
         }
@@ -39,7 +39,7 @@ final readonly class Mutation
 
     private function change(string $key, int $timeout, ?string $token = null, bool $begin = false): Epoch
     {
-        $unfinished = Unfinished::of($key, $timeout);
+        $unfinished = Unfinished::of($key);
         $record = $key.'#state';
         $optional = null;
         for ($attempt = 0; $attempt < 16; $attempt++) {

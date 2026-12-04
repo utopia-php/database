@@ -244,6 +244,11 @@ class Database
      */
     protected array $queryHooks = [];
 
+    /**
+     * @var list<Hook\Preimages>
+     */
+    protected array $preimageHooks = [];
+
     /** @var Value<bool>|null Whether every lifecycle hook is silenced. */
     private ?Value $silenced = null;
 
@@ -1389,6 +1394,7 @@ class Database
      * - {@see Hook\Relationships} — relationship resolution and mutation
      * - {@see Hook\Nested} — preparation of each nested related document before a write relates it, run in registration order
      * - {@see Hook\Queries} — rewriting of a read's queries before it validates, resolves or authorizes them, run in registration order
+     * - {@see Hook\Preimages} — the rows a committed transaction's writes started from, run in registration order
      * - {@see Hook\Write} — row-level write interception (permissions, tenant)
      * - {@see Hook\Transform} — raw SQL transformation before execution
      * - {@see Invalidator} — the query cache invalidation, replacing the one setQueryCache() made
@@ -1406,6 +1412,7 @@ class Database
             && ! $hook instanceof Relationships
             && ! $hook instanceof Hook\Nested
             && ! $hook instanceof Hook\Queries
+            && ! $hook instanceof Hook\Preimages
             && ! $hook instanceof Hook\Write
             && ! $hook instanceof Transform
         ) {
@@ -1440,6 +1447,10 @@ class Database
             $this->queryHooks[] = $hook;
         }
 
+        if ($hook instanceof Hook\Preimages) {
+            $this->preimageHooks[] = $hook;
+        }
+
         if ($hook instanceof Hook\Write) {
             $this->adapter->addWriteHook($hook);
         }
@@ -1470,6 +1481,7 @@ class Database
         $this->decorators = \array_values(\array_filter($this->decorators, $kept));
         $this->nestedHooks = \array_values(\array_filter($this->nestedHooks, $kept));
         $this->queryHooks = \array_values(\array_filter($this->queryHooks, $kept));
+        $this->preimageHooks = \array_values(\array_filter($this->preimageHooks, $kept));
 
         if ($this->invalidator !== null && ! $kept($this->invalidator)) {
             $this->invalidator = null;

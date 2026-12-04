@@ -27,8 +27,14 @@ trait Transactions
 
     private bool $definitionFillsFail = false;
 
-    /** @var array<int, list<Closure(): void>> */
-    protected array $documentPurgeEvents = [];
+    /**
+     * Callbacks to run once the outermost transaction has committed, by event context: the document purge events and
+     * the pre-images its writes queued, in the order they were queued. Dropped with the savepoint, attempt or
+     * transaction that is rolled back.
+     *
+     * @var array<int, list<Closure(): void>>
+     */
+    protected array $afterCommit = [];
 
     /** @var WeakMap<Throwable, true>|null */
     private ?WeakMap $committedFailures = null;
@@ -97,7 +103,7 @@ trait Transactions
     public function withSavepoint(callable $callback, callable $fallback): mixed
     {
         $context = $this->getEventContext();
-        $queued = \count($this->documentPurgeEvents[$context] ?? []);
+        $queued = \count($this->afterCommit[$context] ?? []);
 
         $this->adapter->startTransaction();
 
@@ -114,8 +120,8 @@ trait Transactions
                 throw $error;
             }
 
-            if (isset($this->documentPurgeEvents[$context])) {
-                \array_splice($this->documentPurgeEvents[$context], $queued);
+            if (isset($this->afterCommit[$context])) {
+                \array_splice($this->afterCommit[$context], $queued);
             }
 
             return $fallback($error);
@@ -148,7 +154,7 @@ trait Transactions
     }
 
     /**
-     * Run the callback in an adapter transaction, dropping the document purge events of every attempt the adapter
+     * Run the callback in an adapter transaction, dropping the after-commit callbacks of every attempt the adapter
      * rolls back. Without savepoints a failed nested call is not rolled back, so its events stay queued. The events of
      * the last attempt also stay queued when its commit could not be confirmed.
      *
@@ -162,9 +168,9 @@ trait Transactions
     private function withAdapterTransaction(callable $callback): mixed
     {
         $context = $this->getEventContext();
-        $queued = \count($this->documentPurgeEvents[$context]);
+        $queued = \count($this->afterCommit[$context]);
         $discard = function () use ($context, $queued): void {
-            \array_splice($this->documentPurgeEvents[$context], $queued);
+            \array_splice($this->afterCommit[$context], $queued);
         };
         $returned = false;
 
@@ -193,12 +199,12 @@ trait Transactions
     }
 
     /**
-     * Fire every queued document purge event, even after one of them fails.
+     * Run every queued after-commit callback, even after one of them fails.
      *
      * @param  list<Closure(): void>  $events
      * @return Throwable|null The first failure
      */
-    private function announceDocumentPurges(array $events): ?Throwable
+    private function runAfterCommit(array $events): ?Throwable
     {
         $failure = null;
         foreach ($events as $announce) {
@@ -234,7 +240,7 @@ trait Transactions
             $this->queryCacheMutations[$context] = [];
             $this->documentCacheMutations[$context] = [];
             $this->documentCachePurges[$context] = [];
-            $this->documentPurgeEvents[$context] = [];
+            $this->afterCommit[$context] = [];
             if (! $this->adapter->inTransaction()) {
                 $this->transactionWrites[$context] = [];
             }
@@ -247,7 +253,7 @@ trait Transactions
                 $queryTokens = $this->queryCacheMutations[$context];
                 $documentTokens = $this->documentCacheMutations[$context];
                 $documents = $this->documentCachePurges[$context];
-                $purgeEvents = $this->endedInUnconfirmedCommit($error) ? $this->documentPurgeEvents[$context] : [];
+                $callbacks = $this->endedInUnconfirmedCommit($error) ? $this->afterCommit[$context] : [];
                 unset(
                     $this->queryCacheMutations[$context],
                     $this->documentCacheMutations[$context],
@@ -255,7 +261,7 @@ trait Transactions
                     $this->transactionWrites[$context],
                     $this->transactionDefinitions[$context],
                     $this->definitionRefills[$context],
-                    $this->documentPurgeEvents[$context],
+                    $this->afterCommit[$context],
                 );
                 try {
                     $this->purgeWrittenDocuments($documents);
@@ -272,7 +278,7 @@ trait Transactions
                 } catch (Throwable) {
                     // A failed restore leaves the shared tombstone fail-closed.
                 }
-                $this->announceDocumentPurges($purgeEvents);
+                $this->runAfterCommit($callbacks);
             }
 
             throw $error;
@@ -282,7 +288,7 @@ trait Transactions
             $queryTokens = $this->queryCacheMutations[$context];
             $documentTokens = $this->documentCacheMutations[$context];
             $documents = $this->documentCachePurges[$context];
-            $purgeEvents = $this->documentPurgeEvents[$context];
+            $callbacks = $this->afterCommit[$context];
             $refills = $this->definitionRefills[$context] ?? [];
             unset(
                 $this->queryCacheMutations[$context],
@@ -291,12 +297,12 @@ trait Transactions
                 $this->transactionWrites[$context],
                 $this->transactionDefinitions[$context],
                 $this->definitionRefills[$context],
-                $this->documentPurgeEvents[$context],
+                $this->afterCommit[$context],
             );
 
             $this->invalidateCommitted($documents, $documentTokens, $queryTokens);
 
-            $failure = $this->announceDocumentPurges($purgeEvents);
+            $failure = $this->runAfterCommit($callbacks);
             if ($failure !== null) {
                 $this->committedFailures ??= new WeakMap();
                 $this->committedFailures[$failure] = true;

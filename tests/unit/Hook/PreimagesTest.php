@@ -1,0 +1,367 @@
+<?php
+
+namespace Tests\Unit\Hook;
+
+use PDO;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Tests\Unit\Event\HookFixture;
+use Utopia\Cache\Adapter\None;
+use Utopia\Cache\Cache;
+use Utopia\Database\Adapter\Memory;
+use Utopia\Database\Adapter\SQLite;
+use Utopia\Database\Attribute;
+use Utopia\Database\Collection;
+use Utopia\Database\Database;
+use Utopia\Database\Document;
+use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Hook\Permissions;
+use Utopia\Database\Hook\Relationships;
+use Utopia\Database\Permission;
+use Utopia\Database\Query;
+use Utopia\Database\Relationship;
+use Utopia\Database\RelationshipDeleteAction;
+use Utopia\Database\Role;
+use Utopia\Database\Validator\Authorization;
+
+final class PreimagesTest extends TestCase
+{
+    private const string POSTS = HookFixture::COLLECTION;
+
+    /**
+     * @return array<string, array{callable(): Database}>
+     */
+    public static function databases(): array
+    {
+        return [
+            'memory' => [HookFixture::memory(...)],
+            'sqlite' => [HookFixture::sqlite(...)],
+        ];
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testEachSingleWriteGivesTheRowItLocked(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b']);
+
+        $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+        $database->increaseDocumentAttribute(self::POSTS, 'a', 'views', 5);
+        $database->decreaseDocumentAttribute(self::POSTS, 'a', 'views', 2);
+        $database->deleteDocument(self::POSTS, 'b');
+
+        $this->assertSame(['posts/a', 'posts/a', 'posts/a', 'posts/b'], $recorder->names());
+        $this->assertSame(['a', 'changed', 'changed', 'b'], $this->values($recorder, 'title'));
+        $this->assertEquals([1, 1, 6, 2], $this->values($recorder, 'views'));
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testCreatesAreGivenAsNotStoredWithTheirSequence(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, []);
+
+        $created = $database->createDocument(self::POSTS, $this->post('a'));
+        $database->createDocuments(self::POSTS, [$this->post('b'), $this->post('c')]);
+
+        $this->assertSame(['posts/a:absent', 'posts/b:absent', 'posts/c:absent'], $recorder->names());
+        $this->assertNotNull($created->getSequence());
+        $this->assertEquals($created->getSequence(), $recorder->captured[0]->sequence);
+        foreach ($recorder->captured as $preimage) {
+            $this->assertNotNull($preimage->sequence, "{$preimage->id} must carry its sequence");
+        }
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testNothingIsGivenBeforeTheOutermostTransactionCommits(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b', 'c']);
+        $during = null;
+
+        $database->withTransaction(function () use ($database, $recorder, &$during): void {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'first']));
+            $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['b'])]);
+            $database->createDocument(self::POSTS, $this->post('d'));
+            $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']), [Query::equal('$id', ['c'])]);
+            $database->deleteDocument(self::POSTS, 'a');
+            $during = $recorder->names();
+        });
+
+        $this->assertSame([], $during);
+        $this->assertSame(['posts/a', 'posts/b', 'posts/d:absent', 'posts/c', 'posts/a'], $recorder->names());
+        $this->assertSame(['a', 'b', null, 'c', 'first'], $this->values($recorder, 'title'));
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testARolledBackTransactionGivesNothing(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b']);
+
+        $failure = null;
+        try {
+            $database->withTransaction(function () use ($database): void {
+                $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'lost']));
+                $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['b'])]);
+                $database->createDocument(self::POSTS, $this->post('c'));
+                throw new \RuntimeException('Rolled back');
+            });
+        } catch (\RuntimeException $error) {
+            $failure = $error->getMessage();
+        }
+
+        $this->assertSame('Rolled back', $failure);
+
+        $this->assertSame([], $recorder->names());
+        $this->assertSame('a', $database->getDocument(self::POSTS, 'a')->getAttribute('title'));
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testARolledBackSavepointGivesNothingOfItsOwnInsideACommittedTransaction(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b', 'c']);
+
+        $database->withTransaction(function () use ($database): void {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'kept']));
+            $database->withSavepoint(
+                function () use ($database): void {
+                    $database->updateDocument(self::POSTS, 'b', new Document(['title' => 'lost']));
+                    $database->createDocument(self::POSTS, $this->post('d'));
+                    throw new \RuntimeException('Savepoint rolled back');
+                },
+                static fn (\Throwable $error): null => null,
+            );
+            $database->deleteDocument(self::POSTS, 'c');
+        });
+
+        $this->assertSame(['posts/a', 'posts/c'], $recorder->names());
+        $this->assertSame('b', $database->getDocument(self::POSTS, 'b')->getAttribute('title'));
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testACreateRefusedAsADuplicateGivesNothing(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a']);
+
+        try {
+            $database->createDocument(self::POSTS, $this->post('a'));
+            $this->fail('The create must be refused');
+        } catch (DuplicateException) {
+        }
+        try {
+            $database->withTransaction(function () use ($database): void {
+                $database->createDocument(self::POSTS, $this->post('b'));
+                $database->createDocument(self::POSTS, $this->post('a'));
+            });
+            $this->fail('The transaction must be refused');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertSame([], $recorder->names());
+        $this->assertTrue($database->getDocument(self::POSTS, 'b')->isEmpty());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testABatchGivesEachRowReadAgainInItsTransaction(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b', 'c']);
+
+        $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']), [Query::equal('$id', ['a', 'b']), Query::orderAsc('views')]);
+        $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['b', 'c']), Query::orderAsc('views')]);
+
+        $this->assertSame(['posts/a', 'posts/b', 'posts/b', 'posts/c'], $recorder->names());
+        $this->assertSame(['a', 'b', 'batch', 'c'], $this->values($recorder, 'title'));
+    }
+
+    public function testUpsertsAndCreatesThatSkipDuplicatesGiveNothing(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
+
+        $database->upsertDocument(self::POSTS, new Document([Document::ID => 'a', 'title' => 'upserted', 'views' => 9]));
+        $database->upsertDocument(self::POSTS, $this->post('b'));
+        $database->ignoreDuplicates(fn (): int => $database->createDocuments(self::POSTS, [$this->post('a'), $this->post('c')]));
+
+        $this->assertSame([], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testWithoutAHookNothingIsGivenAndARemovedHookIsNotCalled(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a']);
+        $database->removeHook($recorder);
+
+        $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+        $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['a'])]);
+
+        $this->assertSame([], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testAHookThatThrowsDoesNotFailTheWriteOrTheOtherHooks(callable $make): void
+    {
+        $database = $make();
+        HookFixture::seed($database, ['a']);
+        $failing = new PreimagesRecorder(throws: true);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($failing)->addHook($recorder);
+
+        $updated = $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+
+        $this->assertSame('changed', $updated->getAttribute('title'));
+        $this->assertSame(['posts/a'], $failing->names());
+        $this->assertSame(['posts/a'], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testTheRowIsGivenAsStoredWithItsEncryptedAttributeStillEncrypted(callable $make): void
+    {
+        $database = $make();
+        $sql = $database->getAdapter() instanceof SQLite;
+        $database->addFilter(
+            'encrypt',
+            static fn (mixed $value): string => \base64_encode(\strrev((string) \json_encode($value))),
+            static fn (mixed $value): mixed => \is_string($value) ? \json_decode(\strrev((string) \base64_decode($value)), true) : $value,
+        );
+        $database->createCollection(Collection::create(
+            id: 'secrets',
+            attributes: [Attribute::string(key: 'secret', size: 256, filters: ['encrypt']), Attribute::string(key: 'tags', size: 16, array: true)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any()), Permission::update(Role::any())],
+        ));
+        $database->createDocument('secrets', new Document([Document::ID => 's1', 'secret' => 'plain text', 'tags' => ['x', 'y']]));
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        $updated = $database->updateDocument('secrets', 's1', new Document(['tags' => ['z']]));
+
+        $this->assertSame('plain text', $updated->getAttribute('secret'));
+        $this->assertSame(['secrets/s1'], $recorder->names());
+        $before = $recorder->captured[0]->before;
+        $this->assertNotNull($before);
+        $stored = $before->getAttribute('secret');
+        $this->assertIsString($stored);
+        $this->assertStringNotContainsString('plain text', $stored);
+        $this->assertSame($sql ? '["x","y"]' : ['x', 'y'], $before->getAttribute('tags'), 'An array attribute is given as the adapter stores it');
+        $this->assertSame('s1', $before->getId());
+        $this->assertNotNull($before->getSequence());
+    }
+
+    public function testOnlyARegisteredHookCostsABatchItsExtraReads(): void
+    {
+        $counts = [];
+        foreach ([false, true] as $hooked) {
+            $adapter = new CountingSQLite(new PDO('sqlite::memory:'));
+            $database = HookFixture::database($adapter);
+            HookFixture::seed($database, ['a', 'b', 'c']);
+            if ($hooked) {
+                $database->addHook(new PreimagesRecorder());
+            }
+            $adapter->take();
+
+            $database->createDocuments(self::POSTS, [$this->post('d'), $this->post('e')]);
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+            $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']), [Query::equal('$id', ['a', 'b'])]);
+            $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['b', 'c'])]);
+
+            $counts[$hooked ? 'hooked' : 'plain'] = $adapter->take();
+        }
+
+        [$reads, $lookups] = $counts['plain'];
+        $this->assertSame([$reads + 4, $lookups + 1], $counts['hooked']);
+    }
+
+    public function testACascadeGivesTheRowsItDeletesAndUpdates(): void
+    {
+        $authorization = new Authorization();
+        $authorization->addRole(Role::any()->toString());
+        $database = new Database(new Memory(), new Cache(new None()));
+        $database->setAuthorization($authorization)->setDatabase('preimages')->setNamespace('preimages_'.\uniqid());
+        $database->create();
+        $database->addHook(new Relationships());
+        $database->addHook(new Permissions());
+        $permissions = [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+            Permission::delete(Role::any()),
+        ];
+        foreach (['artists', 'albums'] as $collection) {
+            $database->createCollection(Collection::create(
+                id: $collection,
+                attributes: [Attribute::string(key: 'status', size: 16)],
+                permissions: $permissions,
+                documentSecurity: false,
+            ));
+        }
+        $database->createRelationship('artists', Relationship::oneToMany('albums', key: 'albums', twoWay: true, twoWayKey: 'artist', onDelete: RelationshipDeleteAction::Cascade));
+        $database->createDocument('albums', new Document(['$id' => 'b1', 'status' => 'open']));
+        $database->createDocument('albums', new Document(['$id' => 'b2', 'status' => 'open']));
+        $database->createDocument('artists', new Document(['$id' => 'a1', 'status' => 'open', 'albums' => ['b1', 'b2']]));
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        $this->assertTrue($database->deleteDocument('artists', 'a1'));
+
+        $names = $recorder->names();
+        \sort($names);
+        $this->assertSame(['albums/b1', 'albums/b2', 'artists/a1'], \array_values(\array_unique($names)));
+        $this->assertTrue($database->getDocument('albums', 'b1')->isEmpty());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     * @param  list<string>  $ids
+     * @return array{Database, PreimagesRecorder}
+     */
+    private function recorded(callable $make, array $ids): array
+    {
+        $database = $make();
+        HookFixture::seed($database, $ids);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        return [$database, $recorder];
+    }
+
+    private function post(string $id): Document
+    {
+        return new Document([Document::ID => $id, 'title' => $id, 'views' => 1]);
+    }
+
+    /**
+     * @return list<mixed> The attribute of each pre-image's row, null where none was stored
+     */
+    private function values(PreimagesRecorder $recorder, string $attribute): array
+    {
+        return \array_map(
+            static fn ($preimage): mixed => $preimage->before?->getAttribute($attribute),
+            $recorder->captured,
+        );
+    }
+}

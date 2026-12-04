@@ -5,7 +5,9 @@ namespace Tests\Unit\Hook;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Tests\Unit\Cache\CountingCache;
 use Tests\Unit\Event\HookFixture;
+use Utopia\Cache\Adapter\Memory as CacheMemory;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Memory;
@@ -462,6 +464,27 @@ final class PreimagesTest extends TestCase
         $mirror->updateDocument(self::POSTS, 'a', new Document(['title' => 'again']));
 
         $this->assertSame(['posts/a'], $recorder->names());
+    }
+
+    public function testADocumentWrittenTwiceInATransactionIsGivenTwiceWithAVersionedCache(): void
+    {
+        $cache = new Cache(new CountingCache(new CacheMemory()));
+        $database = HookFixture::database(new SQLite(new PDO('sqlite::memory:')), $cache);
+        HookFixture::seed($database, ['a']);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+        $database->getDocument(self::POSTS, 'a');
+
+        $database->withTransaction(function () use ($database): void {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'first']));
+            $database->getDocument(self::POSTS, 'a');
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'second']));
+            $database->deleteDocument(self::POSTS, 'a');
+        });
+
+        $this->assertTrue($cache->supportsVersioning());
+        $this->assertSame(['posts/a', 'posts/a', 'posts/a'], $recorder->names());
+        $this->assertSame(['a', 'first', 'second'], $this->values($recorder, 'title'));
     }
 
     public function testACascadeGivesTheRowsItDeletesAndUpdates(): void

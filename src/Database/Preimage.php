@@ -7,8 +7,8 @@ namespace Utopia\Database;
  * transaction has committed.
  *
  * A pre-image says that the row was locked for a write in a transaction that committed. It does not say the row was
- * changed: an update that changes nothing, or a write refused after the lock without failing the transaction, has
- * one too.
+ * changed: an update that changes nothing, or an update or delete of a row whose time to live has passed, which
+ * writes nothing and does not fail, has one too. Each hook is given its own copy.
  */
 final readonly class Preimage
 {
@@ -22,8 +22,9 @@ final readonly class Preimage
      * @param  int|string|null  $tenant  The tenant the row belongs to: the document's under tenant per document,
      *                                   otherwise the adapter's
      * @param  int|string|null  $sequence  The sequence the document was created with, for a create; null otherwise
-     * @param  bool  $confirmed  False when the commit could not be confirmed ({@see Exception\Unconfirmed}): the
-     *                           write may or may not be stored
+     * @param  bool  $confirmed  False when the commit could not be confirmed ({@see Exception\Unconfirmed}), or when
+     *                           the write ran in a transaction its caller opened on the adapter, whose commit the
+     *                           database does not see: the write may or may not be stored
      */
     public function __construct(
         public string $collection,

@@ -614,10 +614,9 @@ trait Documents
         $hooks = $this->preimageHooks;
 
         $this->afterCommit[$context][] = static function (bool $confirmed) use ($hooks, $collection, $id, $before, $tenant, $sequence): void {
-            $preimage = new Preimage($collection, $id, $before, $tenant, $sequence, $confirmed);
             foreach ($hooks as $hook) {
                 try {
-                    $hook->capture($preimage);
+                    $hook->capture(new Preimage($collection, $id, $before === null ? null : clone $before, $tenant, $sequence, $confirmed));
                 } catch (Throwable $error) {
                     Console::warning('Warning: Failed to give a pre-image to '.$hook::class.': '.$error->getMessage());
                 }
@@ -629,7 +628,8 @@ trait Documents
      * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
      * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
      * their sequences, whatever order the batch was found in, so two batches over the same rows lock them alike. A
-     * row gone since was not locked and is not written, so it has no pre-image.
+     * row gone since, or replaced by another row under its id, is not the row the batch writes, so it has no
+     * pre-image.
      *
      * @param  array<Document>  $documents
      */
@@ -646,7 +646,7 @@ trait Documents
                 $row = $this->authorization->skip(
                     fn (): Document => $this->adapter->getDocument($collection, $document->getId(), [], true)
                 );
-                if (! $row->isEmpty()) {
+                if (! $row->isEmpty() && (string) $row->getSequence() === (string) $document->getSequence()) {
                     $this->capturePreimage($collection, $document->getId(), $row);
                 }
             });
@@ -1357,10 +1357,12 @@ trait Documents
                 }
 
                 $document = $this->adapter->createDocument($collection, $document);
-                $this->withDocumentTenant(
-                    $document,
-                    fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
-                );
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1444,10 +1446,12 @@ trait Documents
 
             foreach ($documents as [$collection, $document]) {
                 $document = $this->adapter->createDocument($collection, $document);
-                $this->withDocumentTenant(
-                    $document,
-                    fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
-                );
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1725,7 +1729,8 @@ trait Documents
                 function () use ($collection, $chunk): array {
                     $batch = $this->adapter->createDocuments($collection, $chunk);
                     if ($this->preimageHooks !== [] && ! $this->ignoringDuplicates()->get()) {
-                        foreach ($this->adapter->getSequences($collection, $batch) as $created) {
+                        $copies = \array_map(static fn (Document $document): Document => clone $document, $batch);
+                        foreach ($this->adapter->getSequences($collection, $copies) as $created) {
                             $this->withDocumentTenant(
                                 $created,
                                 fn () => $this->capturePreimage($collection, $created->getId(), null, $created->getSequence()),

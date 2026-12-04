@@ -14,19 +14,27 @@ use Utopia\Query\Hook;
  * their rows, and never for a write that was rolled back, whether by the transaction, by one of its retried attempts
  * or by a savepoint ({@see Database::withSavepoint()}) inside a transaction that went on to commit. After a commit
  * that could not be confirmed the pre-images are still given, marked {@see Preimage::$confirmed} false: the writes
- * may or may not be stored.
+ * may or may not be stored. The same goes for a write made inside a transaction the caller opened on the adapter
+ * itself (startTransaction()), which the database does not see commit: its pre-images are given when the write
+ * returns, marked not confirmed. On an adapter without transactions a write that fails part-way gives nothing, though
+ * some of its rows may be stored.
  *
  * updateDocument(), deleteDocument(), increaseDocumentAttribute() and decreaseDocumentAttribute() give the row they
  * already load for update, so a registered hook costs them a copy of that row and no query. updateDocuments() and
  * deleteDocuments() find their documents before their transaction starts, so with a hook registered they read each
- * row of a batch again, for update, inside it, in the order of the rows' sequences; a row gone by then was not
- * locked and gives nothing. A getDocument() for update that selects or joins gives nothing either. createDocument() and
+ * row of a batch again, for update, inside it, in the order of the rows' sequences (their natural order as text,
+ * which is the engine's for integer sequences); a row gone by then, or replaced under its id, is not written and
+ * gives nothing. A getDocument() for update that selects or joins gives nothing either. createDocument() and
  * createDocuments() give each created document as not stored, with the sequence it was created with, which costs
  * createDocuments() a read of its batch's sequences. createDocuments() told to skip duplicates, upsertDocument() and
- * upsertDocuments() give nothing.
+ * upsertDocuments() give nothing for the documents they write; the writes a relationship makes for those documents
+ * go through the other methods and give theirs, so what such a call gives is partial.
  *
- * A row is given each time a write locks it, so a document written twice in a transaction is given twice, the second
- * time as the first write left it. A pre-image is not proof of a change: see {@see Preimage}.
+ * A row is given each time it is locked, as it is stored at that lock. A document written twice in a transaction is
+ * given twice, the second time as the first write left it, and a relationship that locks the row its write is
+ * about to lock gives it twice unchanged: keep the first per document for the row before the transaction. The
+ * absence of a pre-image is not proof that nothing was written, and a pre-image is not proof of a change: see
+ * {@see Preimage}.
  *
  * silent() does not silence it, unlike a {@see Lifecycle} hook: it reports what was stored, whoever listens to the
  * events. A hook added to a {@see \Utopia\Database\Mirror} is given the source's writes, not the destination's.

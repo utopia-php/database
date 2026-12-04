@@ -116,12 +116,12 @@ trait Transactions
                 throw $error;
             }
 
-            if (! $rolledBack || $this->adapter->isRetryable($error)) {
-                throw $error;
+            if ($rolledBack && isset($this->afterCommit[$context])) {
+                \array_splice($this->afterCommit[$context], $queued);
             }
 
-            if (isset($this->afterCommit[$context])) {
-                \array_splice($this->afterCommit[$context], $queued);
+            if (! $rolledBack || $this->adapter->isRetryable($error)) {
+                throw $error;
             }
 
             return $fallback($error);
@@ -303,7 +303,8 @@ trait Transactions
 
             $this->invalidateCommitted($documents, $documentTokens, $queryTokens);
 
-            $failure = $this->runAfterCommit($callbacks);
+            // A transaction the caller opened on the adapter is still open: its commit is the caller's.
+            $failure = $this->runAfterCommit($callbacks, ! $this->adapter->inTransaction());
             if ($failure !== null) {
                 $this->committedFailures ??= new WeakMap();
                 $this->committedFailures[$failure] = true;

@@ -1447,7 +1447,7 @@ class Database
             $this->queryHooks[] = $hook;
         }
 
-        if ($hook instanceof Hook\Preimages) {
+        if ($hook instanceof Hook\Preimages && ! \in_array($hook, $this->preimageHooks, true)) {
             $this->preimageHooks[] = $hook;
         }
 

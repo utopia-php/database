@@ -487,6 +487,132 @@ final class PreimagesTest extends TestCase
         $this->assertSame(['a', 'first', 'second'], $this->values($recorder, 'title'));
     }
 
+    public function testAWriteInATransactionTheCallerOpenedOnTheAdapterIsGivenNotConfirmed(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
+
+        $database->getAdapter()->startTransaction();
+        $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'lost']));
+        $database->getAdapter()->rollbackTransaction();
+
+        $this->assertSame(['posts/a'], $recorder->names());
+        $this->assertFalse($recorder->captured[0]->confirmed);
+        $this->assertSame('a', $database->getDocument(self::POSTS, 'a')->getAttribute('title'));
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testABatchDeleteLocksItsRowsInSequenceOrder(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b', 'c']);
+
+        $database->deleteDocuments(self::POSTS, [Query::orderDesc('views')]);
+
+        $this->assertSame(['posts/a', 'posts/b', 'posts/c'], $recorder->names());
+    }
+
+    public function testABatchRowReplacedUnderItsIdSinceItWasFoundGivesNothing(): void
+    {
+        $adapter = new ReplacedRowSQLite(new PDO('sqlite::memory:'));
+        $database = HookFixture::database($adapter);
+        HookFixture::seed($database, ['a', 'b']);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+        $adapter->replaced = 'a';
+
+        $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']));
+
+        $this->assertSame(['posts/b'], $recorder->names());
+    }
+
+    public function testASavepointRolledBackByARetryableFailureGivesNothingOfItsOwn(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a', 'b']);
+
+        $database->withTransaction(function () use ($database): void {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'kept']));
+            try {
+                $database->withSavepoint(
+                    function () use ($database): void {
+                        $database->updateDocument(self::POSTS, 'b', new Document(['title' => 'lost']));
+                        throw new TransactionException('Retryable');
+                    },
+                    static fn (\Throwable $error): null => null,
+                );
+            } catch (TransactionException) {
+            }
+        });
+
+        $this->assertSame(['posts/a'], $recorder->names());
+    }
+
+    public function testACommitThatCouldNotBeConfirmedMarksABatchToo(): void
+    {
+        $adapter = new FailingCommitSQLite(new PDO('sqlite::memory:'));
+        $database = HookFixture::database($adapter);
+        HookFixture::seed($database, ['a', 'b']);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+        $adapter->failNextCommit(new UnconfirmedException('The commit could not be confirmed'));
+
+        try {
+            $database->deleteDocuments(self::POSTS);
+        } catch (UnconfirmedException) {
+        }
+
+        $this->assertSame(['posts/a', 'posts/b'], $recorder->names());
+        $this->assertSame([false, false], \array_map(static fn ($preimage): bool => $preimage->confirmed, $recorder->captured));
+    }
+
+    public function testAHookThatIsAlsoALifecycleHookIsGivenAMirrorsWritesOnce(): void
+    {
+        $mirror = new Mirror(HookFixture::memory(), HookFixture::memory());
+        HookFixture::seed($mirror, ['a']);
+        $recorder = new PreimagesLifecycleRecorder();
+        $mirror->addHook($recorder);
+
+        $mirror->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+
+        $this->assertSame(['posts/a'], $recorder->captured);
+    }
+
+    public function testABatchCreateWithAHookLeavesTheCallersDocumentsAsWithoutOne(): void
+    {
+        $sequences = [];
+        foreach ([false, true] as $hooked) {
+            $database = HookFixture::sqlite();
+            if ($hooked) {
+                $database->addHook(new PreimagesRecorder());
+            }
+            $documents = [$this->post('a'), $this->post('b')];
+            $database->createDocuments(self::POSTS, $documents);
+            $sequences[] = \array_map(static fn (Document $document): bool => $document->getSequence() !== null, $documents);
+        }
+
+        $this->assertSame($sequences[0], $sequences[1]);
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testEachHookIsGivenItsOwnCopy(callable $make): void
+    {
+        $database = $make();
+        HookFixture::seed($database, ['a']);
+        $first = new PreimagesRecorder();
+        $second = new PreimagesRecorder();
+        $database->addHook($first)->addHook($second)->addHook($first);
+
+        $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+
+        $this->assertCount(1, $first->captured);
+        $this->assertNotSame($first->captured[0]->before, $second->captured[0]->before);
+        $this->assertEquals($first->captured[0]->before, $second->captured[0]->before);
+    }
+
     public function testACascadeGivesTheRowsItDeletesAndUpdates(): void
     {
         $authorization = new Authorization();
@@ -519,9 +645,7 @@ final class PreimagesTest extends TestCase
 
         $this->assertTrue($database->deleteDocument('artists', 'a1'));
 
-        $names = $recorder->names();
-        \sort($names);
-        $this->assertSame(['albums/b1', 'albums/b2', 'artists/a1'], \array_values(\array_unique($names)));
+        $this->assertSame(['artists/a1', 'albums/b1', 'albums/b2'], $recorder->names());
         $this->assertTrue($database->getDocument('albums', 'b1')->isEmpty());
     }
 

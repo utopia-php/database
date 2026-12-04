@@ -1841,7 +1841,8 @@ class Mirror extends Database
      * give it IDs the source does not have. A queries hook runs once on each read of the mirror, which serves its
      * reads, and never on the destination. One that is also a lifecycle hook is registered on the source too, as every
      * lifecycle hook is, so it also rewrites the reads made on the source directly, though never those a write makes.
-     * A pre-images hook is registered on the source, whose writes it is given, and never on the destination.
+     * A pre-images hook is registered once on the source, whose writes it is given, and never on the mirror itself or
+     * the destination, so a read for update made on the mirror gives it nothing.
      */
     #[\Override]
     public function addHook(\Utopia\Query\Hook $hook): static
@@ -1873,7 +1874,10 @@ class Mirror extends Database
         }
 
         if ($hook instanceof Preimages) {
-            $this->source->addHook($hook);
+            $this->preimageHooks = [];
+            if (! $hook instanceof Lifecycle && ! $hook instanceof Invalidator) {
+                $this->source->addHook($hook);
+            }
         }
 
         if ($hook instanceof Write) {

@@ -411,6 +411,37 @@ final class PreimagesTest extends TestCase
         $this->assertSame(['a:7', 'b:8', 'c:9', 'b:8'], $tenants);
     }
 
+    public function testABatchUnderTenantPerDocumentGivesOnlyItsOwnTenantsRowsAlsoWithASelect(): void
+    {
+        $authorization = new Authorization();
+        $authorization->addRole(Role::any()->toString());
+        $database = (new Database(new Memory(), new Cache(new None())))
+            ->setAuthorization($authorization)
+            ->setDatabase('preimages_batch_tenants')
+            ->setNamespace('preimages_batch_tenants_'.\uniqid())
+            ->setSharedTables(true)
+            ->setTenant(null)
+            ->setTenantPerDocument(true);
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::POSTS,
+            attributes: [Attribute::string(key: 'title', size: 64)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any()), Permission::update(Role::any()), Permission::delete(Role::any())],
+        ));
+        foreach ([7, 8] as $tenant) {
+            $database->createDocument(self::POSTS, new Document([Document::ID => 'same', '$tenant' => $tenant, 'title' => 'tenant '.$tenant]));
+        }
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        $database->withTenant(8, fn (): int => $database->updateDocuments(self::POSTS, new Document(['title' => 'changed']), [Query::select(['title'])]));
+        $database->withTenant(8, fn (): int => $database->deleteDocuments(self::POSTS, [Query::select(['title'])]));
+
+        $given = \array_map(static fn ($preimage): string => $preimage->tenant.':'.$preimage->before?->getAttribute('title'), $recorder->captured);
+        $this->assertSame(['8:tenant 8', '8:changed'], $given);
+        $this->assertSame('tenant 7', $database->withTenant(7, fn (): Document => $database->getDocument(self::POSTS, 'same'))->getAttribute('title'));
+    }
+
     /**
      * @param  callable(): Database  $make
      */

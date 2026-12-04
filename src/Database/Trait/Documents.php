@@ -639,6 +639,11 @@ trait Documents
             return;
         }
 
+        if ($this->hasSharedTables() && $this->isTenantPerDocument()) {
+            // Without its tenant a found document cannot be told from another tenant's row under the same id.
+            $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
+        }
+
         \usort($documents, static fn (Document $a, Document $b): int => \strnatcmp((string) $a->getSequence(), (string) $b->getSequence()));
 
         foreach ($documents as $document) {

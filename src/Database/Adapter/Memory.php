@@ -1354,7 +1354,7 @@ class Memory extends Adapter implements Feature\Relationships
         // document; absent columns retain their previous values. The wrapper
         // relies on this for relationship updates, where it removes
         // unchanged relationship keys before calling the adapter.
-        $row = \array_merge($existing, $update);
+        $row = \array_replace($existing, $update);
 
         // Compute new signatures against the merged row so attributes the
         // sparse update did not touch still contribute to the unique-index
@@ -1505,7 +1505,7 @@ class Memory extends Adapter implements Feature\Relationships
             $resolved = $this->applyOperators($attributes, $existingRow);
 
             $merged = ! empty($resolved)
-                ? Document::fromStorage(\array_merge(
+                ? Document::fromStorage(\array_replace(
                     $this->rowToDocument($existingRow),
                     $resolved,
                     [Document::ID => $uid]

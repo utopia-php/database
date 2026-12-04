@@ -165,7 +165,20 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     public function __construct(Client $client)
     {
         $this->client = $client;
+        $this->database = $client->getDatabase();
         $this->client->connect();
+    }
+
+    /**
+     * Points the client at the database too, so operations follow it like every other adapter's.
+     */
+    #[\Override]
+    public function setDatabase(string $name): static
+    {
+        parent::setDatabase($name);
+        $this->client->setDatabase($this->getDatabase());
+
+        return $this;
     }
 
     #[\Override]
@@ -664,8 +677,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * Moves every collection into the new database with `renameCollection`, then drops the emptied one. A failure
      * part way moves the collections already moved back, newest first, and is thrown. A sharded cluster cannot move
      * a collection between databases, so it refuses the rename, as do shared tables, whose database other tenants
-     * share. The client stays bound to the database it was built for: address the renamed one with a client built
-     * for it.
+     * share. {@see Database::update()} then points this adapter, and so its client, at the new name.
      *
      * @throws DatabaseException
      */
@@ -778,7 +790,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * An empty database name asks the database the client was built for.
+     * An empty database name asks the current database.
      */
     #[\Override]
     public function collectionExists(string $database, string $collection): bool

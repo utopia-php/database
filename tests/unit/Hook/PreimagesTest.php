@@ -437,8 +437,8 @@ final class PreimagesTest extends TestCase
         $database->withTenant(8, fn (): int => $database->updateDocuments(self::POSTS, new Document(['title' => 'changed']), [Query::select(['title'])]));
         $database->withTenant(8, fn (): int => $database->deleteDocuments(self::POSTS, [Query::select(['title'])]));
 
-        $given = \array_map(static fn ($preimage): string => $preimage->tenant.':'.$preimage->before?->getAttribute('title'), $recorder->captured);
-        $this->assertSame(['8:tenant 8', '8:changed'], $given);
+        $given = \array_map(static fn ($preimage): array => [$preimage->tenant, $preimage->before?->getAttribute('title')], $recorder->captured);
+        $this->assertSame([[8, 'tenant 8'], [8, 'changed']], $given);
         $this->assertSame('tenant 7', $database->withTenant(7, fn (): Document => $database->getDocument(self::POSTS, 'same'))->getAttribute('title'));
     }
 

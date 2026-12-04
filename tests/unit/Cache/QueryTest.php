@@ -1024,6 +1024,18 @@ class QueryTest extends TestCase
         $this->assertSame(['second'], Unfinished::of('other'));
     }
 
+    public function testTheFirstFailureOfASecondSweepsExpiredWriters(): void
+    {
+        Unfinished::reset();
+        Unfinished::add('expiring', 'old', 1);
+        \sleep(2);
+        Unfinished::add('burst', 'first', 60);
+        Unfinished::add('expiring', 'fresh', 60);
+
+        $this->assertSame(2, Unfinished::count(), 'The first failure of a second sweeps expired writers');
+        $this->assertSame(['fresh'], Unfinished::of('expiring'));
+    }
+
     public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
     {
         Unfinished::reset();

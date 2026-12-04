@@ -12,17 +12,23 @@ final class Unfinished
     /** @var array<string, array<string, int>> expiry of each token, by record */
     private static array $tokens = [];
 
+    private static int $sweptAt = 0;
+
     public static function add(string $key, string $token, int $timeout): void
     {
         $now = \time();
+        self::$tokens[$key][$token] = $now + $timeout;
+        if (self::$sweptAt === $now) {
+            return;
+        }
+
+        self::$sweptAt = $now;
         foreach (self::$tokens as $held => $tokens) {
             self::$tokens[$held] = \array_filter($tokens, static fn (int $expiry): bool => $expiry > $now);
             if (self::$tokens[$held] === []) {
                 unset(self::$tokens[$held]);
             }
         }
-
-        self::$tokens[$key][$token] = $now + $timeout;
     }
 
     /**
@@ -68,5 +74,6 @@ final class Unfinished
     public static function reset(): void
     {
         self::$tokens = [];
+        self::$sweptAt = 0;
     }
 }

@@ -30,9 +30,9 @@ trait Transactions
     /**
      * Callbacks to run once the outermost transaction has committed, by event context: the document purge events and
      * the pre-images its writes queued, in the order they were queued. Dropped with the savepoint, attempt or
-     * transaction that is rolled back.
+     * transaction that is rolled back. Each is told whether the commit was confirmed.
      *
-     * @var array<int, list<Closure(): void>>
+     * @var array<int, list<Closure(bool): void>>
      */
     protected array $afterCommit = [];
 
@@ -201,15 +201,16 @@ trait Transactions
     /**
      * Run every queued after-commit callback, even after one of them fails.
      *
-     * @param  list<Closure(): void>  $events
+     * @param  list<Closure(bool): void>  $events
+     * @param  bool  $confirmed  False after a commit that could not be confirmed
      * @return Throwable|null The first failure
      */
-    private function runAfterCommit(array $events): ?Throwable
+    private function runAfterCommit(array $events, bool $confirmed = true): ?Throwable
     {
         $failure = null;
         foreach ($events as $announce) {
             try {
-                $announce();
+                $announce($confirmed);
             } catch (Throwable $error) {
                 $failure ??= $error;
             }
@@ -278,7 +279,7 @@ trait Transactions
                 } catch (Throwable) {
                     // A failed restore leaves the shared tombstone fail-closed.
                 }
-                $this->runAfterCommit($callbacks);
+                $this->runAfterCommit($callbacks, false);
             }
 
             throw $error;

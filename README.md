@@ -366,12 +366,12 @@ use Utopia\Database\Preimage;
 
 final class Trail implements Preimages
 {
-    /** @var list<Preimage> */
+    /** @var array<string, Preimage> What each document was before the transaction's first write to it */
     public array $before = [];
 
     public function capture(Preimage $preimage): void
     {
-        $this->before[] = $preimage;
+        $this->before[$preimage->collection.'/'.$preimage->id] ??= $preimage;
     }
 }
 

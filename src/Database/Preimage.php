@@ -15,10 +15,15 @@ final readonly class Preimage
     /**
      * @param  string  $collection  The collection's id
      * @param  string  $id  The id the document was stored under before the write, or the id it was created with
-     * @param  Document|null  $before  The row as the adapter returned it, before casting and decode filters, so an
-     *                                  encrypted attribute is still encrypted; null when no such row was stored
-     * @param  int|string|null  $tenant  The adapter's tenant when the row was read
+     * @param  Document|null  $before  The whole row as the adapter returned it, before casting and decode filters,
+     *                                  so an encrypted attribute is still encrypted and the shape is the adapter's:
+     *                                  a SQL adapter gives an array attribute as its JSON string, MongoDB and Memory
+     *                                  as an array. Null for a create: no row was stored under the id
+     * @param  int|string|null  $tenant  The tenant the row belongs to: the document's under tenant per document,
+     *                                   otherwise the adapter's
      * @param  int|string|null  $sequence  The sequence the document was created with, for a create; null otherwise
+     * @param  bool  $confirmed  False when the commit could not be confirmed ({@see Exception\Unconfirmed}): the
+     *                           write may or may not be stored
      */
     public function __construct(
         public string $collection,
@@ -26,6 +31,7 @@ final readonly class Preimage
         public ?Document $before,
         public int|string|null $tenant = null,
         public int|string|null $sequence = null,
+        public bool $confirmed = true,
     ) {
     }
 

@@ -1566,7 +1566,8 @@ class Database
     /**
      * Silence lifecycle hooks for calls inside the callback: every hook, or only the
      * {@see Named} hooks listed. A nested silence never narrows the one around it, and
-     * silences are scoped to the calling coroutine and the coroutines it starts.
+     * silences are scoped to the calling coroutine and the coroutines it starts. A
+     * {@see Hook\Preimages} hook is not a lifecycle hook and is not silenced.
      *
      * @template T
      *

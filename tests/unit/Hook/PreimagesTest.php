@@ -15,8 +15,12 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Structure as StructureException;
+use Utopia\Database\Exception\Transaction as TransactionException;
+use Utopia\Database\Exception\Unconfirmed as UnconfirmedException;
 use Utopia\Database\Hook\Permissions;
 use Utopia\Database\Hook\Relationships;
+use Utopia\Database\Mirror;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Relationship;
@@ -294,6 +298,170 @@ final class PreimagesTest extends TestCase
 
         [$reads, $lookups] = $counts['plain'];
         $this->assertSame([$reads + 4, $lookups + 1], $counts['hooked']);
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testAWriteRefusedAfterItLockedItsRowGivesNothing(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a']);
+
+        $refused = false;
+        try {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => \str_repeat('x', 65)]));
+        } catch (StructureException) {
+            $refused = true;
+        }
+
+        $this->assertTrue($refused);
+        $this->assertSame([], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testAHookDoesNotChangeWhatABatchCreateHandsItsCallback(callable $make): void
+    {
+        $handed = [];
+        foreach ([false, true] as $hooked) {
+            $database = $make();
+            if ($hooked) {
+                $database->addHook(new PreimagesRecorder());
+            }
+            $created = [];
+            $database->createDocuments(self::POSTS, [$this->post('a'), $this->post('b')], onNext: function (Document $document) use (&$created): void {
+                $created[] = [$document->getId(), $document->getAttribute('title'), $document->getSequence() !== null];
+            });
+            $handed[] = $created;
+        }
+
+        $this->assertSame($handed[0], $handed[1]);
+    }
+
+    public function testARetriedAttemptGivesNothingOfItsOwn(): void
+    {
+        $adapter = new FailingCommitSQLite(new PDO('sqlite::memory:'));
+        $database = HookFixture::database($adapter);
+        HookFixture::seed($database, ['a']);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+        $adapter->failNextCommit(new TransactionException('The commit failed'));
+
+        $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+
+        $this->assertSame(['posts/a'], $recorder->names());
+        $this->assertSame(['a'], $this->values($recorder, 'title'));
+        $this->assertTrue($recorder->captured[0]->confirmed);
+    }
+
+    public function testACommitThatCouldNotBeConfirmedGivesItsPreimagesMarked(): void
+    {
+        $adapter = new FailingCommitSQLite(new PDO('sqlite::memory:'));
+        $database = HookFixture::database($adapter);
+        HookFixture::seed($database, ['a']);
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+        $adapter->failNextCommit(new UnconfirmedException('The commit could not be confirmed'));
+
+        $unconfirmed = false;
+        try {
+            $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+        } catch (UnconfirmedException) {
+            $unconfirmed = true;
+        }
+
+        $this->assertTrue($unconfirmed);
+        $this->assertSame(['posts/a'], $recorder->names());
+        $this->assertFalse($recorder->captured[0]->confirmed);
+    }
+
+    public function testACreateUnderTenantPerDocumentCarriesTheDocumentsTenant(): void
+    {
+        $authorization = new Authorization();
+        $authorization->addRole(Role::any()->toString());
+        $database = (new Database(new Memory(), new Cache(new None())))
+            ->setAuthorization($authorization)
+            ->setDatabase('preimages_tenants')
+            ->setNamespace('preimages_tenants_'.\uniqid())
+            ->setSharedTables(true)
+            ->setTenant(null)
+            ->setTenantPerDocument(true);
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::POSTS,
+            attributes: [Attribute::string(key: 'title', size: 64)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any()), Permission::update(Role::any()), Permission::delete(Role::any())],
+        ));
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        $database->createDocument(self::POSTS, new Document([Document::ID => 'a', '$tenant' => 7, 'title' => 'seven']));
+        $database->createDocuments(self::POSTS, [
+            new Document([Document::ID => 'b', '$tenant' => 8, 'title' => 'eight']),
+            new Document([Document::ID => 'c', '$tenant' => 9, 'title' => 'nine']),
+        ]);
+        $database->withTenant(8, fn (): Document => $database->updateDocument(self::POSTS, 'b', new Document(['title' => 'changed'])));
+
+        $tenants = \array_map(static fn ($preimage): string => $preimage->id.':'.$preimage->tenant, $recorder->captured);
+        $this->assertSame(['a:7', 'b:8', 'c:9', 'b:8'], $tenants);
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testSilencedWritesStillGiveTheirPreimages(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a']);
+
+        $database->silent(fn (): Document => $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed'])));
+
+        $this->assertSame(['posts/a'], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testABatchLocksItsRowsInSequenceOrderWhateverOrderItFoundThem(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a', 'b', 'c']);
+
+        $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']), [Query::orderDesc('views')]);
+
+        $this->assertSame(['posts/a', 'posts/b', 'posts/c'], $recorder->names());
+    }
+
+    /**
+     * @param  callable(): Database  $make
+     */
+    #[DataProvider('databases')]
+    public function testAReadForUpdateThatSelectsGivesNothing(callable $make): void
+    {
+        [$database, $recorder] = $this->recorded($make, ['a']);
+
+        $database->withTransaction(function () use ($database): void {
+            $database->getDocument(self::POSTS, 'a', [Query::select(['title'])], forUpdate: true);
+        });
+
+        $this->assertSame([], $recorder->names());
+    }
+
+    public function testAHookOnAMirrorIsGivenTheSourcesWritesOnce(): void
+    {
+        $mirror = new Mirror(HookFixture::memory(), HookFixture::memory());
+        HookFixture::seed($mirror, ['a']);
+        $recorder = new PreimagesRecorder();
+        $mirror->addHook($recorder);
+
+        $mirror->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+        $mirror->removeHook($recorder);
+        $mirror->updateDocument(self::POSTS, 'a', new Document(['title' => 'again']));
+
+        $this->assertSame(['posts/a'], $recorder->names());
     }
 
     public function testACascadeGivesTheRowsItDeletesAndUpdates(): void

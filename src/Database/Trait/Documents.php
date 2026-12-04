@@ -592,7 +592,8 @@ trait Documents
     /**
      * Queue a pre-image for the {@see Hook\Preimages} hooks, to be given once the outermost transaction of the write
      * that is running has committed. Nothing is copied or queued without a hook, outside a write, or for
-     * {@see self::METADATA}.
+     * {@see self::METADATA}. The pre-image carries the adapter's tenant, so a tenant-per-document caller runs this
+     * under the document's tenant.
      *
      * @param  Document|null  $before  The adapter's row, which is copied; null when none was stored
      */
@@ -607,21 +608,18 @@ trait Documents
             return;
         }
 
-        $preimage = new Preimage(
-            $collection->getId(),
-            $id,
-            $before === null ? null : clone $before,
-            $this->adapter->getTenant(),
-            $sequence,
-        );
+        $collection = $collection->getId();
+        $before = $before === null ? null : clone $before;
+        $tenant = $this->adapter->getTenant();
         $hooks = $this->preimageHooks;
 
-        $this->afterCommit[$context][] = static function () use ($hooks, $preimage): void {
+        $this->afterCommit[$context][] = static function (bool $confirmed) use ($hooks, $collection, $id, $before, $tenant, $sequence): void {
+            $preimage = new Preimage($collection, $id, $before, $tenant, $sequence, $confirmed);
             foreach ($hooks as $hook) {
                 try {
                     $hook->capture($preimage);
                 } catch (Throwable $error) {
-                    Console::warning('Warning: Failed to give a pre-image: '.$error->getMessage());
+                    Console::warning('Warning: Failed to give a pre-image to '.$hook::class.': '.$error->getMessage());
                 }
             }
         };
@@ -629,8 +627,9 @@ trait Documents
 
     /**
      * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
-     * row is read again, for update, in the transaction the caller runs this in. A row gone since is queued as not
-     * stored.
+     * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
+     * their sequences, whatever order the batch was found in, so two batches over the same rows lock them alike. A
+     * row gone since was not locked and is not written, so it has no pre-image.
      *
      * @param  array<Document>  $documents
      */
@@ -640,12 +639,16 @@ trait Documents
             return;
         }
 
+        \usort($documents, static fn (Document $a, Document $b): int => \strnatcmp((string) $a->getSequence(), (string) $b->getSequence()));
+
         foreach ($documents as $document) {
             $this->withDocumentTenant($document, function () use ($collection, $document): void {
                 $row = $this->authorization->skip(
                     fn (): Document => $this->adapter->getDocument($collection, $document->getId(), [], true)
                 );
-                $this->capturePreimage($collection, $document->getId(), $row->isEmpty() ? null : $row);
+                if (! $row->isEmpty()) {
+                    $this->capturePreimage($collection, $document->getId(), $row);
+                }
             });
         }
     }
@@ -839,7 +842,7 @@ trait Documents
         );
 
         $document = $skipAuth ? $this->authorization->skip($getDocument) : $getDocument();
-        if ($forUpdate && $this->preimageHooks !== [] && ! $document->isEmpty()) {
+        if ($forUpdate && $queries === [] && empty($joins) && $this->preimageHooks !== [] && ! $document->isEmpty()) {
             $this->capturePreimage($collection, $document->getId(), $document);
         }
         $fillEpoch = $this->isReadFromReplica() ? null : $fillEpoch;
@@ -1354,7 +1357,10 @@ trait Documents
                 }
 
                 $document = $this->adapter->createDocument($collection, $document);
-                $this->capturePreimage($collection, $document->getId(), null, $document->getSequence());
+                $this->withDocumentTenant(
+                    $document,
+                    fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                );
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1438,7 +1444,10 @@ trait Documents
 
             foreach ($documents as [$collection, $document]) {
                 $document = $this->adapter->createDocument($collection, $document);
-                $this->capturePreimage($collection, $document->getId(), null, $document->getSequence());
+                $this->withDocumentTenant(
+                    $document,
+                    fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                );
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1716,9 +1725,11 @@ trait Documents
                 function () use ($collection, $chunk): array {
                     $batch = $this->adapter->createDocuments($collection, $chunk);
                     if ($this->preimageHooks !== [] && ! $this->ignoringDuplicates()->get()) {
-                        $batch = $this->adapter->getSequences($collection, $batch);
-                        foreach ($batch as $created) {
-                            $this->capturePreimage($collection, $created->getId(), null, $created->getSequence());
+                        foreach ($this->adapter->getSequences($collection, $batch) as $created) {
+                            $this->withDocumentTenant(
+                                $created,
+                                fn () => $this->capturePreimage($collection, $created->getId(), null, $created->getSequence()),
+                            );
                         }
                     }
 
@@ -3966,7 +3977,7 @@ trait Documents
         $silenced = \array_keys($this->silencedListeners()->get());
         $announce = fn () => $this->dispatchPropagating($purged, $this->listens(Event::DocumentPurge));
 
-        $this->afterCommit[$context][] = function () use ($tenant, $silenced, $announce): void {
+        $this->afterCommit[$context][] = function (bool $confirmed) use ($tenant, $silenced, $announce): void {
             $this->withTenant(
                 $tenant,
                 $silenced === [] ? $announce : fn () => $this->silent($announce, $silenced),

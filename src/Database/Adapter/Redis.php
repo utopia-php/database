@@ -1228,7 +1228,7 @@ class Redis extends Adapter implements
                 }
                 $existingArray = $existing->getArrayCopy();
                 $resolved = $this->applyOperators($document->getArrayCopy(), $existingArray);
-                $merged = \array_merge($existingArray, $resolved);
+                $merged = \array_replace($existingArray, $resolved);
                 $merged[Document::ID] = $id;
 
                 if ($attribute !== '') {

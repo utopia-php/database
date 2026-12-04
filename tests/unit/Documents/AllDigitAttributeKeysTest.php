@@ -14,6 +14,8 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception\Duplicate;
+use Utopia\Database\Index;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
@@ -89,7 +91,20 @@ final class AllDigitAttributeKeysTest extends TestCase
         $this->assertSame(['first', 'zero', 'three'], $this->values($destination->getDocument(self::COLLECTION, 'one')));
     }
 
-    private function database(Adapter $adapter, bool $shared): Database
+    public function testABulkUpdateCannotDuplicateAUniqueAllDigitAttribute(): void
+    {
+        $database = $this->database(new Memory(), false, [Index::unique('_unique_333', ['333'])]);
+        $database->createDocument(self::COLLECTION, $this->document('one', 'first', 'zero', 'three'));
+        $database->createDocument(self::COLLECTION, $this->document('two', 'second', 'nought', 'thirty'));
+
+        $this->expectException(Duplicate::class);
+        $database->updateDocuments(self::COLLECTION, (new Document())->setAttribute('333', 'three'), [Query::equal('$id', ['two'])]);
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     */
+    private function database(Adapter $adapter, bool $shared, array $indexes = []): Database
     {
         $database = new Database($adapter, new Cache(new None()));
         $database->setAuthorization(new Authorization())->setNamespace('digits')->setDatabase('digits');
@@ -107,6 +122,7 @@ final class AllDigitAttributeKeysTest extends TestCase
                 Attribute::string('0', 64),
                 Attribute::string('333', 64),
             ],
+            indexes: $indexes,
             permissions: [Permission::read(Role::any())],
         ));
 

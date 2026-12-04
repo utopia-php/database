@@ -1562,7 +1562,7 @@ class Memory extends Adapter implements Feature\Relationships
             $resolved = $this->applyOperators($attributes, $existingRow);
 
             $merged = ! empty($resolved)
-                ? Document::fromStorage(\array_merge(
+                ? Document::fromStorage(\array_replace(
                     $this->rowToDocument($existingRow),
                     $resolved,
                     [Document::ID => $uid]

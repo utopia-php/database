@@ -455,6 +455,11 @@ trait DocumentTests
 
             $database->updateDocuments($collection, (new Document())->setAttribute('333', 'bulk'), [Query::equal('$id', ['two'])]);
             $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'bulk'], $digits($database->getDocument($collection, 'two')));
+
+            if ($database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+                $database->upsertDocuments($collection, [(new Document(['$id' => 'two', 'title' => 'second']))->setAttribute('0', 'nought')->setAttribute('333', 'upserted')]);
+                $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'upserted'], $digits($database->getDocument($collection, 'two')), 'An upsert of an existing document keeps the all-digit keys');
+            }
         } finally {
             $database->deleteCollection($collection);
         }

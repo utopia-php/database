@@ -10,9 +10,11 @@ use Utopia\Cache\Exception\Unavailable;
 use Utopia\Database\Attribute;
 use Utopia\Database\Cache\Entry;
 use Utopia\Database\Cache\Invalidator;
+use Utopia\Database\Cache\Mutation;
 use Utopia\Database\Cache\Query as ResultCache;
 use Utopia\Database\Cache\Region;
 use Utopia\Database\Cache\Scope;
+use Utopia\Database\Cache\Unfinished;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
@@ -934,6 +936,54 @@ class QueryTest extends TestCase
         }
 
         $this->assertNull($queryCache->getEntry(new Scope(), 'users', []));
+    }
+
+    public function testAnOwnerWhoseReleaseFailedIsReleasedOnceTheCacheRecovers(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'recovering_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'owner', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'owner', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'An owner still held while the cache refuses releases must keep the collection blocked');
+
+        $adapter->recoverCompletions();
+
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The first read after the cache recovers must release the owner');
+    }
+
+    public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'in_flight_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'failed', Scope::WRITER_TIMEOUT);
+        $mutation->begin($key, 'in-flight', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'failed', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'A writer that has not finished must keep the collection blocked');
+
+        $mutation->finish($key, 'in-flight', Scope::WRITER_TIMEOUT);
+
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value);
     }
 
     public function testInvalidationPropagatesACacheWriteFailure(): void

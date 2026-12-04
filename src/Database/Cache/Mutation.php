@@ -41,6 +41,7 @@ final readonly class Mutation
     {
         $unfinished = Unfinished::of($key, $timeout);
         $record = $key.'#state';
+        $optional = null;
         for ($attempt = 0; $attempt < 16; $attempt++) {
             $snapshot = $this->cache->loadVersioned($record);
             $state = $snapshot['value'];
@@ -81,15 +82,17 @@ final readonly class Mutation
                 $changed = true;
             }
             if ($releasing && ! $changed) {
+                $optional = new Epoch(blockedAt: $held === [] ? $now : \min($held));
                 try {
                     $epoch = $this->cache->compareAndSwap($record, ['owners' => $owners], $snapshot['version']);
                 } catch (\Throwable) {
-                    return new Epoch(blockedAt: $held === [] ? $now : \min($held));
+                    return $optional;
                 }
                 if ($epoch === false) {
                     continue;
                 }
             } elseif ($changed) {
+                $optional = null;
                 try {
                     $epoch = $this->cache->compareAndSwap($record, ['owners' => $owners], $snapshot['version']);
                 } catch (\Throwable $error) {
@@ -109,6 +112,10 @@ final readonly class Mutation
             return $owners === []
                 ? new Epoch('active:'.$epoch)
                 : new Epoch(blockedAt: \min($owners));
+        }
+
+        if ($optional !== null) {
+            return $optional;
         }
 
         throw new Unavailable("Cache mutation record kept changing '{$record}'");

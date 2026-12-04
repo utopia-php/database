@@ -984,6 +984,34 @@ class QueryTest extends TestCase
         $this->assertNotSame($during, $mutation->read($key, 2)->value, 'Entries filled while the slow write ran must be retired once its finish can be applied');
     }
 
+    public function testAReadWhoseReleaseKeepsLosingTheRaceReturnsTheBlockedState(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $key = 'contended_'.\uniqid();
+        $mutation = new Mutation(new Cache($adapter));
+        $mutation->begin($key, 'owner', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'owner', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $contended = new class ($adapter) extends Cache {
+            #[\Override]
+            public function compareAndSwap(string $key, array|string $data, string $version): string|false
+            {
+                return false;
+            }
+        };
+
+        $this->assertNull((new Mutation($contended))->read($key, Scope::WRITER_TIMEOUT)->value, 'A release that never wins its compare-and-swap must leave the read blocked instead of failing it');
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The release is still applied on the next access that wins');
+    }
+
     public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
     {
         Unfinished::reset();

@@ -1213,66 +1213,9 @@ class Memory extends Adapter implements Feature\Relationships
             return new Document([]);
         }
 
-        $row = $this->rowToDocument($located[1], null, $key);
-
-        // Apply Query::select projection — drop user attributes that were not
-        // requested but always retain the document internals ($id, $sequence,
-        // permissions etc.) the caller depends on.
-        $selections = $this->getSelectAttributes($queries);
-        if (! empty($selections)) {
-            $row = $this->projectRow($row, $selections);
-        }
+        $row = $this->rowToDocument($located[1], $this->extractSelections($queries), $key);
 
         return Document::fromStorage($row);
-    }
-
-    /**
-     * @param  array<Query>  $queries
-     * @return array<string>
-     */
-    private function getSelectAttributes(array $queries): array
-    {
-        $selected = [];
-        foreach ($queries as $query) {
-            if ($query->getMethod() === Method::Select) {
-                foreach ($query->getValues() as $value) {
-                    if (\is_string($value)) {
-                        $selected[] = $value;
-                    }
-                }
-            }
-        }
-
-        return $selected;
-    }
-
-    /**
-     * @param  array<string, mixed>  $row
-     * @param  array<string>  $selections
-     * @return array<string, mixed>
-     */
-    private function projectRow(array $row, array $selections): array
-    {
-        // '*' means "all user attributes" — equivalent to no filter at the
-        // adapter level since the Database casting layer fills defaults.
-        if (\in_array('*', $selections, true)) {
-            return $row;
-        }
-
-        $projected = [];
-        foreach ($row as $field => $value) {
-            // Always preserve internals — they are namespaced with `$` or `_`.
-            if (\str_starts_with($field, '$') || \str_starts_with($field, '_')) {
-                $projected[$field] = $value;
-
-                continue;
-            }
-            if (\in_array($field, $selections, true)) {
-                $projected[$field] = $value;
-            }
-        }
-
-        return $projected;
     }
 
     #[\Override]

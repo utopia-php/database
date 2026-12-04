@@ -1038,7 +1038,7 @@ class Redis extends Adapter implements
             }
 
             $resolved = $this->applyOperators($document->getArrayCopy(), $existing->getArrayCopy());
-            $merged = \array_merge($existing->getArrayCopy(), $resolved);
+            $merged = \array_replace($existing->getArrayCopy(), $resolved);
             $merged[Document::ID] = $newId;
             $mergedDocument = new Document($merged);
 

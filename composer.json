@@ -53,7 +53,7 @@
         "utopia-php/console": "^0.1 || ^0.2",
         "utopia-php/cache": "^8.0",
         "utopia-php/pools": "^2.0",
-        "utopia-php/mongo": "^1.6.0",
+        "utopia-php/mongo": "^1.6.1",
         "utopia-php/query": "^0.8.1 || ^0.9.0",
         "utopia-php/async": "^0.2"
     },

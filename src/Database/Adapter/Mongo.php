@@ -86,6 +86,11 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     protected Client $client;
 
     /**
+     * The database the client was built for.
+     */
+    private string $default = '';
+
+    /**
      * @var list<Read>
      */
     protected array $readHooks = [];
@@ -165,21 +170,22 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     public function __construct(Client $client)
     {
         $this->client = $client;
-        $this->database = $client->getDatabase();
+        $this->database = $this->default = $client->getDatabase();
         $this->client->connect();
     }
 
     /**
-     * Points the client at the database too, so operations follow it like every other adapter's. An empty name,
-     * which the client refuses, leaves the client where it was.
+     * Points the client at the database too, so operations follow it like every other adapter's. A name the client
+     * refuses as empty points it back at the database it was built for.
      */
     #[\Override]
     public function setDatabase(string $name): static
     {
         parent::setDatabase($name);
 
-        if ($this->getDatabase() !== '') {
-            $this->client->setDatabase($this->getDatabase());
+        $database = $this->getDatabase() ?: $this->default;
+        if ($database !== '') {
+            $this->client->setDatabase($database);
         }
 
         return $this;

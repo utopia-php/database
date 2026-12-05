@@ -12,11 +12,13 @@ use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
+use Utopia\Database\DateTime;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Hook\Permissions;
 use Utopia\Database\Hook\Relationships;
+use Utopia\Database\Operator;
 use Utopia\Database\Permission;
 use Utopia\Database\Relationship;
 use Utopia\Database\RelationshipDeleteAction;
@@ -97,13 +99,7 @@ final class UpsertRaceTest extends TestCase
         [$database, $engine, $peer] = $this->database();
         $this->seed($database, ['player']);
         $fired = false;
-        $engine->afterFind = function (Document $collection) use (&$fired, $engine, $peer): void {
-            if ($fired || $collection->getId() !== self::COLLECTION || ! $engine->inTransaction()) {
-                return;
-            }
-            $fired = true;
-            $engine->concurrently(self::COLLECTION, 'player', $this->ban($peer, 'player'));
-        };
+        $this->afterExistenceRead($engine, fn () => $engine->concurrently(self::COLLECTION, 'player', $this->ban($peer, 'player')), $fired);
 
         $upsert($database, new Document([Document::ID => 'player', 'score' => 2]));
 
@@ -187,20 +183,19 @@ final class UpsertRaceTest extends TestCase
         };
         $engine->afterRollback = $this->ban($peer, 'player');
         $document = new Document([Document::ID => 'player', 'score' => 2]);
-        $attempts = 0;
+        $given = [];
 
-        $database->withTransaction(static function () use ($database, $upsert, $document, &$attempts): void {
-            $attempts++;
+        $database->withTransaction(static function () use ($database, $upsert, $document, &$given): void {
+            $given[] = $document->getArrayCopy();
             $upsert($database, $document);
         });
 
-        $this->assertSame(2, $attempts, 'The failed upsert rolled the outer transaction back once, and its retry committed');
+        $this->assertSame(
+            [[Document::ID => 'player', 'score' => 2], [Document::ID => 'player', 'score' => 2]],
+            $given,
+            'The failed upsert rolled the outer transaction back once, and its retry was given the document as given',
+        );
         $this->assertStored($database, 'player', 2, 'banned');
-
-        $peer->updateDocument(self::COLLECTION, 'player', new Document(['status' => 'retired']));
-        $upsert($database, $document);
-
-        $this->assertStored($database, 'player', 2, 'retired');
     }
 
     /**
@@ -346,6 +341,161 @@ final class UpsertRaceTest extends TestCase
         $this->assertTrue($database->getDocument(self::COLLECTION, 'second')->isEmpty(), 'No batch of the refused upsert is written');
     }
 
+    /**
+     * @param  Closure(Database, Document, string=): void  $upsert
+     */
+    #[DataProvider('upserts')]
+    public function testAnUpsertCreatingADocumentAnotherWriterCreatedFirstMergesOntoIt(Closure $upsert): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $fired = false;
+        $this->afterExistenceRead($engine, static function () use ($peer): void {
+            $peer->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'status' => 'banned']));
+        }, $fired);
+
+        $upsert($database, new Document([Document::ID => 'rookie', 'score' => 1]));
+
+        $this->assertTrue($fired, 'The other writer created the document after the existence read missed it');
+        $this->assertStored($database, 'rookie', 1, 'banned');
+        $this->assertSame(2, $engine->upserts, 'The create failed on the stored document, and the retry updated it');
+    }
+
+    public function testTwoNewDocumentsWhoseIdsDifferOnlyInCaseAreRefusedWithoutRetrying(): void
+    {
+        [$database, $engine] = $this->database();
+
+        try {
+            $database->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'abc', 'score' => 1, 'status' => 'active']),
+                new Document([Document::ID => 'ABC', 'score' => 2, 'status' => 'active']),
+            ]);
+            $this->fail('Two new documents the engine stores under one id must be refused');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertSame(1, $engine->upserts, 'A collision the retry cannot resolve is not written again');
+        $this->assertTrue($database->getDocument(self::COLLECTION, 'abc')->isEmpty(), 'Neither document is stored');
+    }
+
+    /**
+     * @return iterable<string, array{int<1, max>}>
+     */
+    public static function batchSizes(): iterable
+    {
+        yield 'in the same batch' => [2];
+        yield 'in a later batch' => [1];
+    }
+
+    /**
+     * @param  int<1, max>  $batchSize
+     */
+    #[DataProvider('batchSizes')]
+    public function testAnUnchangedStoredDocumentAndACaseVariantOfItAreRefused(int $batchSize): void
+    {
+        [$database] = $this->database();
+        $this->seed($database, ['abc']);
+
+        try {
+            $database->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'abc', 'score' => 1]),
+                new Document([Document::ID => 'ABC', 'score' => 3]),
+            ], batchSize: $batchSize);
+            $this->fail('An upsert that names a stored document twice, once unchanged, must be refused');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertStored($database, 'abc', 1, 'active');
+    }
+
+    /**
+     * @param  Closure(Database, Document, string=): void  $upsert
+     */
+    #[DataProvider('upserts')]
+    public function testARenameBetweenTheExistenceReadAndTheLockUpdatesTheRenamedDocument(Closure $upsert): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $this->seed($database, ['abc']);
+        $fired = false;
+        $this->afterExistenceRead($engine, static function () use ($peer): void {
+            $peer->updateDocument(self::COLLECTION, 'abc', new Document([Document::ID => 'ABC']));
+        }, $fired);
+
+        $upsert($database, new Document([Document::ID => 'abc', 'score' => 2]));
+
+        $this->assertTrue($fired, 'The rename ran after the existence read');
+        $this->assertSame('ABC', $database->getDocument(self::COLLECTION, 'ABC')->getId(), 'The document keeps the id it was renamed to');
+        $this->assertStored($database, 'ABC', 2, 'active');
+    }
+
+    /**
+     * @param  Closure(Database, Document, string=): void  $upsert
+     */
+    #[DataProvider('upserts')]
+    public function testAnUpdateIsStampedAfterTheStoredUpdateTime(Closure $upsert): void
+    {
+        [$database] = $this->database();
+        $this->seed($database, ['player']);
+        $future = DateTime::format(new \DateTime('+1 hour'));
+        $database->withPreserveDates(true, static fn (): Document => $database->updateDocument(
+            self::COLLECTION,
+            'player',
+            new Document([Document::UPDATED_AT => $future]),
+        ));
+
+        $upsert($database, new Document([Document::ID => 'player', 'score' => 2]));
+
+        $updatedAt = $database->getDocument(self::COLLECTION, 'player')->getUpdatedAt();
+        $this->assertNotNull($updatedAt);
+        $this->assertGreaterThan(new \DateTime($future), new \DateTime($updatedAt), 'The update is stamped after the stored update time');
+    }
+
+    public function testAnUpsertLeavesTheGivenOperatorsAsGiven(): void
+    {
+        [$database] = $this->database();
+        $this->seed($database, ['player']);
+        $operator = Operator::stringConcat('!');
+
+        $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'player', 'status' => $operator])]);
+
+        $this->assertSame('', $operator->getAttribute(), 'The given operator is not named after its attribute');
+        $this->assertStored($database, 'player', 1, 'active!');
+    }
+
+    public function testTheExistenceReadRunsBeforeTheBatchTransactionBegins(): void
+    {
+        [$database, $engine] = $this->database();
+        $this->seed($database, ['player']);
+        $engine->reads = [];
+
+        $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'player', 'score' => 2])]);
+
+        $this->assertSame(
+            [[false, false], [true, true]],
+            $this->transactions($engine),
+            'The batch transaction reads the stored document first under its lock, so later reads see what was committed by then',
+        );
+    }
+
+    public function testTheGivenDocumentsHoldWhatWasWrittenOnceCommitted(): void
+    {
+        [$database] = $this->database();
+        $this->seed($database, ['player']);
+        $stored = new Document([Document::ID => 'player', 'score' => 2]);
+        $created = new Document(['score' => 1, 'status' => 'active']);
+
+        $database->withTransaction(function () use ($database, $stored, $created): void {
+            $database->upsertDocuments(self::COLLECTION, [$stored, $created]);
+
+            $this->assertNull($stored->getAttribute('status'), 'Until the transaction commits, the given document is as given');
+        });
+
+        $this->assertSame('active', $stored->getAttribute('status'), 'The given document holds the stored attribute it left out');
+        $this->assertSame(2, $stored->getAttribute('score'));
+        $this->assertNotNull($stored->getUpdatedAt());
+        $this->assertNotSame('', $created->getId(), 'A document given without an id holds the one it was created under');
+        $this->assertStored($database, $created->getId(), 1, 'active');
+    }
+
     private function assertStored(Database $database, string $id, int $score, string $status, ?int $tenant = null): void
     {
         $read = static fn (): Document => $database->getDocument(self::COLLECTION, $id);
@@ -361,6 +511,23 @@ final class UpsertRaceTest extends TestCase
     private function ban(Database $peer, string $id): Closure
     {
         return static fn (): Document => $peer->updateDocument(self::COLLECTION, $id, new Document(['status' => 'banned']));
+    }
+
+    /**
+     * Run a write once, right after the first read of the collection that locks nothing: the upsert's existence read.
+     *
+     * @param  Closure(): mixed  $write
+     */
+    private function afterExistenceRead(SQLite $engine, Closure $write, bool &$fired): void
+    {
+        $engine->afterFind = static function (Document $collection) use ($engine, $write, &$fired): void {
+            $read = $engine->reads[\array_key_last($engine->reads) ?? 0] ?? null;
+            if ($fired || $collection->getId() !== self::COLLECTION || $read === null || $read->locked) {
+                return;
+            }
+            $fired = true;
+            $write();
+        };
     }
 
     /**
@@ -387,6 +554,21 @@ final class UpsertRaceTest extends TestCase
         foreach ($engine->reads as $read) {
             if ($read->collection === self::COLLECTION) {
                 $reads[] = [$read->locked, $read->ids];
+            }
+        }
+
+        return $reads;
+    }
+
+    /**
+     * @return list<array{bool, bool}> Whether each read of the collection ran in a transaction, and whether it locked
+     */
+    private function transactions(SQLite $engine): array
+    {
+        $reads = [];
+        foreach ($engine->reads as $read) {
+            if ($read->collection === self::COLLECTION) {
+                $reads[] = [$read->transaction, $read->locked];
             }
         }
 

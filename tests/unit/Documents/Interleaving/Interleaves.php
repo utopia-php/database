@@ -55,6 +55,7 @@ trait Interleaves
             \array_values(\array_map(static fn (Document $document): string => $document->getId(), $documents)),
             $this->getTenant(),
             $forUpdate && $this->inTransaction(),
+            $this->inTransaction(),
         );
 
         if ($this->afterFind !== null) {

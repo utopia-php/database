@@ -14,11 +14,13 @@ use Utopia\Database\Cache\Invalidator;
 use Utopia\Database\Cache\Query as ResultCache;
 use Utopia\Database\Collection\Update as CollectionUpdate;
 use Utopia\Database\Event\Domain;
+use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Limit;
 use Utopia\Database\Filter\Registry;
 use Utopia\Database\Hook\Lifecycle;
 use Utopia\Database\Hook\Nested;
+use Utopia\Database\Hook\Preimages;
 use Utopia\Database\Hook\Queries;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Hook\Write;
@@ -1840,10 +1842,19 @@ class Mirror extends Database
      * give it IDs the source does not have. A queries hook runs once on each read of the mirror, which serves its
      * reads, and never on the destination. One that is also a lifecycle hook is registered on the source too, as every
      * lifecycle hook is, so it also rewrites the reads made on the source directly, though never those a write makes.
+     * A pre-images hook is registered once on the source, whose writes it is given, and never on the mirror itself or
+     * the destination, so a read for update made on the mirror gives it nothing. A relationships hook that is also a
+     * pre-images hook is refused: only its copies would be registered, so the hook added would be given nothing.
+     *
+     * @throws DatabaseException When the hook relates documents and takes pre-images both
      */
     #[\Override]
     public function addHook(\Utopia\Query\Hook $hook): static
     {
+        if ($hook instanceof Relationships && $hook instanceof Preimages) {
+            throw new DatabaseException('A mirror cannot give pre-images to a relationships hook; add a separate pre-images hook');
+        }
+
         if ($hook instanceof Invalidator) {
             parent::addHook($hook);
             $this->source->addHook($hook);
@@ -1868,6 +1879,13 @@ class Mirror extends Database
         if ($hook instanceof Relationships) {
             $this->source->addHook(clone $hook);
             $this->destination?->addHook(clone $hook);
+        }
+
+        if ($hook instanceof Preimages) {
+            $this->preimageHooks = [];
+            if (! $hook instanceof Lifecycle && ! $hook instanceof Invalidator) {
+                $this->source->addHook($hook);
+            }
         }
 
         if ($hook instanceof Write) {
@@ -1896,6 +1914,10 @@ class Mirror extends Database
         if ($hook instanceof Relationships || (\is_string($hook) && \is_a($hook, Relationships::class, true))) {
             $this->source->removeHook(Relationships::class);
             $this->destination?->removeHook(Relationships::class);
+        }
+
+        if ($hook instanceof Preimages || (\is_string($hook) && \is_a($hook, Preimages::class, true))) {
+            $this->source->removeHook($hook);
         }
 
         if ($hook instanceof Write || (\is_string($hook) && \is_a($hook, Write::class, true))) {

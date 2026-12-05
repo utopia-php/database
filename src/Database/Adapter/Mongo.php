@@ -2210,8 +2210,10 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 $filters = [Storage::UID => $document->getId()];
                 $sequence = null;
                 if ($oldDocument->isEmpty()) {
+                    // Every stored document has an id, so the create never matches one: it inserts, seeded with the
+                    // sequence, and fails on the unique id or sequence of a document another writer created first
                     $sequence = $document->getSequence() ?: $this->client->createUuid();
-                    $filters[Storage::SEQUENCE] = $sequence;
+                    $filters = [Storage::SEQUENCE => $sequence, Storage::UID => ['$exists' => false]];
                 }
 
                 if ($this->sharedTables) {

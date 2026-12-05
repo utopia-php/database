@@ -11,8 +11,9 @@ use Utopia\Database\Storage;
 use Utopia\Mongo\Client;
 
 /**
- * An upsert creates a document only when no document is stored under its id: the create matches on the sequence it
- * inserts, so a document another writer created first fails it on the unique id instead of being overwritten.
+ * An upsert creates a document only when no document is stored under its id: the create matches no stored document,
+ * so it always inserts, and a document another writer created first fails it on the unique id or sequence instead of
+ * being overwritten.
  */
 final class MongoUpsertCreateTest extends TestCase
 {
@@ -28,19 +29,23 @@ final class MongoUpsertCreateTest extends TestCase
         $this->createAdapter()->upsertDocuments($this->collection(), [new Change(new Document(), $this->document('created'))]);
 
         $filter = $this->filter(0);
-        $this->assertSame('created', $filter[Storage::UID]);
-        $this->assertIsString($filter[Storage::SEQUENCE] ?? null);
+        $this->assertSame([Storage::SEQUENCE, Storage::UID], \array_keys($filter));
+        $this->assertIsString($filter[Storage::SEQUENCE]);
         $this->assertNotSame('', $filter[Storage::SEQUENCE]);
+        $this->assertSame(['$exists' => false], $filter[Storage::UID], 'No stored document lacks an id, so the create inserts');
+        $this->assertSame('created', $this->set(0)[Storage::UID], 'The inserted document is given its id');
         $this->assertArrayNotHasKey('$setOnInsert', $this->update(0), 'The inserted sequence is the one matched on');
     }
 
-    public function testACreateMatchesOnTheSequenceItWasGiven(): void
+    public function testACreateGivenTheSequenceOfAStoredDocumentInsertsInsteadOfMatchingIt(): void
     {
         $document = $this->document('created')->setAttribute(Document::SEQUENCE, 'given');
 
         $this->createAdapter()->upsertDocuments($this->collection(), [new Change(new Document(), $document)]);
 
-        $this->assertSame('given', $this->filter(0)[Storage::SEQUENCE]);
+        $filter = $this->filter(0);
+        $this->assertSame('given', $filter[Storage::SEQUENCE], 'The inserted document keeps the sequence it was given');
+        $this->assertSame(['$exists' => false], $filter[Storage::UID], 'A document stored under the same id and sequence is not matched, so the insert fails on it');
     }
 
     public function testAnUpdateMatchesTheStoredDocumentByItsId(): void
@@ -75,6 +80,17 @@ final class MongoUpsertCreateTest extends TestCase
         $filter = $this->operations[$index]['filter'];
 
         return $filter;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function set(int $index): array
+    {
+        /** @var array<string, mixed> $set */
+        $set = $this->update($index)['$set'];
+
+        return $set;
     }
 
     /**

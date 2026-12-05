@@ -16,14 +16,17 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Transaction as TransactionException;
 use Utopia\Database\Exception\Unconfirmed as UnconfirmedException;
 use Utopia\Database\Hook\Permissions;
+use Utopia\Database\Hook\Preimages;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Mirror;
 use Utopia\Database\Permission;
+use Utopia\Database\Preimage;
 use Utopia\Database\Query;
 use Utopia\Database\Relationship;
 use Utopia\Database\RelationshipDeleteAction;
@@ -607,6 +610,34 @@ final class PreimagesTest extends TestCase
         $mirror->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
 
         $this->assertSame(['posts/a'], $recorder->captured);
+    }
+
+    public function testAMirrorRefusesARelationshipsHookThatAlsoTakesPreimages(): void
+    {
+        $mirror = new Mirror(HookFixture::memory(), HookFixture::memory());
+        $hook = new class () extends Relationships implements Preimages {
+            /** @var list<Preimage> */
+            public array $captured = [];
+
+            #[\Override]
+            public function capture(Preimage $preimage): void
+            {
+                $this->captured[] = $preimage;
+            }
+        };
+
+        try {
+            $mirror->addHook($hook);
+            $this->fail('The hook was added');
+        } catch (DatabaseException $error) {
+            $this->assertStringContainsString('relationships hook', $error->getMessage());
+        }
+
+        $plain = HookFixture::memory();
+        HookFixture::seed($plain, ['a']);
+        $plain->addHook($hook);
+        $plain->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
+        $this->assertCount(1, $hook->captured);
     }
 
     public function testABatchCreateWithAHookLeavesTheCallersDocumentsAsWithoutOne(): void

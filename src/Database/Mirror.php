@@ -14,6 +14,7 @@ use Utopia\Database\Cache\Invalidator;
 use Utopia\Database\Cache\Query as ResultCache;
 use Utopia\Database\Collection\Update as CollectionUpdate;
 use Utopia\Database\Event\Domain;
+use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Limit;
 use Utopia\Database\Filter\Registry;
@@ -1842,11 +1843,18 @@ class Mirror extends Database
      * reads, and never on the destination. One that is also a lifecycle hook is registered on the source too, as every
      * lifecycle hook is, so it also rewrites the reads made on the source directly, though never those a write makes.
      * A pre-images hook is registered once on the source, whose writes it is given, and never on the mirror itself or
-     * the destination, so a read for update made on the mirror gives it nothing.
+     * the destination, so a read for update made on the mirror gives it nothing. A relationships hook that is also a
+     * pre-images hook is refused: only its copies would be registered, so the hook added would be given nothing.
+     *
+     * @throws DatabaseException When the hook relates documents and takes pre-images both
      */
     #[\Override]
     public function addHook(\Utopia\Query\Hook $hook): static
     {
+        if ($hook instanceof Relationships && $hook instanceof Preimages) {
+            throw new DatabaseException('A mirror cannot give pre-images to a relationships hook; add a separate pre-images hook');
+        }
+
         if ($hook instanceof Invalidator) {
             parent::addHook($hook);
             $this->source->addHook($hook);

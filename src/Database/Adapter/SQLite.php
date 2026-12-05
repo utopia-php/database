@@ -2244,6 +2244,8 @@ class SQLite extends SQL
      * @param  string  $attribute  Increment attribute name (empty if none)
      * @param  array<string, Operator>  $operators  Operator map keyed by attribute name
      * @param  array<string, mixed>  $attributeDefaults  Attribute default values
+     * @param  bool  $insert  Whether the changes are created: inserted with no conflict clause, so that a stored
+     *                        document with the same id fails the statement instead of being overwritten
      *
      * @throws DatabaseException
      */
@@ -2255,7 +2257,8 @@ class SQLite extends SQL
         string $attribute,
         array $operators,
         array $attributeDefaults,
-        bool $hasOperators
+        bool $hasOperators,
+        bool $insert = false,
     ): void {
         $bindIndex = 0;
         $batchKeys = [];
@@ -2346,6 +2349,22 @@ class SQLite extends SQL
             }
 
             $batchKeys[] = '('.\implode(', ', $bindKeys).')';
+        }
+
+        if ($insert) {
+            $statement = $this->prepare(
+                "INSERT INTO {$this->getTable($name)} {$columns} VALUES ".\implode(', ', $batchKeys),
+                event: Event::DocumentsUpsert
+            );
+
+            foreach ($bindValues as $key => $binding) {
+                $this->bind($statement, $key, $binding);
+            }
+
+            $this->execute($statement);
+            $statement->closeCursor();
+
+            return;
         }
 
         $regularAttributes = [];

@@ -1222,6 +1222,10 @@ class Redis extends Adapter implements
                     continue;
                 }
 
+                if ($change->old->isEmpty()) {
+                    throw new DuplicateException('Document already exists');
+                }
+
                 $existing = $this->decode($existingPayload);
                 if (! empty($relationshipKeys)) {
                     $existing = $this->surfaceRelationshipAttributesUsing($relationshipKeys, $existing);

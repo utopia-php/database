@@ -2208,6 +2208,11 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 }
 
                 $filters = [Storage::UID => $document->getId()];
+                $sequence = null;
+                if ($oldDocument->isEmpty()) {
+                    $sequence = $document->getSequence() ?: $this->client->createUuid();
+                    $filters[Storage::SEQUENCE] = $sequence;
+                }
 
                 if ($this->sharedTables) {
                     $tenant = $document->getTenant() ?? $this->getTenant();
@@ -2243,7 +2248,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                     $pipeline = $this->buildOperatorPipeline($record);
                     if ($pipeline !== null) {
                         $set = $pipeline[0]['$set'];
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $set[Storage::SEQUENCE] = ['$ifNull' => ['$' . Storage::SEQUENCE, $this->client->createUuid()]];
                         }
 
@@ -2261,7 +2266,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                             $update['$unset'] = $unsetFields;
                         }
 
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $update['$setOnInsert'] = [
                                 Storage::SEQUENCE => $this->client->createUuid(),
                             ];

@@ -2389,7 +2389,7 @@ trait Documents
      * Create or update a single document.
      *
      * @param  string  $collection  The collection identifier
-     * @param  Document  $document  The document to create or update
+     * @param  Document  $document  The document to create or update, left as given
      * @return Document The created or updated document, or the stored one when nothing changed, which fires no event
      *
      * @throws StructureException
@@ -2401,6 +2401,7 @@ trait Documents
     ): Document {
         $result = null;
         $created = false;
+        $id = $document->getId();
 
         $this->upsert(
             $collection,
@@ -2411,10 +2412,13 @@ trait Documents
                 $created = $previous === null;
             },
             null,
+            function (Document $stored) use (&$id): void {
+                $id = $stored->getId();
+            },
         );
 
         if ($result === null) {
-            return $this->skipQueryHooks(fn (): Document => $this->getDocument($collection, $document->getId()));
+            return $this->skipQueryHooks(fn (): Document => $this->getDocument($collection, $id));
         }
 
         $listeners = $this->listens(Event::DocumentUpsert);
@@ -2427,7 +2431,8 @@ trait Documents
 
     /**
      * Create or update documents. With $increase, an update adds the given document's value of that attribute to
-     * the stored one instead of replacing it.
+     * the stored one instead of replacing it. Each batch commits on its own, so an error in a later batch leaves the
+     * earlier batches written. The given documents are left as given; the written ones are handed to $onNext.
      *
      * @param  string  $collection  The collection identifier
      * @param  array<Document>  $documents  The documents to create or update
@@ -2439,6 +2444,7 @@ trait Documents
      * @param  string|null  $increase  The attribute an update increases by the document's value
      * @return int The number of documents created or updated
      *
+     * @throws DuplicateException When two documents resolve to the same stored document, in any batch
      * @throws LimitException When $batchSize is above BATCH_SIZE
      * @throws StructureException
      * @throws Throwable
@@ -2465,6 +2471,7 @@ trait Documents
      * @param  array<Document>  $documents
      * @param  int<1, max>  $batchSize
      * @param  (callable(Document $document, ?Document $previous): void)|null  $onNext
+     * @param  (callable(Document $stored): void)|null  $onSkip  Given each stored document a given document leaves unchanged
      * @return array{int, int} How many documents were created and how many updated
      *
      * @throws StructureException
@@ -2477,20 +2484,22 @@ trait Documents
         int $batchSize,
         ?callable $onNext,
         ?string $increase,
+        ?callable $onSkip = null,
     ): array {
         if (! $this->adapterHasFeature(Feature\Upserts::class)) {
             throw new DatabaseException('Adapter does not support upserts');
         }
+        $adapter = $this->adapter;
 
         if (
-            $this->adapter->hasSharedTables()
-            && ! $this->adapter->isTenantPerDocument()
-            && empty($this->adapter->getTenant())
+            $adapter->hasSharedTables()
+            && ! $adapter->isTenantPerDocument()
+            && empty($adapter->getTenant())
         ) {
             throw new DatabaseException('Missing tenant. Tenant must be set when table sharing is enabled.');
         }
 
-        if (! $this->adapter->hasSharedTables() && $this->adapter->isTenantPerDocument()) {
+        if (! $adapter->hasSharedTables() && $adapter->isTenantPerDocument()) {
             throw new DatabaseException('Shared tables must be enabled if tenant per document is enabled.');
         }
 
@@ -2499,18 +2508,14 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
-        $documentSecurity = $collection->getAttribute('documentSecurity', false);
-        $collectionAttributes = $collection->attributes();
         $time = DateTime::now();
         $created = 0;
         $updated = 0;
-        $operatorIds = [];
-        $seenIds = [];
         $hasRelationships = self::relationshipAttributes($collection) !== [];
         $preparation = $hasRelationships ? $this->nestedPreparation() : null;
         if ($preparation !== null) {
             foreach ($documents as $key => $document) {
-                $documents[$key] = $this->prepareNested($collection, $document, $preparation);
+                $documents[$key] = $this->prepareNestedCopy($collection, $document, $preparation);
             }
         }
         $internalKeys = \array_flip(\array_map(
@@ -2519,241 +2524,86 @@ trait Documents
         ));
         $declaredKeys = \array_flip(\array_map(
             static fn (Attribute $attribute): string => $attribute->key,
-            $collectionAttributes
+            $collection->attributes()
         ));
-        $existing = $this->findDocumentsToUpsert($collection->getId(), $documents);
-
-        foreach ($documents as $key => $document) {
-            $old = $existing[$this->upsertKey($document)] ?? new Document();
-
-            // A case- or accent-variant id updates the stored document under its stored id, as updateDocument() does
-            if (! $old->isEmpty() && $old->getId() !== $document->getId()) {
-                $document->setAttribute(Document::ID, $old->getId());
+        $identities = [];
+        foreach ($documents as $document) {
+            if ($document->getId() !== '') {
+                $identities[] = $this->getDocumentIdentity($document);
             }
-
-            $document = $this->removeUnknownAttributes($collection, $document);
-            $unchanged = $this->roundOperators($collection, $document);
-            if (! $old->isEmpty()) {
-                self::keepStored($document, $old, $unchanged);
-            }
-
-            // Extract operators early to avoid comparison issues
-            $documentArray = $document->getArrayCopy();
-            $extracted = Operator::extractOperators($documentArray);
-            $operators = $extracted['operators'];
-            $regularUpdates = $extracted['updates'];
-
-            $regularUpdatesUserOnly = \array_diff_key($regularUpdates, $internalKeys);
-
-            $skipPermissionsUpdate = true;
-
-            if ($document->offsetExists(Document::PERMISSIONS)) {
-                $originalPermissions = $old->getPermissions();
-                $currentPermissions = $document->getPermissions();
-
-                sort($originalPermissions);
-                sort($currentPermissions);
-
-                $skipPermissionsUpdate = ($originalPermissions === $currentPermissions);
-            }
-
-            // Only skip if no operators and regular attributes haven't changed
-            $hasChanges = false;
-            if (! empty($operators)) {
-                $hasChanges = true;
-            } elseif (($increase ?? '') !== '') {
-                $hasChanges = true;
-            } elseif (! $skipPermissionsUpdate) {
-                $hasChanges = true;
-            } else {
-                // Check if any of the provided attributes differ from old document
-                $oldAttributes = $old->getAttributes();
-                foreach ($regularUpdatesUserOnly as $attrKey => $value) {
-                    $oldValue = $oldAttributes[$attrKey] ?? null;
-                    if ($oldValue != $value) {
-                        $hasChanges = true;
-                        break;
-                    }
-                }
-
-                // Omitted declared attributes keep their stored values, so only omitted undeclared ones are removals
-                if (! $hasChanges) {
-                    $oldUserAttributes = \array_diff_key($oldAttributes, $internalKeys, $declaredKeys);
-
-                    foreach (array_keys($oldUserAttributes) as $oldAttrKey) {
-                        if (! array_key_exists($oldAttrKey, $regularUpdatesUserOnly)) {
-                            // Old document has an attribute that new document doesn't
-                            $hasChanges = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // If old is empty, check if user has create permission on the collection
-            // If old is not empty, check if user has update permission on the collection
-            // If old is not empty AND documentSecurity is enabled, check if user has update permission on the collection or document
-            // Checked before the unchanged skip below: otherwise a caller without permission could tell an unchanged
-            // copy of a document it cannot read (skipped) from any other payload (refused), learning its contents
-
-            if ($old->isEmpty()) {
-                if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
-                    throw new AuthorizationException($this->authorization->getDescription());
-                }
-            } elseif (! $this->authorization->isValid(new Input(PermissionType::Update, \array_merge(
-                $collection->getPermissionsByType(PermissionType::Update),
-                ((bool) $documentSecurity ? $old->getPermissionsByType(PermissionType::Update) : [])
-            )))) {
-                throw new AuthorizationException($this->authorization->getDescription());
-            }
-
-            if (! $hasChanges) {
-                // If not updating a single attribute and the document is the same as the old one, skip it
-                unset($documents[$key]);
-
-                continue;
-            }
-
-            $updatedAt = $document->getUpdatedAt();
-
-            $document
-                ->setAttribute(Document::ID, empty($document->getId()) ? Id::unique() : $document->getId())
-                ->setAttribute(Document::COLLECTION, $collection->getId())
-                ->setAttribute(Document::UPDATED_AT, ($updatedAt === null || ! $this->datePreservation()->get()) ? $time : $updatedAt);
-
-            if (! $this->sequencePreservation()->get()) {
-                $document->removeAttribute(Document::SEQUENCE);
-            }
-
-            $createdAt = $document->getCreatedAt();
-            if ($createdAt === null || ! $this->datePreservation()->get()) {
-                $document->setAttribute(Document::CREATED_AT, $old->isEmpty() ? $time : $old->getCreatedAt());
-            } else {
-                $document->setAttribute(Document::CREATED_AT, $createdAt);
-            }
-
-            // Doesn't use decode as that intentionally skips null defaults to reduce payload size
-            foreach ($collectionAttributes as $declared) {
-                if (\array_key_exists($declared->key, (array) $document)) {
-                    continue;
-                }
-                if ($declared->required && $old->isEmpty()) {
-                    continue;
-                }
-                $document->setAttribute(
-                    $declared->key,
-                    $old->getAttribute($declared->key, $declared->default)
-                );
-            }
-
-            if ($skipPermissionsUpdate) {
-                $document->setAttribute(Document::PERMISSIONS, $old->getPermissions());
-            }
-
-            if ($this->adapter->hasSharedTables()) {
-                if ($this->adapter->isTenantPerDocument()) {
-                    if ($document->getTenant() === null) {
-                        throw new DatabaseException('Missing tenant. Tenant must be set when tenant per document is enabled.');
-                    }
-                    if (! $old->isEmpty() && $old->getTenant() !== $document->getTenant()) {
-                        throw new DatabaseException('Tenant cannot be changed.');
-                    }
-                } else {
-                    $document->setAttribute(Document::TENANT, $this->adapter->getTenant());
-                }
-            }
-
-            $document = $this->encode($collection, $document);
-
-            if ($this->validation()->get()) {
-                $validator = new Structure(
-                    collection: $collection,
-                    profile: $this->profile(),
-                    currentDocument: $old->isEmpty() ? null : $old
-                );
-
-                if (! $validator->isValid($document)) {
-                    throw new StructureException($validator->getDescription());
-                }
-            }
-
-            if (! $old->isEmpty()) {
-                // Check if document was updated after the request timestamp
-                try {
-                    $oldUpdatedAt = new PhpDateTime($old->getUpdatedAt() ?? 'now');
-                } catch (Exception $e) {
-                    throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
-                }
-
-                $requestTimestamp = $this->requestTimestamp()->get();
-                if ($requestTimestamp !== null && $oldUpdatedAt > $requestTimestamp) {
-                    throw new ConflictException('Document was updated after the request timestamp');
-                }
-            }
-
-            $hook = $this->relationshipHook;
-            if ($hook?->isEnabled()) {
-                $document = $this->silent(fn () => $hook->afterDocumentCreate($collection, $document));
-            }
-
-            $identity = $this->getDocumentIdentity($document);
-            $seenIds[] = $identity;
-            if (! empty($operators)) {
-                $operatorIds[$identity] = true;
-            }
-            $old = $this->castBefore($collection, $old);
-            $document = $this->castBefore($collection, $document);
-
-            $documents[$key] = new Change(
-                old: $old,
-                new: $document
-            );
         }
 
         // Required because *some* DBs will allow duplicate IDs for upsert
-        if (\count($seenIds) !== \count(\array_unique($seenIds))) {
+        if (\count($identities) !== \count(\array_unique($identities))) {
             throw new DuplicateException('Duplicate document IDs found in the input array.');
         }
 
-        foreach (\array_chunk($documents, $batchSize) as $chunk) {
-            /**
-             * @var array<Change> $chunk
-             */
-            $hasOperators = false;
-            foreach ($chunk as $change) {
-                if (isset($operatorIds[$this->getDocumentIdentity($change->new)])) {
-                    $hasOperators = true;
-                    break;
+        $resolved = [];
+        foreach (\array_chunk($documents, $batchSize) as $input) {
+            /** @var array{list<Change>, bool, array<Document>, list<string>, list<Document>} $written */
+            $written = $this->withInvalidationScope(fn () => $this->withAdapterTransaction(function () use ($adapter, $collection, $internalKeys, $declaredKeys, $time, $increase, $input, $resolved): array {
+                $chunk = [];
+                $seen = [];
+                $skipped = [];
+                $hasOperators = false;
+                $existing = $this->findDocumentsToUpsert($collection, $input);
+
+                foreach ($input as $document) {
+                    $old = $existing[$this->upsertKey($document)] ?? new Document();
+                    $change = $this->prepareUpsert($collection, clone $document, $old, $internalKeys, $declaredKeys, $time, $increase);
+                    if ($change === null) {
+                        if (! $old->isEmpty()) {
+                            $skipped[] = $old;
+                        }
+
+                        continue;
+                    }
+
+                    $seen[] = $this->getDocumentIdentity($change->new);
+                    $hasOperators = $hasOperators || Operator::extractOperators($change->new->getArrayCopy())['operators'] !== [];
+                    $chunk[] = $change;
+                }
+
+                if (\count($seen) !== \count(\array_unique($seen)) || \array_intersect_key(\array_flip($seen), $resolved) !== []) {
+                    throw new DuplicateException('Duplicate document IDs found in the input array.');
+                }
+
+                if ($chunk === []) {
+                    return [[], false, [], [], $skipped];
+                }
+
+                $this->blockMutation(Event::DocumentsUpsert, \array_map(static fn (Change $change): Document => $change->new, $chunk));
+
+                $batch = $this->authorization->skip(fn () => $adapter->upsertDocuments(
+                    $collection,
+                    $chunk,
+                    $increase,
+                ));
+
+                foreach ($batch as $document) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
+                    );
+                }
+
+                $this->queueDocumentPurges($collection->getId(), $batch);
+
+                return [$chunk, $hasOperators, $batch, $seen, $skipped];
+            }));
+
+            [$chunk, $hasOperators, $batch, $seen, $skipped] = $written;
+            $resolved += \array_flip($seen);
+
+            if ($onSkip !== null) {
+                foreach ($skipped as $stored) {
+                    $onSkip($stored);
                 }
             }
 
-            $batch = $this->withMutation(
-                Event::DocumentsUpsert,
-                \array_map(static fn (Change $change): Document => $change->new, $chunk),
-                function () use ($collection, $increase, $chunk): array {
-                    if (! $this->adapterHasFeature(Feature\Upserts::class)) {
-                        throw new DatabaseException('Adapter does not support upserts');
-                    }
-
-                    $adapter = $this->adapter;
-                    $batch = $this->authorization->skip(fn () => $adapter->upsertDocuments(
-                        $collection,
-                        $chunk,
-                        $increase,
-                    ));
-
-                    foreach ($batch as $document) {
-                        $this->withDocumentTenant(
-                            $document,
-                            fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
-                        );
-                    }
-
-                    $this->queueDocumentPurges($collection->getId(), $batch);
-
-                    return $batch;
-                }
-            );
+            if ($chunk === []) {
+                continue;
+            }
 
             foreach ($batch as $index => $document) {
                 if (empty($document->getSequence()) && ! empty($chunk[$index]->old->getSequence())) {
@@ -2762,7 +2612,7 @@ trait Documents
             }
 
             if ($onNext !== null || $hasRelationships) {
-                $batch = $this->adapter->getSequences($collection, $batch);
+                $batch = $adapter->getSequences($collection, $batch);
             }
 
             foreach ($chunk as $change) {
@@ -2786,14 +2636,14 @@ trait Documents
             $batch = $this->castAfter($collection, $batch);
             if (! $hasOperators) {
                 $batch = \array_map(
-                    fn (Document $doc) => $this->decode($collection, $doc),
+                    fn (Document $document) => $this->decode($collection, $document),
                     $batch
                 );
             }
 
             $batch = $this->decorateDocuments(Event::DocumentsUpsert, $collection, $batch);
 
-            foreach ($batch as $index => $doc) {
+            foreach ($batch as $index => $document) {
                 $old = $chunk[$index]->old;
 
                 if (! $old->isEmpty()) {
@@ -2801,7 +2651,7 @@ trait Documents
                 }
 
                 if ($onNext !== null) {
-                    $onNext($doc, $old->isEmpty() ? null : $old);
+                    $onNext($document, $old->isEmpty() ? null : $old);
                 }
             }
         }
@@ -2810,17 +2660,200 @@ trait Documents
     }
 
     /**
-     * Load the stored documents an upsert batch will be compared against, in one
-     * read per tenant instead of one per document. A batch of N documents costs a
-     * bounded number of round trips; getDocument() per document cost 2N, which
-     * doubled the stats-resources sweep and is what this replaces.
+     * Merge a document an upsert was given onto the stored document it updates, check the caller may write it, and
+     * prepare it for the adapter.
+     *
+     * @param  Document  $document  A copy of the given document, which this changes
+     * @param  Document  $old  The stored document, or an empty one when the document is created
+     * @param  array<string, int>  $internalKeys
+     * @param  array<string, int>  $declaredKeys
+     * @return Change|null The change to write, or null when the document leaves the stored one unchanged
+     *
+     * @throws AuthorizationException
+     * @throws ConflictException
+     * @throws DatabaseException
+     * @throws StructureException
+     * @throws Throwable
+     */
+    private function prepareUpsert(
+        Collection $collection,
+        Document $document,
+        Document $old,
+        array $internalKeys,
+        array $declaredKeys,
+        string $time,
+        ?string $increase,
+    ): ?Change {
+        if (! $old->isEmpty() && $old->getId() !== $document->getId()) {
+            $document->setAttribute(Document::ID, $old->getId());
+        }
+
+        $document = $this->removeUnknownAttributes($collection, $document);
+        $unchanged = $this->roundOperators($collection, $document);
+        if (! $old->isEmpty()) {
+            self::keepStored($document, $old, $unchanged);
+        }
+
+        $extracted = Operator::extractOperators($document->getArrayCopy());
+        $updates = \array_diff_key($extracted['updates'], $internalKeys);
+
+        $keepPermissions = true;
+        if ($document->offsetExists(Document::PERMISSIONS)) {
+            $stored = $old->getPermissions();
+            $given = $document->getPermissions();
+            \sort($stored);
+            \sort($given);
+            $keepPermissions = $stored === $given;
+        }
+
+        $changed = $extracted['operators'] !== []
+            || ($increase ?? '') !== ''
+            || ! $keepPermissions
+            || self::changesStored($old, $updates, $internalKeys, $declaredKeys);
+
+        // Checked before the unchanged skip below: otherwise a caller without permission could tell an unchanged
+        // copy of a document it cannot read (skipped) from any other payload (refused), learning its contents
+        if ($old->isEmpty()) {
+            if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
+                throw new AuthorizationException($this->authorization->getDescription());
+            }
+        } elseif (! $this->authorization->isValid(new Input(PermissionType::Update, \array_merge(
+            $collection->getPermissionsByType(PermissionType::Update),
+            ((bool) $collection->getAttribute('documentSecurity', false) ? $old->getPermissionsByType(PermissionType::Update) : [])
+        )))) {
+            throw new AuthorizationException($this->authorization->getDescription());
+        }
+
+        if (! $changed) {
+            return null;
+        }
+
+        $updatedAt = $document->getUpdatedAt();
+
+        $document
+            ->setAttribute(Document::ID, empty($document->getId()) ? Id::unique() : $document->getId())
+            ->setAttribute(Document::COLLECTION, $collection->getId())
+            ->setAttribute(Document::UPDATED_AT, ($updatedAt === null || ! $this->datePreservation()->get()) ? $time : $updatedAt);
+
+        if (! $this->sequencePreservation()->get()) {
+            $document->removeAttribute(Document::SEQUENCE);
+        }
+
+        $createdAt = $document->getCreatedAt();
+        if ($createdAt === null || ! $this->datePreservation()->get()) {
+            $document->setAttribute(Document::CREATED_AT, $old->isEmpty() ? $time : $old->getCreatedAt());
+        } else {
+            $document->setAttribute(Document::CREATED_AT, $createdAt);
+        }
+
+        foreach ($collection->attributes() as $declared) {
+            if (\array_key_exists($declared->key, (array) $document)) {
+                continue;
+            }
+            if ($declared->required && $old->isEmpty()) {
+                continue;
+            }
+            $document->setAttribute(
+                $declared->key,
+                $old->getAttribute($declared->key, $declared->default)
+            );
+        }
+
+        if ($keepPermissions) {
+            $document->setAttribute(Document::PERMISSIONS, $old->getPermissions());
+        }
+
+        if ($this->adapter->hasSharedTables()) {
+            if ($this->adapter->isTenantPerDocument()) {
+                if ($document->getTenant() === null) {
+                    throw new DatabaseException('Missing tenant. Tenant must be set when tenant per document is enabled.');
+                }
+                if (! $old->isEmpty() && $old->getTenant() !== $document->getTenant()) {
+                    throw new DatabaseException('Tenant cannot be changed.');
+                }
+            } else {
+                $document->setAttribute(Document::TENANT, $this->adapter->getTenant());
+            }
+        }
+
+        $document = $this->encode($collection, $document);
+
+        if ($this->validation()->get()) {
+            $validator = new Structure(
+                collection: $collection,
+                profile: $this->profile(),
+                currentDocument: $old->isEmpty() ? null : $old
+            );
+
+            if (! $validator->isValid($document)) {
+                throw new StructureException($validator->getDescription());
+            }
+        }
+
+        if (! $old->isEmpty()) {
+            try {
+                $oldUpdatedAt = new PhpDateTime($old->getUpdatedAt() ?? 'now');
+            } catch (Exception $e) {
+                throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+            }
+
+            $requestTimestamp = $this->requestTimestamp()->get();
+            if ($requestTimestamp !== null && $oldUpdatedAt > $requestTimestamp) {
+                throw new ConflictException('Document was updated after the request timestamp');
+            }
+        }
+
+        $hook = $this->relationshipHook;
+        if ($hook?->isEnabled()) {
+            $document = $this->silent(fn (): Document => $hook->afterDocumentCreate($collection, $document));
+        }
+
+        return new Change(
+            old: $this->castBefore($collection, $old),
+            new: $this->castBefore($collection, $document),
+        );
+    }
+
+    /**
+     * Whether an upsert's attributes differ from the stored document's. Omitted declared attributes keep their
+     * stored values, so only omitted undeclared ones are removals.
+     *
+     * @param  array<string, mixed>  $updates
+     * @param  array<string, int>  $internalKeys
+     * @param  array<string, int>  $declaredKeys
+     */
+    private static function changesStored(Document $old, array $updates, array $internalKeys, array $declaredKeys): bool
+    {
+        $stored = $old->getAttributes();
+        foreach ($updates as $key => $value) {
+            if (($stored[$key] ?? null) != $value) {
+                return true;
+            }
+        }
+
+        foreach (\array_keys(\array_diff_key($stored, $internalKeys, $declaredKeys)) as $key) {
+            if (! \array_key_exists($key, $updates)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Load the stored documents an upsert batch will be compared against, locked until the caller's transaction
+     * ends, in a bounded number of reads per tenant instead of one per document. The ids are first read without a
+     * lock, and only the rows found are read again for update: on MySQL and MariaDB a locking read of an id that is
+     * not stored locks the gap it would be inserted into, and two batches creating into the same gaps deadlock. The
+     * merge base is the locked row, and an id the unlocked read did not find, or whose row the locked read no
+     * longer finds, is created.
      *
      * @param  array<Document>  $documents
-     * @return array<string, Document>
+     * @return array<string, Document> The locked stored documents, by the upsertKey() of the document requesting each
      *
      * @throws Throwable
      */
-    private function findDocumentsToUpsert(string $collection, array $documents): array
+    private function findDocumentsToUpsert(Collection $collection, array $documents): array
     {
         $perTenant = $this->hasSharedTables() && $this->isTenantPerDocument();
 
@@ -2840,56 +2873,74 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
-        $find = function (array $ids, int|string|null $tenant) use ($collection, $perTenant): array {
+        $find = function (array $ids, int|string|null $tenant, bool $lock) use ($collection, $perTenant): array {
             /** @var list<string> $ids */
-            $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
+            $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch($collection, [
                 Query::equal(Document::ID, $ids),
                 Query::limit($this->maxQueryValues),
-            ], forPermission: PermissionType::Update))));
+            ], PermissionType::Update, false, forUpdate: $lock))));
 
             return $perTenant ? $this->withTenant($tenant, $read) : $read();
         };
+        $size = \max(1, $this->maxQueryValues);
 
         $existing = [];
-        $found = [];
-        foreach ($batches as $batchKey => $batch) {
-            foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
-                foreach ($find($chunk, $batch['tenant']) as $document) {
-                    $existing[$this->upsertKey($document)] = $document;
-                    $found[$batchKey] = true;
+        foreach ($batches as $batch) {
+            $ids = \array_values(\array_unique($batch['ids']));
+
+            $stored = [];
+            foreach (\array_chunk($ids, $size) as $chunk) {
+                foreach ($find($chunk, $batch['tenant'], false) as $document) {
+                    $stored[$this->upsertKey($document)] = $document;
                 }
             }
-        }
 
-        // The engine compares ids in its own collation, which can ignore case and accents: a request for
-        // `ABC` then finds the stored `abc`, keyed under the stored spelling. The request would miss it,
-        // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
-        // was also requested exactly does not matter, so read the missed ids again on their own: any row
-        // that comes back is a variant of one of them, and only then is each missed id looked up alone.
-        // A variant is among the rows the batch already read, so a batch that read none has no variant.
-        foreach ($batches as $batchKey => $batch) {
-            if (! isset($found[$batchKey])) {
+            if ($stored === []) {
                 continue;
             }
 
+            $requested = [];
             $missed = [];
-            foreach (\array_unique($batch['ids']) as $id) {
+            foreach ($ids as $id) {
                 $key = $perTenant ? $batch['tenant'].':'.$id : $id;
-                if (! isset($existing[$key])) {
+                if (isset($stored[$key])) {
+                    $requested[$key] = $stored[$key];
+                } else {
                     $missed[$key] = $id;
                 }
             }
 
-            foreach (\array_chunk($missed, \max(1, $this->maxQueryValues), true) as $chunk) {
-                if ($find(\array_values($chunk), $batch['tenant']) === []) {
+            // The engine compares ids in its own collation, which can ignore case and accents: a request for
+            // `ABC` then finds the stored `abc`, keyed under the stored spelling. The request would miss it,
+            // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
+            // was also requested exactly does not matter, so read the missed ids again on their own: any row
+            // that comes back is a variant of one of them, and only then is each missed id looked up alone.
+            // A variant is among the rows the batch already read, so a batch that read none has no variant.
+            foreach (\array_chunk($missed, $size, true) as $chunk) {
+                if ($find(\array_values($chunk), $batch['tenant'], false) === []) {
                     continue;
                 }
 
                 foreach ($chunk as $key => $id) {
-                    $stored = $find([$id], $batch['tenant'])[0] ?? null;
-                    if ($stored instanceof Document) {
-                        $existing[$key] = $stored;
+                    $variant = $find([$id], $batch['tenant'], false)[0] ?? null;
+                    if ($variant instanceof Document) {
+                        $requested[$key] = $variant;
                     }
+                }
+            }
+
+            $locked = [];
+            $found = \array_values(\array_unique(\array_map(static fn (Document $document): string => $document->getId(), $requested)));
+            foreach (\array_chunk($found, $size) as $chunk) {
+                foreach ($find($chunk, $batch['tenant'], true) as $document) {
+                    $locked[$this->upsertKey($document)] = $document;
+                }
+            }
+
+            foreach ($requested as $key => $document) {
+                $row = $locked[$this->upsertKey($document)] ?? null;
+                if ($row !== null) {
+                    $existing[$key] = $row;
                 }
             }
         }
@@ -4308,6 +4359,7 @@ trait Documents
      * @param-out array<Query>|null  $adapterQueries
      * @param  array<string, Document>  $joinedByAlias  Receives the collection each join reads, keyed by join alias
      * @param-out array<string, Document>  $joinedByAlias
+     * @param  bool  $forUpdate  Whether to lock the rows read until the open transaction ends
      * @return array<Document>
      *
      * @throws DatabaseException
@@ -4315,7 +4367,7 @@ trait Documents
      * @throws TimeoutException
      * @throws Exception
      */
-    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = []): array
+    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = [], bool $forUpdate = false): array
     {
         $adapterQueries = null;
         $joinedByAlias = [];
@@ -4468,6 +4520,7 @@ trait Documents
                 && $collection->getId() !== self::METADATA
                 && $this->adapter->supports(Capability::Caching)
                 && ! $this->adapter->inTransaction()
+                && ! $forUpdate
                 && empty($joins)
             ) {
                 $cacheContext = $skipAuth
@@ -4531,7 +4584,8 @@ trait Documents
                     $orderTypes,
                     $cursor,
                     $cursorDirection,
-                    $forPermission
+                    $forPermission,
+                    $forUpdate
                 );
                 $results = $skipAuth ? $this->authorization->skip($find) : $find();
 

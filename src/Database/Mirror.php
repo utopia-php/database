@@ -1358,7 +1358,7 @@ class Mirror extends Database
             return $this->decorate(Event::DocumentUpsert, $collection, $upserted);
         }
 
-        $clone = clone $document;
+        $clone = clone $upserted;
 
         $this->replicate('upsertDocument', function () use ($destination, $collection, $clone): void {
             foreach ($this->writeFilters as $filter) {
@@ -1394,19 +1394,23 @@ class Mirror extends Database
         ?string $increase = null,
     ): int {
         $onNext = $this->decorating(Event::DocumentsUpsert, $collection, $onNext);
+        $destination = $this->destination;
+        $replicated = $destination !== null && ! \in_array($collection, self::SOURCE_ONLY_COLLECTIONS);
+        $clones = [];
         $modified = $this->source->upsertDocuments(
             $collection,
             $documents,
             $batchSize,
-            $onNext,
+            $replicated ? function (Document $document, ?Document $previous = null) use ($onNext, &$clones): void {
+                $clones[] = clone $document;
+                if ($onNext !== null) {
+                    $onNext($document, $previous);
+                }
+            } : $onNext,
             $increase,
         );
 
-        $destination = $this->destination;
-        if (
-            \in_array($collection, self::SOURCE_ONLY_COLLECTIONS)
-            || $destination === null
-        ) {
+        if (! $replicated || $clones === []) {
             return $modified;
         }
 
@@ -1414,8 +1418,6 @@ class Mirror extends Database
         if ($upgrade === null || $upgrade->getAttribute('status', '') !== 'upgraded') {
             return $modified;
         }
-
-        $clones = \array_map(static fn (Document $document): Document => clone $document, $documents);
 
         $this->replicate('upsertDocuments', function () use ($destination, $collection, $increase, $clones, $batchSize): void {
             foreach ($clones as $index => $clone) {

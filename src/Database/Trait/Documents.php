@@ -46,6 +46,7 @@ use Utopia\Database\Operator;
 use Utopia\Database\OperatorType;
 use Utopia\Database\ParsedQuery;
 use Utopia\Database\PermissionType;
+use Utopia\Database\Preimage;
 use Utopia\Database\Query;
 use Utopia\Database\RelationshipSide;
 use Utopia\Database\RelationshipType;
@@ -589,6 +590,89 @@ trait Documents
     }
 
     /**
+     * Queue a pre-image for the {@see Hook\Preimages} hooks, to be given once the outermost transaction of the write
+     * that is running has committed. Nothing is copied or queued without a hook, outside a write, or for
+     * {@see self::METADATA}. The pre-image carries the adapter's tenant, so a tenant-per-document caller runs this
+     * under the document's tenant.
+     *
+     * @param  Document|null  $before  The adapter's row, which is copied; null when none was stored
+     */
+    private function capturePreimage(Document $collection, string $id, ?Document $before, int|string|null $sequence = null): void
+    {
+        if ($this->preimageHooks === [] || $collection->getId() === self::METADATA) {
+            return;
+        }
+
+        $context = $this->getEventContext();
+        if (! isset($this->afterCommit[$context])) {
+            return;
+        }
+
+        $collection = $collection->getId();
+        $before = $before === null ? null : clone $before;
+        $tenant = $this->adapter->getTenant();
+        $hooks = $this->preimageHooks;
+
+        $this->afterCommit[$context][] = static function (bool $confirmed) use ($hooks, $collection, $id, $before, $tenant, $sequence): void {
+            foreach ($hooks as $hook) {
+                try {
+                    $hook->capture(new Preimage($collection, $id, $before === null ? null : clone $before, $tenant, $sequence, $confirmed));
+                } catch (Throwable $error) {
+                    Console::warning('Warning: Failed to give a pre-image to '.$hook::class.': '.$error->getMessage());
+                }
+            }
+        };
+    }
+
+    /**
+     * Orders two sequences as the adapter assigns them: an integer sequence by its value, at
+     * any length, and any other, such as MongoDB's fixed-length hexadecimal ObjectIds, by its
+     * characters.
+     */
+    private static function compareSequences(string $a, string $b): int
+    {
+        if (\ctype_digit($a) && \ctype_digit($b)) {
+            return \strlen($a) <=> \strlen($b) ?: \strcmp($a, $b);
+        }
+
+        return \strcmp($a, $b);
+    }
+
+    /**
+     * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
+     * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
+     * their sequences, whatever order the batch was found in, so two batches over the same rows lock them alike. A
+     * row gone since, or replaced by another row under its id, is not the row the batch writes, so it has no
+     * pre-image.
+     *
+     * @param  array<Document>  $documents
+     */
+    private function captureBatchPreimages(Collection $collection, array $documents): void
+    {
+        if ($this->preimageHooks === [] || $collection->getId() === self::METADATA) {
+            return;
+        }
+
+        if ($this->hasSharedTables() && $this->isTenantPerDocument()) {
+            // Without its tenant a found document cannot be told from another tenant's row under the same id.
+            $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
+        }
+
+        \usort($documents, static fn (Document $a, Document $b): int => self::compareSequences((string) $a->getSequence(), (string) $b->getSequence()));
+
+        foreach ($documents as $document) {
+            $this->withDocumentTenant($document, function () use ($collection, $document): void {
+                $row = $this->authorization->skip(
+                    fn (): Document => $this->adapter->getDocument($collection, $document->getId(), [], true)
+                );
+                if (! $row->isEmpty() && (string) $row->getSequence() === (string) $document->getSequence()) {
+                    $this->capturePreimage($collection, $document->getId(), $row);
+                }
+            });
+        }
+    }
+
+    /**
      * getDocument() under a definition the caller already resolved, as a write locking the row it writes does: the
      * row is cast and decoded under the definition the write validates and encodes with.
      *
@@ -777,6 +861,9 @@ trait Documents
         );
 
         $document = $skipAuth ? $this->authorization->skip($getDocument) : $getDocument();
+        if ($forUpdate && $queries === [] && empty($joins) && $this->preimageHooks !== [] && ! $document->isEmpty()) {
+            $this->capturePreimage($collection, $document->getId(), $document);
+        }
         $fillEpoch = $this->isReadFromReplica() ? null : $fillEpoch;
         $fillDefinition = $fillDefinition && ! $this->isReadFromReplica();
 
@@ -1289,6 +1376,12 @@ trait Documents
                 }
 
                 $document = $this->adapter->createDocument($collection, $document);
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1372,6 +1465,12 @@ trait Documents
 
             foreach ($documents as [$collection, $document]) {
                 $document = $this->adapter->createDocument($collection, $document);
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1648,6 +1747,15 @@ trait Documents
                 $chunk,
                 function () use ($collection, $chunk): array {
                     $batch = $this->adapter->createDocuments($collection, $chunk);
+                    if ($this->preimageHooks !== [] && ! $this->ignoringDuplicates()->get()) {
+                        $copies = \array_map(static fn (Document $document): Document => clone $document, $batch);
+                        foreach ($this->adapter->getSequences($collection, $copies) as $created) {
+                            $this->withDocumentTenant(
+                                $created,
+                                fn () => $this->capturePreimage($collection, $created->getId(), null, $created->getSequence()),
+                            );
+                        }
+                    }
 
                     foreach ($chunk as $document) {
                         $this->withDocumentTenant(
@@ -2215,6 +2323,8 @@ trait Documents
                     $encoded = $this->encode($collection, $document);
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
+
+                $this->captureBatchPreimages($collection, $found);
 
                 $this->adapter->updateDocuments(
                     $collection,
@@ -3393,6 +3503,8 @@ trait Documents
             return [];
         }
 
+        $this->captureBatchPreimages($collection, $documents);
+
         if ($filters === []) {
             $this->adapter->deleteDocuments($collection, $sequences, $permissionIds);
         } elseif ($this->adapter->deleteDocumentsMatching($collection, $sequences, $permissionIds, $filters) < \count($sequences)) {
@@ -3889,7 +4001,7 @@ trait Documents
         $silenced = \array_keys($this->silencedListeners()->get());
         $announce = fn () => $this->dispatchPropagating($purged, $this->listens(Event::DocumentPurge));
 
-        $this->documentPurgeEvents[$context][] = function () use ($tenant, $silenced, $announce): void {
+        $this->afterCommit[$context][] = function (bool $confirmed) use ($tenant, $silenced, $announce): void {
             $this->withTenant(
                 $tenant,
                 $silenced === [] ? $announce : fn () => $this->silent($announce, $silenced),

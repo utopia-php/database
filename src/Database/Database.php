@@ -2189,7 +2189,7 @@ class Database
             $collection = $collections[$alias];
             $keys = \array_map(\strval(...), \array_keys($row));
 
-            $joined = Document::fromRow([...$row, Document::COLLECTION => $collection->getId()]);
+            $joined = Document::fromRow(\array_replace($row, [Document::COLLECTION => $collection->getId()]));
             $joined = $this->castAfterDocument($collection, $joined);
             $joined = $this->casting($collection, $joined);
             $joined = $this->decode($collection, $joined, $keys);
@@ -2223,7 +2223,7 @@ class Database
             $collection = $collections[$alias];
             $keys = \array_map(\strval(...), \array_keys($row));
 
-            $joined = Document::fromRow([...$row, Document::COLLECTION => $collection->getId()]);
+            $joined = Document::fromRow(\array_replace($row, [Document::COLLECTION => $collection->getId()]));
             $joined = $this->encode($collection, $joined, applyDefaults: false);
             $joined = $this->castBefore($collection, $joined);
 

@@ -1603,7 +1603,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $this->describeStatement($statement, [], $name);
                 $this->execute($statement);
                 /** @var array<int, array<string, mixed>> $rows */
-                $rows = $this->fetchExactly(static fn (): array => $statement->fetchAll());
+                $rows = $this->fetchExactly(static fn (): array => $statement->fetchAll(PDO::FETCH_ASSOC));
             } catch (PDOException $e) {
                 $exception = $e;
             } finally {
@@ -1911,7 +1911,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             throw $this->processException($e);
         }
 
-        $results = $this->fetchExactly(static fn (): array => $statement->fetchAll());
+        $results = $this->fetchExactly(static fn (): array => $statement->fetchAll(PDO::FETCH_ASSOC));
         $statement->closeCursor();
 
         $documents = [];
@@ -5663,7 +5663,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 }
                 $named[$names[$key] ?? \strtr($key, $expressions)] = $value;
             }
-            $rows[$index] = [...$named, ...$trailing];
+            $rows[$index] = \array_replace($named, $trailing);
         }
 
         return $rows;
@@ -6473,7 +6473,6 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     {
         foreach (\array_keys($row) as $key) {
             if (\is_int($key)) {
-                unset($row[$key]);
                 continue;
             }
             if (isset($this->joinLabels[$key])) {

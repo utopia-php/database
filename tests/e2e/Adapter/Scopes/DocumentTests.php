@@ -410,6 +410,62 @@ trait DocumentTests
         }
     }
 
+    public function testAllDigitAttributeKeysKeepTheirValues(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'allDigitKeys';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'title', size: 64, required: false),
+            Attribute::string(key: '0', size: 64, required: false),
+            Attribute::string(key: '333', size: 64, required: false),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        $digits = static fn (Document $document): array => [
+            'title' => $document->getAttribute('title'),
+            '0' => $document->getAttribute('0'),
+            '333' => $document->getAttribute('333'),
+        ];
+
+        try {
+            $database->createDocument($collection, (new Document(['$id' => 'one', 'title' => 'first']))->setAttribute('0', 'zero')->setAttribute('333', 'three'));
+            $database->createDocuments($collection, [(new Document(['$id' => 'two', 'title' => 'second']))->setAttribute('0', 'nought')->setAttribute('333', 'thirty')]);
+
+            $this->assertSame(['title' => 'first', '0' => 'zero', '333' => 'three'], $digits($database->getDocument($collection, 'one')));
+            $this->assertSame(
+                [['title' => 'first', '0' => 'zero', '333' => 'three'], ['title' => 'second', '0' => 'nought', '333' => 'thirty']],
+                \array_map($digits, $database->find($collection, [Query::orderAsc('title')])),
+            );
+
+            $database->updateDocument($collection, 'one', new Document(['title' => 'renamed']));
+            $this->assertSame(['title' => 'renamed', '0' => 'zero', '333' => 'three'], $digits($database->getDocument($collection, 'one')), 'An update of another attribute keeps the all-digit ones');
+
+            $database->updateDocument($collection, 'one', (new Document())->setAttribute('333', 'changed'));
+            $this->assertSame(['title' => 'renamed', '0' => 'zero', '333' => 'changed'], $digits($database->getDocument($collection, 'one')), 'An update of 333 lands on 333, not on 0');
+
+            $database->updateDocuments($collection, (new Document())->setAttribute('333', 'bulk'), [Query::equal('$id', ['two'])]);
+            $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'bulk'], $digits($database->getDocument($collection, 'two')));
+
+            // The utopia extension's query builder drops integer column names from the conflict update list.
+            if ($database->getAdapter()->hasFeature(Feature\Upserts::class) && ! \extension_loaded('utopia')) {
+                $database->upsertDocuments($collection, [(new Document(['$id' => 'two', 'title' => 'second']))->setAttribute('0', 'nought')->setAttribute('333', 'upserted')]);
+                $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'upserted'], $digits($database->getDocument($collection, 'two')), 'An upsert of an existing document keeps the all-digit keys');
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testBigintSequence(): void
     {
         /** @var Database $database */

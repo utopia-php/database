@@ -1839,7 +1839,7 @@ trait Documents
             }
             $createdAt = $document->getCreatedAt();
 
-            $document = \array_merge($old->getArrayCopy(), $document->getArrayCopy());
+            $document = \array_replace($old->getArrayCopy(), $document->getArrayCopy());
             $document[Document::COLLECTION] = $old->getAttribute(Document::COLLECTION); // Make sure user doesn't switch collection ID
             $document[Document::SEQUENCE] = $old->getSequence(); // Sequence is immutable, and adapters key the UPDATE on it
             if ($document[Document::ID] !== $old->getId()) {
@@ -2286,7 +2286,7 @@ trait Documents
                     foreach ($decodedUpdates->getArrayCopy() as $key => $value) {
                         $updateData[$key] = $value instanceof Operator ? clone $value : $value;
                     }
-                    $new = new Document(\array_merge($document->getArrayCopy(), $updateData));
+                    $new = new Document(\array_replace($document->getArrayCopy(), $updateData));
 
                     $hook = $this->relationshipHook;
                     if ($hook?->isEnabled()) {

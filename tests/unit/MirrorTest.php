@@ -610,6 +610,26 @@ class MirrorTest extends TestCase
         $this->assertTrue($source->getDocument(self::COLLECTION, 'refused')->isEmpty());
     }
 
+    public function testABatchTheSourceLeftUnchangedBeforeALaterBatchFailedRepairsTheDestination(): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $destination->updateDocument(self::COLLECTION, 'first', new Document(['title' => 'stale']));
+
+        try {
+            $mirror->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'first', 'title' => 'first']),
+                new Document([Document::ID => 'refused', 'title' => \str_repeat('x', 65)]),
+            ], batchSize: 1);
+            $this->fail('A title longer than the attribute allows must be refused');
+        } catch (StructureException) {
+        }
+
+        $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'), 'The committed batch that changed nothing repairs the destination');
+        $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty(), 'The refused batch does not reach it');
+    }
+
     public function testSingleUpsertThroughMirrorHonoursTheRequestTimestamp(): void
     {
         $mirror = $this->seed(new Mirror(self::sqlite(), self::sqlite()));

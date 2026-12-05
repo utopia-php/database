@@ -1402,22 +1402,11 @@ class Mirror extends Database
         $documents = \array_values($documents);
         $given = \array_map(self::givenKeys(...), $documents);
         $committed = 0;
-        $track = static function (Document $document, ?Document $previous) use ($onNext, $documents, $batchSize, &$committed): void {
-            for ($position = $committed; $position < \count($documents); $position++) {
-                if ($documents[$position]->getId() === $document->getId()) {
-                    $committed = \min(\count($documents), (\intdiv($position, $batchSize) + 1) * $batchSize);
-
-                    break;
-                }
-            }
-
-            if ($onNext !== null) {
-                $onNext($document, $previous);
-            }
-        };
 
         try {
-            $modified = $this->source->upsertDocuments($collection, $documents, $batchSize, $track, $increase);
+            $modified = $this->source->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase, static function (int $written) use (&$committed): void {
+                $committed = $written;
+            });
         } catch (Throwable $error) {
             if ($committed > 0 && ! $this->source->getAdapter()->inTransaction()) {
                 $this->replicateUpserts($collection, \array_slice($given, 0, $committed), \array_slice($documents, 0, $committed), $batchSize, $increase);

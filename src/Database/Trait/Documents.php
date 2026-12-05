@@ -2462,7 +2462,30 @@ trait Documents
         ?callable $onNext = null,
         ?string $increase = null,
     ): int {
-        [$created, $updated] = $this->upsert($collection, $documents, self::batchSize($batchSize), $onNext, $increase);
+        return $this->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase);
+    }
+
+    /**
+     * upsertDocuments(), telling $onBatch, as each batch is written, how many of the given documents the batches
+     * written so far hold, in the order given, whether they changed them or not.
+     *
+     * @internal
+     *
+     * @param  array<Document>  $documents
+     * @param  (callable(Document $document, ?Document $previous): void)|null  $onNext
+     * @param  (callable(int $written): void)|null  $onBatch
+     *
+     * @throws Throwable
+     */
+    protected function upsertInBatches(
+        string $collection,
+        array $documents,
+        int $batchSize = self::BATCH_SIZE,
+        ?callable $onNext = null,
+        ?string $increase = null,
+        ?callable $onBatch = null,
+    ): int {
+        [$created, $updated] = $this->upsert($collection, $documents, self::batchSize($batchSize), $onNext, $increase, onBatch: $onBatch);
 
         $listeners = $documents === [] ? [] : $this->listens(Event::DocumentsUpsert);
         if ($listeners !== []) {
@@ -2477,6 +2500,7 @@ trait Documents
      * @param  int<1, max>  $batchSize
      * @param  (callable(Document $document, ?Document $previous): void)|null  $onNext
      * @param  (callable(Document $stored): void)|null  $onSkip  Given each stored document a given document leaves unchanged
+     * @param  (callable(int $written): void)|null  $onBatch  Given how many of the documents the batches written so far hold
      * @return array{int, int} How many documents were created and how many updated
      *
      * @throws StructureException
@@ -2490,6 +2514,7 @@ trait Documents
         ?callable $onNext,
         ?string $increase,
         ?callable $onSkip = null,
+        ?callable $onBatch = null,
     ): array {
         if (! $this->adapterHasFeature(Feature\Upserts::class)) {
             throw new DatabaseException('Adapter does not support upserts');
@@ -2545,9 +2570,15 @@ trait Documents
         }
 
         $resolved = [];
+        $written = 0;
         foreach (\array_chunk($documents, $batchSize, true) as $input) {
             [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $internalKeys, $declaredKeys, $time, $increase, $resolved);
             $resolved += \array_flip($seen);
+            $written += \count($input);
+
+            if ($onBatch !== null) {
+                $onBatch($written);
+            }
 
             if ($onSkip !== null) {
                 foreach ($skipped as $stored) {

@@ -360,6 +360,27 @@ final class UpsertRaceTest extends TestCase
         $this->assertSame(2, $engine->upserts, 'The create failed on the stored document, and the retry updated it');
     }
 
+    public function testAnUpsertCreatingADocumentAnotherWriterCreatedFirstUnderTheSameSequenceMergesOntoIt(): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $fired = false;
+        $this->afterExistenceRead($engine, static function () use ($peer): void {
+            $peer->withPreserveSequence(true, static fn (): Document => $peer->upsertDocument(
+                self::COLLECTION,
+                new Document([Document::ID => 'rookie', Document::SEQUENCE => '7', 'status' => 'banned']),
+            ));
+        }, $fired);
+
+        $database->withPreserveSequence(true, static fn (): int => $database->upsertDocuments(
+            self::COLLECTION,
+            [new Document([Document::ID => 'rookie', Document::SEQUENCE => '7', 'score' => 1])],
+        ));
+
+        $this->assertTrue($fired, 'The other writer created the document after the existence read missed it');
+        $this->assertStored($database, 'rookie', 1, 'banned');
+        $this->assertSame('7', $database->getDocument(self::COLLECTION, 'rookie')->getSequence());
+    }
+
     public function testTwoNewDocumentsWhoseIdsDifferOnlyInCaseAreRefusedWithoutRetrying(): void
     {
         [$database, $engine] = $this->database();
@@ -474,6 +495,19 @@ final class UpsertRaceTest extends TestCase
             $this->transactions($engine),
             'The batch transaction reads the stored document first under its lock, so later reads see what was committed by then',
         );
+    }
+
+    public function testAGivenDocumentThatChangesNothingHoldsTheStoredDocument(): void
+    {
+        [$database] = $this->database();
+        $this->seed($database, ['player']);
+        $document = new Document([Document::ID => 'player', 'score' => 1]);
+
+        $this->assertSame(0, $database->upsertDocuments(self::COLLECTION, [$document]), 'Nothing changed, so nothing is written');
+
+        $this->assertSame('active', $document->getAttribute('status'), 'The given document holds the stored attribute it left out');
+        $this->assertSame(1, $document->getAttribute('score'));
+        $this->assertSame($database->getDocument(self::COLLECTION, 'player')->getSequence(), $document->getSequence());
     }
 
     public function testTheGivenDocumentsHoldWhatWasWrittenOnceCommitted(): void

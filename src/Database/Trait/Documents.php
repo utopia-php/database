@@ -38,7 +38,6 @@ use Utopia\Database\Exception\Schema as SchemaException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Type as TypeException;
-use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Hook\Lifecycle;
 use Utopia\Database\Hook\Preparation;
 use Utopia\Database\Hook\Queries;
@@ -2624,8 +2623,8 @@ trait Documents
      * locked there. A document with no stored document is created, and a concurrent write that created it first
      * fails the batch: the batch then runs again, finding it stored, at most CREATE_RETRIES times. Returns the
      * changes written and whether any has an operator, the written documents, the identities the batch resolved, the
-     * stored documents left unchanged, and each document as prepared, the changes and the prepared documents by the
-     * key of the given document.
+     * stored documents left unchanged, and each document as prepared, or the stored document it left unchanged, the
+     * changes and the documents by the key of the given document.
      *
      * @param  Adapter&Feature\Upserts  $adapter  The adapter, which has the feature itself or through the adapters it delegates to
      * @param  array<int|string, Document>  $input
@@ -2676,6 +2675,7 @@ trait Documents
                     if ($change === null) {
                         if (! $old->isEmpty()) {
                             $skipped[] = $old;
+                            $working[$key] = $old;
                         }
 
                         continue;
@@ -2725,7 +2725,7 @@ trait Documents
 
                 return $written;
             } catch (DuplicateException $error) {
-                if ($created === [] || $error instanceof UniqueException || $attempt >= self::CREATE_RETRIES) {
+                if ($created === [] || $attempt >= self::CREATE_RETRIES) {
                     throw $error;
                 }
 

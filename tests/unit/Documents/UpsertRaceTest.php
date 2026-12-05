@@ -5,6 +5,7 @@ namespace Tests\Unit\Documents;
 use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Tests\Unit\Documents\Interleaving\Read;
 use Tests\Unit\Documents\Interleaving\SQLite;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
@@ -232,6 +233,44 @@ final class UpsertRaceTest extends TestCase
             $this->assertSame($member->getId(), $member->getAttribute('name'), 'The member keeps the attributes it was given');
             $this->assertSame([self::TEAM], self::ids([$member->getAttribute(self::TEAM)]), 'The member relates back to the parent');
         }
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function enclosings(): iterable
+    {
+        yield 'on its own' => [false];
+        yield 'inside an outer transaction' => [true];
+    }
+
+    #[DataProvider('enclosings')]
+    public function testAnUpsertLeavingOutARelationshipKeepsTheLinksAConcurrentWriteMade(bool $enclosed): void
+    {
+        [$database, $engine, $peer] = $this->relatedDatabase();
+        $database->createDocument(self::MEMBERS, new Document([Document::ID => 'replaced', 'name' => 'replaced']));
+        $database->createDocument(self::MEMBERS, new Document([Document::ID => 'replacement', 'name' => 'replacement']));
+        $database->createDocument(self::TEAMS, new Document([Document::ID => self::TEAM, 'name' => 'old', self::MEMBERS => ['replaced']]));
+        $fired = false;
+        $engine->afterFind = static function (Document $collection) use ($engine, $peer, &$fired): void {
+            $teams = \array_values(\array_filter($engine->reads, static fn (Read $read): bool => $read->collection === self::TEAMS));
+            $last = $teams[\count($teams) - 1] ?? null;
+            if ($fired || $collection->getId() !== self::MEMBERS || $last === null || ! $last->locked) {
+                return;
+            }
+            $fired = true;
+            $peer->updateDocument(self::MEMBERS, 'replaced', new Document([self::TEAM => null]));
+            $peer->updateDocument(self::MEMBERS, 'replacement', new Document([self::TEAM => self::TEAM]));
+        };
+        $upsert = static fn (): int => $database->upsertDocuments(self::TEAMS, [new Document([Document::ID => self::TEAM, 'name' => 'renamed'])]);
+
+        $enclosed ? $database->withTransaction($upsert) : $upsert();
+
+        $this->assertTrue($fired, 'The concurrent write replaced the member after the upsert read the team\'s members');
+        $team = $database->getDocument(self::TEAMS, self::TEAM);
+        $this->assertSame('renamed', $team->getAttribute('name'));
+        $this->assertSame(['replacement'], self::ids($team->getAttribute(self::MEMBERS)), 'The member the concurrent write linked stays linked');
+        $this->assertNull($database->getDocument(self::MEMBERS, 'replaced')->getAttribute(self::TEAM), 'The member it unlinked stays unlinked');
     }
 
     public function testAnUpsertLocksOnlyTheDocumentsItFound(): void
@@ -701,12 +740,13 @@ final class UpsertRaceTest extends TestCase
     }
 
     /**
-     * @return array{Database, SQLite}
+     * @return array{Database, SQLite, Database}
      */
     private function relatedDatabase(): array
     {
         $engine = SQLite::inMemory();
-        $database = $this->connect($engine, 'upsert_race_'.\uniqid(), false)
+        $namespace = 'upsert_race_'.\uniqid();
+        $database = $this->connect($engine, $namespace, false)
             ->addHook(new Permissions())
             ->addHook(new Relationships());
         $database->create();
@@ -732,7 +772,11 @@ final class UpsertRaceTest extends TestCase
             onDelete: RelationshipDeleteAction::SetNull,
         ));
 
-        return [$database, $engine];
+        $peer = $this->connect($engine->peer(), $namespace, false)
+            ->addHook(new Permissions())
+            ->addHook(new Relationships());
+
+        return [$database, $engine, $peer];
     }
 
     private function connect(Adapter $adapter, string $namespace, bool $tenantPerDocument): Database

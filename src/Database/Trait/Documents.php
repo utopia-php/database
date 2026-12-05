@@ -2871,6 +2871,11 @@ trait Documents
             if ($declared->required && $old->isEmpty()) {
                 continue;
             }
+            if ($declared->relationship !== null && ! $old->isEmpty()) {
+                self::keepStoredRelationship($document, $old, $declared);
+
+                continue;
+            }
             $document->setAttribute(
                 $declared->key,
                 $old->getAttribute($declared->key, $declared->default)
@@ -2930,6 +2935,34 @@ trait Documents
             old: $this->castBefore($collection, $old),
             new: $this->castBefore($collection, $document),
         );
+    }
+
+    /**
+     * Keep the links of a relationship an upsert leaves out as they are stored. The related documents of the stored
+     * document were read without a lock, possibly from an older snapshot, so relating them again could restore links
+     * a concurrent write replaced: a side that stores the related id keeps the id of its locked row, and a side that
+     * stores nothing is left out, so nothing is related.
+     */
+    private static function keepStoredRelationship(Document $document, Document $old, Attribute $attribute): void
+    {
+        $relationship = $attribute->relationship;
+        if ($relationship === null) {
+            return;
+        }
+
+        $parent = $attribute->side === RelationshipSide::Parent;
+        $storesKey = match ($relationship->type) {
+            RelationshipType::OneToOne => $parent || $relationship->twoWay,
+            RelationshipType::OneToMany => ! $parent,
+            RelationshipType::ManyToOne => $parent,
+            RelationshipType::ManyToMany => false,
+        };
+        if (! $storesKey) {
+            return;
+        }
+
+        $stored = $old->getAttribute($attribute->key);
+        $document->setAttribute($attribute->key, $stored instanceof Document ? $stored->getId() : $stored);
     }
 
     /**

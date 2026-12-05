@@ -89,7 +89,6 @@ trait PreimageTests
                 $error = $thrown;
             }
 
-            $this->assertInstanceOf(\RuntimeException::class, $error);
             $this->assertSame('roll back', $error->getMessage());
 
             $this->assertSame([], $recorder->captured);

@@ -625,6 +625,20 @@ trait Documents
     }
 
     /**
+     * Orders two sequences as the adapter assigns them: an integer sequence by its value, at
+     * any length, and any other, such as MongoDB's fixed-length hexadecimal ObjectIds, by its
+     * characters.
+     */
+    private static function compareSequences(string $a, string $b): int
+    {
+        if (\ctype_digit($a) && \ctype_digit($b)) {
+            return \strlen($a) <=> \strlen($b) ?: \strcmp($a, $b);
+        }
+
+        return \strcmp($a, $b);
+    }
+
+    /**
      * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
      * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
      * their sequences, whatever order the batch was found in, so two batches over the same rows lock them alike. A
@@ -644,7 +658,7 @@ trait Documents
             $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
         }
 
-        \usort($documents, static fn (Document $a, Document $b): int => \strnatcmp((string) $a->getSequence(), (string) $b->getSequence()));
+        \usort($documents, static fn (Document $a, Document $b): int => self::compareSequences((string) $a->getSequence(), (string) $b->getSequence()));
 
         foreach ($documents as $document) {
             $this->withDocumentTenant($document, function () use ($collection, $document): void {

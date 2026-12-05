@@ -33,6 +33,7 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception\Conflict as ConflictException;
+use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Filter\Registry;
 use Utopia\Database\Hook\Decorator;
 use Utopia\Database\Hook\Relationships;
@@ -557,6 +558,56 @@ class MirrorTest extends TestCase
         });
 
         $this->assertSame(1, $runs);
+    }
+
+    /**
+     * @return iterable<string, array{Closure(Mirror, Document): mixed}>
+     */
+    public static function mirroredUpserts(): iterable
+    {
+        yield 'upsertDocuments' => [static fn (Mirror $mirror, Document $document): int => $mirror->upsertDocuments(self::COLLECTION, [$document])];
+        yield 'upsertDocument' => [static fn (Mirror $mirror, Document $document): Document => $mirror->upsertDocument(self::COLLECTION, $document)];
+    }
+
+    /**
+     * @param  Closure(Mirror, Document): mixed  $upsert
+     */
+    #[DataProvider('mirroredUpserts')]
+    public function testAnUpsertReplaysOnlyWhatItWasGivenToTheDestination(Closure $upsert): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $destination->updateDocument(self::COLLECTION, 'first', new Document(['views' => 5]));
+
+        $upsert($mirror, new Document([Document::ID => 'first', 'title' => 'renamed']));
+
+        $replica = $destination->getDocument(self::COLLECTION, 'first');
+        $this->assertSame('renamed', $replica->getAttribute('title'));
+        $this->assertSame(5, $replica->getAttribute('views'), 'The destination keeps its own value of an attribute the upsert left out, not the source\'s');
+    }
+
+    public function testBatchesTheSourceCommittedBeforeALaterBatchFailedAreReplicated(): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $destination->updateDocument(self::COLLECTION, 'first', new Document(['title' => 'stale']));
+
+        try {
+            $mirror->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'first', 'title' => 'first']),
+                new Document([Document::ID => 'created', 'title' => 'created']),
+                new Document([Document::ID => 'refused', 'title' => \str_repeat('x', 65)]),
+            ], batchSize: 2);
+            $this->fail('A title longer than the attribute allows must be refused');
+        } catch (StructureException) {
+        }
+
+        $this->assertSame('created', $destination->getDocument(self::COLLECTION, 'created')->getAttribute('title'), 'The committed batch reaches the destination');
+        $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'), 'Its unchanged document repairs the destination');
+        $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty(), 'The refused batch does not');
+        $this->assertTrue($source->getDocument(self::COLLECTION, 'refused')->isEmpty());
     }
 
     public function testSingleUpsertThroughMirrorHonoursTheRequestTimestamp(): void

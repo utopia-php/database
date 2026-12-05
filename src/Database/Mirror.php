@@ -1343,6 +1343,7 @@ class Mirror extends Database
     #[\Override]
     public function upsertDocument(string $collection, Document $document): Document
     {
+        $given = self::givenKeys($document);
         $upserted = $this->source->upsertDocument($collection, $document);
 
         $destination = $this->destination;
@@ -1358,7 +1359,7 @@ class Mirror extends Database
             return $this->decorate(Event::DocumentUpsert, $collection, $upserted);
         }
 
-        $clone = clone $document;
+        $clone = self::supplied($document, $given);
 
         $this->replicate('upsertDocument', function () use ($destination, $collection, $clone): void {
             foreach ($this->writeFilters as $filter) {
@@ -1394,28 +1395,64 @@ class Mirror extends Database
         ?string $increase = null,
     ): int {
         $onNext = $this->decorating(Event::DocumentsUpsert, $collection, $onNext);
-        $modified = $this->source->upsertDocuments(
-            $collection,
-            $documents,
-            $batchSize,
-            $onNext,
-            $increase,
-        );
+        if ($this->destination === null || \in_array($collection, self::SOURCE_ONLY_COLLECTIONS)) {
+            return $this->source->upsertDocuments($collection, $documents, $batchSize, $onNext, $increase);
+        }
 
+        $documents = \array_values($documents);
+        $given = \array_map(self::givenKeys(...), $documents);
+        $committed = 0;
+        $track = static function (Document $document, ?Document $previous) use ($onNext, $documents, $batchSize, &$committed): void {
+            for ($position = $committed; $position < \count($documents); $position++) {
+                if ($documents[$position]->getId() === $document->getId()) {
+                    $committed = \min(\count($documents), (\intdiv($position, $batchSize) + 1) * $batchSize);
+
+                    break;
+                }
+            }
+
+            if ($onNext !== null) {
+                $onNext($document, $previous);
+            }
+        };
+
+        try {
+            $modified = $this->source->upsertDocuments($collection, $documents, $batchSize, $track, $increase);
+        } catch (Throwable $error) {
+            if ($committed > 0 && ! $this->source->getAdapter()->inTransaction()) {
+                $this->replicateUpserts($collection, \array_slice($given, 0, $committed), \array_slice($documents, 0, $committed), $batchSize, $increase);
+            }
+
+            throw $error;
+        }
+
+        $this->replicateUpserts($collection, $given, $documents, $batchSize, $increase);
+
+        return $modified;
+    }
+
+    /**
+     * Replay upserted documents on the destination as the caller gave them.
+     *
+     * @param  list<array<string, true>>  $given  The keys each document was given with
+     * @param  list<Document>  $upserted  The documents once the source upserted them
+     */
+    private function replicateUpserts(string $collection, array $given, array $upserted, int $batchSize, ?string $increase): void
+    {
         $destination = $this->destination;
-        if (
-            \in_array($collection, self::SOURCE_ONLY_COLLECTIONS)
-            || $destination === null
-        ) {
-            return $modified;
+        if ($destination === null) {
+            return;
         }
 
         $upgrade = $this->silent(fn () => $this->getUpgradeStatus($collection));
         if ($upgrade === null || $upgrade->getAttribute('status', '') !== 'upgraded') {
-            return $modified;
+            return;
         }
 
-        $clones = \array_map(static fn (Document $document): Document => clone $document, $documents);
+        $clones = [];
+        foreach ($upserted as $index => $document) {
+            $clones[] = self::supplied($document, $given[$index]);
+        }
 
         $this->replicate('upsertDocuments', function () use ($destination, $collection, $increase, $clones, $batchSize): void {
             foreach ($clones as $index => $clone) {
@@ -1451,8 +1488,36 @@ class Mirror extends Database
                 }
             }
         });
+    }
 
-        return $modified;
+    /**
+     * @return array<string, true>
+     */
+    private static function givenKeys(Document $document): array
+    {
+        return \array_fill_keys(\array_map(\strval(...), \array_keys(\iterator_to_array($document))), true);
+    }
+
+    /**
+     * An upserted document cut down to the attributes it was given, as the source wrote them, under the id and dates
+     * the source wrote it with. The destination merges it onto its own stored document, as the source did, so it is
+     * never handed the source's values of the attributes the caller left out, which a concurrent write may have
+     * changed on the destination since.
+     *
+     * @param  array<string, true>  $given  The keys the document was given with
+     */
+    private static function supplied(Document $upserted, array $given): Document
+    {
+        $given += [Document::ID => true, Document::CREATED_AT => true, Document::UPDATED_AT => true];
+
+        $supplied = clone $upserted;
+        foreach (\array_keys(\iterator_to_array($supplied)) as $key) {
+            if (! isset($given[$key])) {
+                $supplied->removeAttribute((string) $key);
+            }
+        }
+
+        return $supplied;
     }
 
     #[\Override]

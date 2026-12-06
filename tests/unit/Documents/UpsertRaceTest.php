@@ -596,6 +596,34 @@ final class UpsertRaceTest extends TestCase
         $this->assertSame($database->getDocument(self::COLLECTION, 'player')->getSequence(), $document->getSequence());
     }
 
+    public function testTheGivenDocumentsAreLeftAsGivenInATransactionBegunOnTheAdapter(): void
+    {
+        [$database, $engine] = $this->database();
+        $this->seed($database, ['player']);
+        $document = new Document([Document::ID => 'player', 'score' => 2]);
+
+        $engine->startTransaction();
+        $database->upsertDocuments(self::COLLECTION, [$document]);
+        $engine->rollbackTransaction();
+
+        $this->assertNull($document->getAttribute('status'), 'The rolled back write is never published to the given document');
+        $this->assertStored($database, 'player', 1, 'active');
+    }
+
+    public function testTheGivenDocumentsAreLeftAsGivenWhenTheCommitIsNotConfirmed(): void
+    {
+        [$database, $engine] = $this->database();
+        $this->seed($database, ['player']);
+        $document = new Document([Document::ID => 'player', 'score' => 2]);
+
+        $engine->startTransaction();
+        $database->withTransaction(static fn (): int => $database->upsertDocuments(self::COLLECTION, [$document]));
+        $engine->rollbackTransaction();
+
+        $this->assertNull($document->getAttribute('status'), 'A commit the adapter\'s own transaction still holds is not confirmed');
+        $this->assertStored($database, 'player', 1, 'active');
+    }
+
     public function testTheGivenDocumentsHoldWhatWasWrittenOnceCommitted(): void
     {
         [$database] = $this->database();

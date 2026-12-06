@@ -2437,7 +2437,9 @@ trait Documents
      * already open each batch commits on its own, so an error in a later batch leaves the earlier batches written;
      * inside an enclosing transaction the batches belong to it, and its rollback discards them. A given document
      * without an id is given one at once. Once its batch has committed, or the enclosing transaction has, each given
-     * document holds what was written, as $onNext is given it, or the stored document when it changed nothing.
+     * document holds what was written, or the stored document when it changed nothing; an attribute increased by
+     * $increase holds the amount it was increased by. A commit that cannot be confirmed, or a transaction begun on
+     * the adapter, whose commit the database does not see, leaves the given documents as given.
      *
      * @param  string  $collection  The collection identifier
      * @param  array<Document>  $documents  The documents to create or update
@@ -2797,7 +2799,8 @@ trait Documents
     /**
      * Leave each given document holding what was written of it: at once when the batch's transaction was the
      * outermost, else once the outermost transaction commits, so that a retried transaction writes the documents as
-     * given again.
+     * given again. A commit that cannot be confirmed, or a transaction begun on the adapter, whose commit the
+     * database does not see, leaves them as given.
      *
      * @param  array<int|string, Document>  $given
      * @param  array<int|string, Document>  $working
@@ -2812,12 +2815,18 @@ trait Documents
 
         $context = $this->getEventContext();
         if (isset($this->afterCommit[$context])) {
-            $this->afterCommit[$context][] = static fn (bool $confirmed) => $return();
+            $this->afterCommit[$context][] = static function (bool $confirmed) use ($return): void {
+                if ($confirmed) {
+                    $return();
+                }
+            };
 
             return;
         }
 
-        $return();
+        if (! $this->adapter->inTransaction()) {
+            $return();
+        }
     }
 
     /**

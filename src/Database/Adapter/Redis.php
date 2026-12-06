@@ -1292,7 +1292,9 @@ class Redis extends Adapter implements
                     $document->setAttribute($attr, $value);
                 }
 
-                $redis->set($write->key, $this->encode($document));
+                if ($redis->set($write->key, $this->encode($document), ['nx']) !== true) {
+                    throw new DuplicateException('Document already exists');
+                }
                 $redis->sAdd($idxKey, \strtolower($id));
 
                 $this->writePermissions($col, $id, $document);

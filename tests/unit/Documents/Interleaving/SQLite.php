@@ -42,6 +42,11 @@ final class SQLite extends SQLiteAdapter
     public int $upserts = 0;
 
     /**
+     * Whether the engine runs a transaction's callback without a transaction, as a standalone MongoDB server does.
+     */
+    public bool $standalone = false;
+
+    /**
      * The first of $reads made by the open transaction.
      */
     private int $opened = 0;
@@ -108,6 +113,16 @@ final class SQLite extends SQLiteAdapter
         }
 
         return parent::upsertDocuments($collection, $changes, $increase);
+    }
+
+    #[\Override]
+    public function withTransaction(callable $callback): mixed
+    {
+        if ($this->standalone) {
+            return $callback();
+        }
+
+        return parent::withTransaction($callback);
     }
 
     #[\Override]

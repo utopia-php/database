@@ -7,6 +7,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Unit\Documents\Interleaving\Read;
 use Tests\Unit\Documents\Interleaving\SQLite;
+use Tests\Unit\Event\FailingLifecycle;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter;
@@ -15,6 +16,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
+use Utopia\Database\Event;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Hook\Permissions;
@@ -418,6 +420,51 @@ final class UpsertRaceTest extends TestCase
         $this->assertTrue($fired, 'The other writer created the document after the existence read missed it');
         $this->assertStored($database, 'rookie', 1, 'banned');
         $this->assertSame('7', $database->getDocument(self::COLLECTION, 'rookie')->getSequence());
+    }
+
+    public function testABatchWhoseCreateCollidesWithoutATransactionIsNotWrittenAgain(): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $this->seed($database, ['player']);
+        $engine->standalone = true;
+        $fired = false;
+        $engine->afterFind = static function (Document $collection) use ($engine, $peer, &$fired): void {
+            $read = $engine->reads[\count($engine->reads) - 1] ?? null;
+            if ($fired || $collection->getId() !== self::COLLECTION || $read === null || $read->ids !== ['rookie']) {
+                return;
+            }
+            $fired = true;
+            $peer->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'status' => 'banned']));
+        };
+
+        try {
+            $database->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'player', 'score' => 1]),
+                new Document([Document::ID => 'rookie', 'score' => 1]),
+            ], increase: 'score');
+            $this->fail('A create another writer won must fail the batch when nothing rolls the batch back');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertTrue($fired, 'The other writer created the document after the batch read it as missing');
+        $this->assertStored($database, 'player', 2, 'active');
+        $this->assertSame(1, $engine->upserts, 'The increase that took effect is not applied again');
+    }
+
+    public function testADuplicateRaisedAfterTheBatchCommittedIsNotRetried(): void
+    {
+        [$database, $engine] = $this->database();
+        $database->addHook(new FailingLifecycle(Event::DocumentPurge, new DuplicateException('A purge listener failed')));
+
+        try {
+            $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active'])], increase: 'score');
+            $this->fail('The purge listener\'s failure reaches the caller');
+        } catch (DuplicateException $error) {
+            $this->assertSame('A purge listener failed', $error->getMessage());
+        }
+
+        $this->assertSame(1, $engine->upserts, 'The committed batch is not written again');
+        $this->assertStored($database, 'rookie', 1, 'active');
     }
 
     public function testTwoNewDocumentsWhoseIdsDifferOnlyInCaseAreRefusedWithoutRetrying(): void

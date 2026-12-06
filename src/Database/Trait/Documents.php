@@ -2652,7 +2652,10 @@ trait Documents
     /**
      * Write one batch of an upsert in a transaction of its own, merging each document onto its stored document as
      * locked there. A document with no stored document is created, and a concurrent write that created it first
-     * fails the batch: the batch then runs again, finding it stored, at most CREATE_RETRIES times. Returns the
+     * fails the batch: when the failed write ran in a transaction, which rolls the whole batch back, the batch then
+     * runs again, finding it stored, at most CREATE_RETRIES times. Without a transaction, as on a standalone MongoDB
+     * server, the writes before it stay applied, so running them again could apply an increase twice: the failure
+     * is thrown instead. Returns the
      * changes written and whether any has an operator, the written documents, the identities the batch resolved, the
      * stored documents left unchanged, and each document as prepared, or the stored document it left unchanged, the
      * changes and the documents by the key of the given document.
@@ -2678,6 +2681,7 @@ trait Documents
     ): array {
         $failure = null;
         $created = [];
+        $collision = null;
 
         for ($attempt = 0; ; $attempt++) {
             $stored = $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null);
@@ -2685,8 +2689,9 @@ trait Documents
                 throw $failure;
             }
             $created = [];
+            $collision = null;
 
-            $write = function () use ($adapter, $collection, $input, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved, &$created): array {
+            $write = function () use ($adapter, $collection, $input, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved, &$created, &$collision): array {
                 $existing = $this->lockDocumentsToUpsert($collection, $stored);
                 $chunk = [];
                 $working = [];
@@ -2732,11 +2737,19 @@ trait Documents
                 $this->blockMutation(Event::DocumentsUpsert, \array_map(static fn (Change $change): Document => $change->new, $changes));
 
                 $created = $creating;
-                $batch = $this->authorization->skip(fn () => $adapter->upsertDocuments(
-                    $collection,
-                    $changes,
-                    $increase,
-                ));
+                try {
+                    $batch = $this->authorization->skip(fn () => $adapter->upsertDocuments(
+                        $collection,
+                        $changes,
+                        $increase,
+                    ));
+                } catch (DuplicateException $error) {
+                    if ($adapter->inTransaction()) {
+                        $collision = $error;
+                    }
+
+                    throw $error;
+                }
 
                 foreach ($batch as $document) {
                     $this->withDocumentTenant(
@@ -2756,7 +2769,7 @@ trait Documents
 
                 return $written;
             } catch (DuplicateException $error) {
-                if ($created === [] || $attempt >= self::CREATE_RETRIES) {
+                if ($error !== $collision || $created === [] || $attempt >= self::CREATE_RETRIES) {
                     throw $error;
                 }
 

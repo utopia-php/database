@@ -213,7 +213,8 @@ class ReadWritePool extends Pool
     {
         return match ($method) {
             'getDocument' => ($arguments[3] ?? $arguments['forUpdate'] ?? false) === true,
-            'find' => ($arguments[8] ?? $arguments['forPermission'] ?? PermissionType::Read) !== PermissionType::Read,
+            'find' => ($arguments[8] ?? $arguments['forPermission'] ?? PermissionType::Read) !== PermissionType::Read
+                || ($arguments[9] ?? $arguments['forUpdate'] ?? false) === true,
             default => false,
         };
     }

@@ -2,8 +2,10 @@
 
 namespace Tests\E2E\Adapter;
 
+use PDO as PhpPDO;
 use Redis;
 use Tests\E2E\Adapter\Scopes\MySQLJoinPlanTests;
+use Utopia\Cache\Adapter\None as NoCache;
 use Utopia\Cache\Adapter\Redis as RedisAdapter;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\MySQL;
@@ -11,6 +13,8 @@ use Utopia\Database\Database;
 use Utopia\Database\Exception;
 use Utopia\Database\Exception\Duplicate;
 use Utopia\Database\Exception\Limit;
+use Utopia\Database\Hook\Permissions;
+use Utopia\Database\Hook\Relationships;
 use Utopia\Database\PDO;
 
 class MySQLTest extends Base
@@ -64,6 +68,28 @@ class MySQLTest extends Base
         self::$pdo = $pdo;
 
         return self::$database = $database;
+    }
+
+    #[\Override]
+    protected function secondConnection(): ?Database
+    {
+        $pdo = new PDO(
+            'mysql:host=mysql;port=3307;charset=utf8mb4',
+            'root',
+            'password',
+            [PhpPDO::ATTR_PERSISTENT => false] + self::PDO_ATTRIBUTES,
+        );
+
+        $main = $this->getDatabase();
+        $database = new Database(new MySQL($pdo), new Cache(new NoCache()));
+        assert(self::$authorization !== null);
+
+        return $database
+            ->setAuthorization(self::$authorization)
+            ->setDatabase($main->getDatabase())
+            ->setNamespace($main->getNamespace())
+            ->addHook(new Permissions())
+            ->addHook(new Relationships());
     }
 
     #[\Override]

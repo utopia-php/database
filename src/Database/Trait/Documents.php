@@ -25,6 +25,7 @@ use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Authorization as AuthorizationException;
+use Utopia\Database\Exception\Collision as CollisionException;
 use Utopia\Database\Exception\Conflict as ConflictException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
@@ -2689,18 +2690,14 @@ trait Documents
         array $resolved,
     ): array {
         $failure = null;
-        $created = [];
-        $collision = null;
 
         for ($attempt = 0; ; $attempt++) {
             $stored = $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null);
-            if ($failure !== null && \array_intersect_key($stored, $created) === []) {
-                throw $failure;
+            if ($failure !== null && \array_intersect_key($stored, $failure->created) === []) {
+                throw $failure->duplicate;
             }
-            $created = [];
-            $collision = null;
 
-            $write = function () use ($adapter, $collection, $input, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved, &$created, &$collision): array {
+            $write = function () use ($adapter, $collection, $input, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved): array {
                 $existing = $this->lockDocumentsToUpsert($collection, $stored);
                 $chunk = [];
                 $working = [];
@@ -2745,7 +2742,6 @@ trait Documents
                 $changes = \array_values($chunk);
                 $this->blockMutation(Event::DocumentsUpsert, \array_map(static fn (Change $change): Document => $change->new, $changes));
 
-                $created = $creating;
                 try {
                     $batch = $this->authorization->skip(fn () => $adapter->upsertDocuments(
                         $collection,
@@ -2753,8 +2749,8 @@ trait Documents
                         $increase,
                     ));
                 } catch (DuplicateException $error) {
-                    if ($adapter->inTransaction()) {
-                        $collision = $error;
+                    if ($creating !== [] && $adapter->inTransaction()) {
+                        throw new CollisionException($error, $creating);
                     }
 
                     throw $error;
@@ -2777,12 +2773,12 @@ trait Documents
                 $written = $this->withInvalidationScope(fn () => $this->withAdapterTransaction($write));
 
                 return $written;
-            } catch (DuplicateException $error) {
-                if ($error !== $collision || $created === [] || $attempt >= self::CREATE_RETRIES) {
-                    throw $error;
+            } catch (CollisionException $collision) {
+                if ($attempt >= self::CREATE_RETRIES) {
+                    throw $collision->duplicate;
                 }
 
-                $failure = $error;
+                $failure = $collision;
             }
         }
     }

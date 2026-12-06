@@ -1261,21 +1261,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
 
             $name = $this->filter($collection->getId());
 
-            $creates = [];
-            $updates = [];
+            $run = [];
+            $insert = $changes[0]->old->isEmpty();
             foreach ($changes as $change) {
-                if ($change->old->isEmpty()) {
-                    $creates[] = $change;
-                } else {
-                    $updates[] = $change;
+                if ($change->old->isEmpty() !== $insert) {
+                    $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
+                    $run = [];
+                    $insert = ! $insert;
                 }
+                $run[] = $change;
             }
-
-            foreach ([[$creates, true], [$updates, false]] as [$part, $insert]) {
-                if ($part !== []) {
-                    $this->writeUpsertBatch($name, $part, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
-                }
-            }
+            $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentUpsert($name, $changes, $context));

@@ -63,17 +63,20 @@ final class UpsertCreateStatementTest extends TestCase
      * @param  class-string<SQL>  $adapter
      */
     #[DataProvider('adapters')]
-    public function testABatchInsertsItsCreatesAndUpdatesItsStoredDocumentsSeparately(string $adapter, string $conflict): void
+    public function testABatchWritesItsCreatesAndUpdatesInTheOrderGiven(string $adapter, string $conflict): void
     {
         $this->adapter($adapter)->upsertDocuments($this->collection(), [
             new Change($this->document('stored'), $this->document('stored')),
             new Change(new Document(), $this->document('created')),
+            new Change(new Document(), $this->document('also created')),
+            new Change($this->document('restored'), $this->document('restored')),
         ]);
 
         $upserts = $this->upserts();
-        $this->assertSame(2, \count($upserts));
-        $this->assertStringNotContainsString($conflict, $upserts[0], 'The created document is inserted first, without a conflict clause');
-        $this->assertStringContainsString($conflict, $upserts[1], 'The stored document is updated through the conflict clause');
+        $this->assertSame(3, \count($upserts), 'Each run of creates or updates is written in one statement');
+        $this->assertStringContainsString($conflict, $upserts[0], 'The stored document is updated first, through the conflict clause');
+        $this->assertStringNotContainsString($conflict, $upserts[1], 'The created documents are inserted next, without a conflict clause');
+        $this->assertStringContainsString($conflict, $upserts[2], 'The last stored document is updated last');
     }
 
     /**

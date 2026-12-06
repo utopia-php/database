@@ -2,6 +2,7 @@
 
 namespace Utopia\Database;
 
+use ArrayObject;
 use Closure;
 use DateTime;
 use Swoole\Coroutine;
@@ -1360,6 +1361,12 @@ class Mirror extends Database
         }
 
         $clone = self::supplied($document, $given);
+        foreach ([Document::CREATED_AT, Document::UPDATED_AT] as $key) {
+            $date = $upserted->getAttribute($key);
+            if ($date !== null) {
+                $clone->setAttribute($key, $date);
+            }
+        }
 
         $this->replicate('upsertDocument', function () use ($destination, $collection, $clone): void {
             foreach ($this->writeFilters as $filter) {
@@ -1402,20 +1409,25 @@ class Mirror extends Database
         $documents = \array_values($documents);
         $given = \array_map(self::givenKeys(...), $documents);
         $committed = 0;
+        $written = new ArrayObject($documents);
+        $track = static function (int $count, array $batch) use (&$committed, $written): void {
+            $committed = $count;
+            foreach ($batch as $position => $document) {
+                $written[(int) $position] = $document;
+            }
+        };
 
         try {
-            $modified = $this->source->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase, static function (int $written) use (&$committed): void {
-                $committed = $written;
-            });
+            $modified = $this->source->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase, $track);
         } catch (Throwable $error) {
             if ($committed > 0 && ! $this->source->getAdapter()->inTransaction()) {
-                $this->replicateUpserts($collection, \array_slice($given, 0, $committed), \array_slice($documents, 0, $committed), $batchSize, $increase);
+                $this->replicateUpserts($collection, \array_slice($given, 0, $committed), \array_slice($written->getArrayCopy(), 0, $committed), $batchSize, $increase);
             }
 
             throw $error;
         }
 
-        $this->replicateUpserts($collection, $given, $documents, $batchSize, $increase);
+        $this->replicateUpserts($collection, $given, $written->getArrayCopy(), $batchSize, $increase);
 
         return $modified;
     }
@@ -1423,8 +1435,8 @@ class Mirror extends Database
     /**
      * Replay upserted documents on the destination as the caller gave them.
      *
-     * @param  list<array<string, true>>  $given  The keys each document was given with
-     * @param  list<Document>  $upserted  The documents once the source upserted them
+     * @param  array<int, array<string, true>>  $given  The keys each document was given with
+     * @param  array<int, Document>  $upserted  The documents as the source wrote them
      */
     private function replicateUpserts(string $collection, array $given, array $upserted, int $batchSize, ?string $increase): void
     {

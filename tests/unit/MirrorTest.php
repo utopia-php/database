@@ -587,6 +587,38 @@ class MirrorTest extends TestCase
         $this->assertSame(5, $replica->getAttribute('views'), 'The destination keeps its own value of an attribute the upsert left out, not the source\'s');
     }
 
+    /**
+     * @param  Closure(Mirror, Document): mixed  $upsert
+     */
+    #[DataProvider('mirroredUpserts')]
+    public function testAnUpsertInsideATransactionReplaysTheDatesTheSourceWrote(Closure $upsert): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->filtered([new class () extends Filter {
+            #[\Override]
+            public function beforeCreateOrUpdateDocument(Database $source, Database $destination, string $collectionId, Document $document): Document
+            {
+                \usleep(5000);
+
+                return $document;
+            }
+        }], $source, $destination);
+
+        $mirror->withTransaction(static function () use ($mirror, $upsert): void {
+            $upsert($mirror, new Document([Document::ID => 'first', 'title' => 'renamed']));
+            $upsert($mirror, new Document([Document::ID => 'created', 'title' => 'created']));
+        });
+
+        foreach (['first', 'created'] as $id) {
+            $written = $source->getDocument(self::COLLECTION, $id);
+            $replica = $destination->getDocument(self::COLLECTION, $id);
+            $this->assertSame($written->getAttribute('title'), $replica->getAttribute('title'), $id);
+            $this->assertSame($written->getCreatedAt(), $replica->getCreatedAt(), "The destination keeps the creation date the source wrote for {$id}");
+            $this->assertSame($written->getUpdatedAt(), $replica->getUpdatedAt(), "The destination keeps the update date the source wrote for {$id}");
+        }
+    }
+
     public function testBatchesTheSourceCommittedBeforeALaterBatchFailedAreReplicated(): void
     {
         $source = self::sqlite();

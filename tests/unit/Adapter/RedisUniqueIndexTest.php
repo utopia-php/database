@@ -121,8 +121,11 @@ final class RedisUniqueIndexTest extends TestCase
             $this->strings[$key] = 'stored by another writer';
         };
 
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+
         try {
-            $database->getAdapter()->upsertDocuments($database->getCollection(self::USERS), [
+            $adapter->upsertDocuments($database->getCollection(self::USERS), [
                 new Change(new Document(), $this->user('fourth', 'fourth@example.test')->setAttribute('$permissions', [])),
             ]);
             $this->fail('A create must fail when its document was stored after the create read it as missing');

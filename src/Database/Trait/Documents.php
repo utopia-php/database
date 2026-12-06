@@ -2469,13 +2469,15 @@ trait Documents
 
     /**
      * upsertDocuments(), telling $onBatch, as each batch is written, how many of the given documents the batches
-     * written so far hold, in the order given, whether they changed them or not.
+     * written so far hold, in the order given, whether they changed them or not, and what the batch wrote of each of
+     * its documents, or the stored document it left unchanged, by the key of the given document: what the given
+     * documents hold once the write commits.
      *
      * @internal
      *
      * @param  array<Document>  $documents
      * @param  (callable(Document $document, ?Document $previous): void)|null  $onNext
-     * @param  (callable(int $written): void)|null  $onBatch
+     * @param  (callable(int $written, array<int|string, Document> $documents): void)|null  $onBatch
      *
      * @throws Throwable
      */
@@ -2502,7 +2504,12 @@ trait Documents
      * @param  int<1, max>  $batchSize
      * @param  (callable(Document $document, ?Document $previous): void)|null  $onNext
      * @param  (callable(Document $stored): void)|null  $onSkip  Given each stored document a given document leaves unchanged
-     * @param  (callable(int $written): void)|null  $onBatch  Given how many of the documents the batches written so far hold
+     * @param  (callable(int $written, array<int|string, Document> $documents): void)|null  $onBatch  Given how many of
+     *                                                                                              the documents the
+     *                                                                                              batches written so
+     *                                                                                              far hold, and the
+     *                                                                                              batch's documents
+     *                                                                                              as written
      * @return array{int, int} How many documents were created and how many updated
      *
      * @throws StructureException
@@ -2579,7 +2586,7 @@ trait Documents
             $written += \count($input);
 
             if ($onBatch !== null) {
-                $onBatch($written);
+                $onBatch($written, $working);
             }
 
             if ($onSkip !== null) {

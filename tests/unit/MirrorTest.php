@@ -619,6 +619,24 @@ class MirrorTest extends TestCase
         }
     }
 
+    /**
+     * @param  Closure(Mirror, Document): mixed  $upsert
+     */
+    #[DataProvider('mirroredUpserts')]
+    public function testAnUpsertInsideATransactionReplaysTheIdTheSourceStores(Closure $upsert): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $source->createDocument(self::COLLECTION, new Document([Document::ID => 'abc', 'title' => 'stored', 'views' => 1]));
+
+        $mirror->withTransaction(static fn (): mixed => $upsert($mirror, new Document([Document::ID => 'ABC', 'title' => 'renamed'])));
+
+        $replica = $destination->getDocument(self::COLLECTION, 'abc');
+        $this->assertSame('abc', $replica->getId(), 'The destination stores the document under the id the source stores');
+        $this->assertSame('renamed', $replica->getAttribute('title'));
+    }
+
     public function testBatchesTheSourceCommittedBeforeALaterBatchFailedAreReplicated(): void
     {
         $source = self::sqlite();

@@ -1361,6 +1361,9 @@ class Mirror extends Database
         }
 
         $clone = self::supplied($document, $given);
+        if (! $upserted->isEmpty()) {
+            $clone->setAttribute(Document::ID, $upserted->getId());
+        }
         foreach ([Document::CREATED_AT, Document::UPDATED_AT] as $key) {
             $date = $upserted->getAttribute($key);
             if ($date !== null) {

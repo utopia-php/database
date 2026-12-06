@@ -275,6 +275,23 @@ final class UpsertRaceTest extends TestCase
         $this->assertNull($database->getDocument(self::MEMBERS, 'replaced')->getAttribute(self::TEAM), 'The member it unlinked stays unlinked');
     }
 
+    #[DataProvider('enclosings')]
+    public function testAnUpsertLeavingOutARelationshipKeepsALinkToADocumentItCannotRead(bool $enclosed): void
+    {
+        [$database] = $this->relatedDatabase();
+        $database->createDocument(self::TEAMS, new Document([Document::ID => self::TEAM, 'name' => 'team', self::MEMBERS => [
+            new Document([Document::ID => 'member', 'name' => 'member']),
+        ]]));
+        $database->skipRelationships(static fn (): bool => $database->deleteDocument(self::TEAMS, self::TEAM));
+        $upsert = static fn (): int => $database->upsertDocuments(self::MEMBERS, [new Document([Document::ID => 'member', 'name' => 'renamed'])]);
+
+        $enclosed ? $database->withTransaction($upsert) : $upsert();
+
+        $member = $database->skipRelationships(static fn (): Document => $database->getDocument(self::MEMBERS, 'member'));
+        $this->assertSame('renamed', $member->getAttribute('name'));
+        $this->assertSame(self::TEAM, $member->getAttribute(self::TEAM), 'The stored link to a team the upsert could not read is kept');
+    }
+
     public function testAnUpsertLocksOnlyTheDocumentsItFound(): void
     {
         [$database, $engine] = $this->database();

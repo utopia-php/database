@@ -2703,13 +2703,13 @@ trait Documents
                 $hasOperators = false;
 
                 foreach ($input as $key => $document) {
-                    $old = $existing[$this->upsertKey($document)] ?? new Document();
+                    [$old, $row] = $existing[$this->upsertKey($document)] ?? [new Document(), new Document()];
                     if (! $old->isEmpty()) {
                         $identities[] = $this->getDocumentIdentity($old);
                     }
 
                     $working[$key] = self::workingCopy($document);
-                    $change = $this->prepareUpsert($collection, $working[$key], $old, $internalKeys, $declaredKeys, $time, $increase);
+                    $change = $this->prepareUpsert($collection, $working[$key], $old, $row, $internalKeys, $declaredKeys, $time, $increase);
                     if ($change === null) {
                         if (! $old->isEmpty()) {
                             $skipped[] = $old;
@@ -2835,6 +2835,7 @@ trait Documents
      *
      * @param  Document  $document  A copy of the given document, which this changes
      * @param  Document  $old  The stored document, or an empty one when the document is created
+     * @param  Document  $row  The stored document with its relationships as stored, not populated
      * @param  array<string, int>  $internalKeys
      * @param  array<string, int>  $declaredKeys
      * @return Change|null The change to write, or null when the document leaves the stored one unchanged
@@ -2849,6 +2850,7 @@ trait Documents
         Collection $collection,
         Document $document,
         Document $old,
+        Document $row,
         array $internalKeys,
         array $declaredKeys,
         string $time,
@@ -2925,7 +2927,7 @@ trait Documents
                 continue;
             }
             if ($declared->relationship !== null && ! $old->isEmpty()) {
-                self::keepStoredRelationship($document, $old, $declared);
+                self::keepStoredRelationship($document, $row, $declared);
 
                 continue;
             }
@@ -2992,11 +2994,14 @@ trait Documents
 
     /**
      * Keep the links of a relationship an upsert leaves out as they are stored. The related documents of the stored
-     * document were read without a lock, possibly from an older snapshot, so relating them again could restore links
-     * a concurrent write replaced: a side that stores the related id keeps the id of its locked row, and a side that
-     * stores nothing is left out, so nothing is related.
+     * document were read without a lock, possibly from an older snapshot that cannot see them, so relating them
+     * again could restore links a concurrent write replaced, or clear one it cannot read: a side that stores the
+     * related id keeps the id its locked row stores, and a side that stores nothing is left out, so nothing is
+     * related.
+     *
+     * @param  Document  $row  The locked row, with its relationships as stored, not populated
      */
-    private static function keepStoredRelationship(Document $document, Document $old, Attribute $attribute): void
+    private static function keepStoredRelationship(Document $document, Document $row, Attribute $attribute): void
     {
         $relationship = $attribute->relationship;
         if ($relationship === null) {
@@ -3014,8 +3019,7 @@ trait Documents
             return;
         }
 
-        $stored = $old->getAttribute($attribute->key);
-        $document->setAttribute($attribute->key, $stored instanceof Document ? $stored->getId() : $stored);
+        $document->setAttribute($attribute->key, $row->getAttribute($attribute->key));
     }
 
     /**
@@ -3130,7 +3134,8 @@ trait Documents
      * its document is created.
      *
      * @param  array<string, Document>  $stored  The stored documents, by the upsertKey() of the document requesting each
-     * @return array<string, Document> The locked stored documents, by the same keys
+     * @return array<string, array{Document, Document}> Each locked stored document with its relationships populated,
+     *                                                  and as stored, by the same keys
      *
      * @throws Throwable
      */
@@ -3150,25 +3155,50 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
-        $locked = [];
+        $rows = [];
         foreach ($batches as $key => $batch) {
             foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
-                foreach ($this->readToUpsert($collection, $chunk, $batch['tenant'], true) as $document) {
-                    $locked[$key."\0".$document->getSequence()] = $document;
+                foreach ($this->skipRelationships(fn (): array => $this->readToUpsert($collection, $chunk, $batch['tenant'], true)) as $document) {
+                    $rows[$key."\0".$document->getSequence()] = $document;
                 }
             }
         }
 
+        $populated = $this->populateToUpsert($collection, $rows);
+
         $existing = [];
         foreach ($stored as $requested => $document) {
             $tenant = $perTenant ? $document->getTenant() : null;
-            $row = $locked[($tenant === null ? '' : (string) $tenant)."\0".$document->getSequence()] ?? null;
-            if ($row !== null) {
-                $existing[$requested] = $row;
+            $locked = ($tenant === null ? '' : (string) $tenant)."\0".$document->getSequence();
+            if (isset($rows[$locked])) {
+                $existing[$requested] = [$populated[$locked], $rows[$locked]];
             }
         }
 
         return $existing;
+    }
+
+    /**
+     * Copies of locked rows with their relationships populated, as a read with relationships would hand them back.
+     *
+     * @param  array<string, Document>  $rows
+     * @return array<string, Document> The copies, by the same keys
+     *
+     * @throws Throwable
+     */
+    private function populateToUpsert(Collection $collection, array $rows): array
+    {
+        $copies = \array_map(static fn (Document $row): Document => clone $row, $rows);
+
+        $hook = $this->relationshipHook;
+        if ($copies === [] || $hook === null || $hook->isInBatchPopulation() || ! $hook->isEnabled() || self::relationshipAttributes($collection) === []) {
+            return $copies;
+        }
+
+        $keys = \array_keys($copies);
+        $documents = $this->silent(fn () => $this->skipQueryHooks(fn () => $hook->populateDocuments(\array_values($copies), $collection, $hook->getFetchDepth())));
+
+        return \array_combine($keys, $documents);
     }
 
     /**

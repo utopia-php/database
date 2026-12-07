@@ -636,6 +636,10 @@ class Database
             return self::valuesEqual((array)$value, (array)$old);
         }
 
+        if ($value instanceof Document && $old instanceof Document) {
+            return self::valuesEqual($value->getArrayCopy(), $old->getArrayCopy());
+        }
+
         if (is_array($value) && is_array($old)) {
             if (array_keys($value) !== array_keys($old)) {
                 return false;

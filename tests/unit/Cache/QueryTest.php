@@ -10,9 +10,11 @@ use Utopia\Cache\Exception\Unavailable;
 use Utopia\Database\Attribute;
 use Utopia\Database\Cache\Entry;
 use Utopia\Database\Cache\Invalidator;
+use Utopia\Database\Cache\Mutation;
 use Utopia\Database\Cache\Query as ResultCache;
 use Utopia\Database\Cache\Region;
 use Utopia\Database\Cache\Scope;
+use Utopia\Database\Cache\Unfinished;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
@@ -934,6 +936,151 @@ class QueryTest extends TestCase
         }
 
         $this->assertNull($queryCache->getEntry(new Scope(), 'users', []));
+    }
+
+    public function testAnOwnerWhoseReleaseFailedIsReleasedOnceTheCacheRecovers(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'recovering_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'owner', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'owner', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'An owner still held while the cache refuses releases must keep the collection blocked');
+
+        $adapter->recoverCompletions();
+
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The first read after the cache recovers must release the owner');
+    }
+
+    public function testAFailedFinishPastTheWriterTimeoutStillRetiresTheEpoch(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'expired_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'slow', 2);
+        \sleep(3);
+        $during = $mutation->read($key, 2)->value;
+        $this->assertNotNull($during, 'A writer past its timeout no longer blocks the collection');
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'slow', 2);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $this->assertNotSame($during, $mutation->read($key, 2)->value, 'Entries filled while the slow write ran must be retired once its finish can be applied');
+    }
+
+    public function testAReadWhoseReleaseKeepsLosingTheRaceReturnsTheBlockedState(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $key = 'contended_'.\uniqid();
+        $mutation = new Mutation(new Cache($adapter));
+        $mutation->begin($key, 'owner', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'owner', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $contended = new class ($adapter) extends Cache {
+            #[\Override]
+            public function compareAndSwap(string $key, array|string $data, string $version): string|false
+            {
+                return false;
+            }
+        };
+
+        $this->assertNull((new Mutation($contended))->read($key, Scope::WRITER_TIMEOUT)->value, 'A release that never wins its compare-and-swap must leave the read blocked instead of failing it');
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'The release is still applied on the next access that wins');
+    }
+
+    public function testUnfinishedWritersOfKeysNeverAccessedAgainExpire(): void
+    {
+        Unfinished::reset();
+        Unfinished::add('once', 'first', 1);
+        \sleep(2);
+        Unfinished::add('other', 'second', 60);
+
+        $this->assertSame(1, Unfinished::count(), 'A writer past its timeout must not stay remembered because its record is never accessed again');
+        $this->assertSame([], Unfinished::of('once'));
+        $this->assertSame(['second'], Unfinished::of('other'));
+    }
+
+    public function testTheFirstFailureOfASecondSweepsExpiredWriters(): void
+    {
+        Unfinished::reset();
+        Unfinished::add('expiring', 'old', 1);
+        \sleep(2);
+        Unfinished::add('burst', 'first', 60);
+        Unfinished::add('expiring', 'fresh', 60);
+
+        $this->assertSame(2, Unfinished::count(), 'The first failure of a second sweeps expired writers');
+        $this->assertSame(['fresh'], Unfinished::of('expiring'));
+    }
+
+    public function testAShortTimeoutReadReleasingAFailedOwnerKeepsOtherWritersForLongerTimeouts(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $key = 'short_read_'.\uniqid();
+        $mutation = new Mutation(new Cache($adapter));
+        $mutation->begin($key, 'in-flight', Scope::WRITER_TIMEOUT);
+        $mutation->begin($key, 'failed', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'failed', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $mutation->read($key, 0);
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'A read with a shorter timeout must not drop a writer that a longer timeout still counts as in flight');
+    }
+
+    public function testReleasingAFailedOwnerLeavesAWriterStillInFlight(): void
+    {
+        Unfinished::reset();
+        $adapter = new RedisLeasableCache();
+        $cache = new Cache($adapter);
+        $key = 'in_flight_'.\uniqid();
+        $mutation = new Mutation($cache);
+        $mutation->begin($key, 'failed', Scope::WRITER_TIMEOUT);
+        $mutation->begin($key, 'in-flight', Scope::WRITER_TIMEOUT);
+        $adapter->failCompletions();
+
+        try {
+            $mutation->finish($key, 'failed', Scope::WRITER_TIMEOUT);
+            $this->fail('An owner release failure was not propagated');
+        } catch (Unavailable) {
+        }
+        $adapter->recoverCompletions();
+
+        $this->assertNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value, 'A writer that has not finished must keep the collection blocked');
+
+        $mutation->finish($key, 'in-flight', Scope::WRITER_TIMEOUT);
+
+        $this->assertNotNull($mutation->read($key, Scope::WRITER_TIMEOUT)->value);
     }
 
     public function testInvalidationPropagatesACacheWriteFailure(): void

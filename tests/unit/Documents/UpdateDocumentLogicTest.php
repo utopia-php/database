@@ -268,6 +268,34 @@ class UpdateDocumentLogicTest extends TestCase
         $this->assertNotSame('2024-01-01T00:00:00.000+00:00', $result->getUpdatedAt());
     }
 
+    public function testUpdateDocumentWithUnchangedNestedDocumentsNeedsOnlyReadPermission(): void
+    {
+        $adapter = $this->makeAdapter();
+        $existing = new Document([
+            '$id' => 'doc1',
+            '$collection' => 'readOnly',
+            '$createdAt' => '2024-01-01T00:00:00.000+00:00',
+            '$updatedAt' => '2024-01-01T00:00:00.000+00:00',
+            '$permissions' => [Permission::read(Role::any())],
+            'labels' => ['vip'],
+            'children' => [new Document(['$id' => 'child1', '$collection' => 'children', 'identifier' => 'a@example.com'])],
+        ]);
+        $attributes = [
+            new Document(['$id' => 'labels', 'key' => 'labels', 'type' => 'string', 'size' => 128, 'required' => false, 'array' => true, 'signed' => true, 'filters' => []]),
+            new Document(['$id' => 'children', 'key' => 'children', 'type' => 'string', 'size' => 16384, 'required' => false, 'array' => false, 'signed' => true, 'filters' => []]),
+        ];
+        $this->setupCollectionAndDocument($adapter, 'readOnly', $existing, $attributes, [
+            Permission::read(Role::any()),
+        ]);
+        $db = $this->buildDatabase($adapter);
+
+        $result = $db->updateDocument('readOnly', 'doc1', new Document(['labels' => ['vip']]));
+        $this->assertSame('2024-01-01T00:00:00.000+00:00', $result->getUpdatedAt());
+
+        $this->expectException(AuthorizationException::class);
+        $db->updateDocument('readOnly', 'doc1', new Document(['labels' => ['vip', 'new']]));
+    }
+
     public function testUpdateDocumentRequiresId(): void
     {
         $adapter = $this->makeAdapter();

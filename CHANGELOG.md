@@ -1,5 +1,56 @@
 # Changelog
 
+## 10.5.0
+
+10.5.0 lets key and unique indexes name relationship attributes and keeps the indexes that name a relationship in step
+when it is renamed or deleted. A caller that validates a new index before creating it, or that deletes relationships
+or collections, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgrading-from-1041-to-1050).
+
+### Added
+
+- A key or unique index can name relationship attributes on the side that stores the related document's id: a
+  one-to-one parent, a two-way one-to-one child, a one-to-many child and a many-to-one parent. A unique index over two
+  many-to-one relationships, or over a relationship and another attribute, refuses a repeated combination with
+  `Exception\Unique` (appwrite/appwrite#5400).
+- `IndexDefinition::checkRelationshipIndexes(Index $index): bool` refuses an index that names a relationship attribute
+  on a side that stores no value, with
+  `Index attribute "{name}" is a relationship that stores no value on this collection`. `isValid()` does not run it;
+  `createIndex()`, `createIndexes()` and `createCollection()` run both and throw `Exception\Index`, for new
+  definitions only, so an index already stored on such a side stays. A caller that validates a new index with
+  `isValid()` before creating it, such as Appwrite, calls it as well.
+
+### Changed
+
+- `IndexDefinition` counts a relationship attribute toward the maximum index length at the width of its 255-character
+  column instead of 1, so a composite index over a relationship that exceeds the limit is refused with
+  `Exception\Index` at validation instead of failing in the engine, such as on MariaDB.
+- `deleteRelationship()` removes the relationship's keys from the user indexes of both collections before it drops the
+  columns. An index that names other attributes too is created again under the same key with the rest, keeping its
+  position in the collection's list of indexes. One left empty is deleted, and so is one whose type, attributes and
+  orders then equal another index's; the relationships' own `_index_` indexes are not compared. A unique index whose
+  values repeat once shrunk makes the delete throw `Exception\Duplicate` or `Exception\Unique`, and the delete is
+  rolled back with the indexes in their original order.
+- `deleteCollection()` deletes the indexes of the collection being deleted that name a relationship key without
+  creating them again, and prunes the related collections as `deleteRelationship()` does. It no longer calls the
+  public `deleteRelationship()`, so an override of it in a subclass is not invoked. A `Duplicate` from a later
+  relationship's related collection leaves the relationships deleted before it dropped while the collection remains.
+
+### Fixed
+
+- `updateRelationship()` with a new `key` or `twoWayKey` renames the key in the attributes of the indexes that name it,
+  on every adapter. The definitions kept the old key, and MongoDB, Memory and Redis kept indexing the old field, so a
+  unique index over the relationship stopped refusing repeated values.
+- `renameAttribute()` and `updateAttribute()` with a new `key` move the attribute's indexes to the new name on MongoDB
+  and Redis, which left them on the old field; on MongoDB the indexes are rebuilt with the rename, also inside a
+  transaction. Renames on every adapter also rewrite index attributes that are paths into the renamed attribute, such
+  as `old.sub`.
+- `createRelationship()`, `updateRelationship()` and `deleteRelationship()` on a relationship of a collection to itself
+  write the collection's definition once. Writing it twice lost the first side's change: a two-way one-to-many lost an
+  attribute, a two-way many-to-one failed with `Invalid index attribute "{key}" not found`, and `deleteRelationship()`
+  left the key in the definition.
+- `deleteRelationship()` no longer fails on SQLite and MariaDB when a user index names the relationship's column, and
+  no longer leaves index definitions naming the deleted key on the other adapters.
+
 ## 8.1.4
 
 8.1.4 fixes `deleteDocuments()` deleting documents that stopped matching its queries after they were found. It needs

@@ -463,14 +463,14 @@ trait Relationships
     /**
      * Delete the relationship stored under $key on $collection, from either of its sides, and its inverse.
      *
-     * Its keys leave every index on them: an index left on no attribute, or on the same type, attributes and orders as
-     * another index of its collection, is deleted, and any other is rebuilt on the attributes it has left in its place
-     * in the index order.
+     * Its keys leave every index on them: a unique index, an index left on no attribute, or an index on the same type,
+     * attributes and orders as another index of its collection is deleted, and any other is rebuilt on the attributes
+     * it has left in its place in the index order.
      *
      * @throws AuthorizationException
      * @throws ConflictException
      * @throws DatabaseException
-     * @throws DuplicateException When the data breaks a unique index rebuilt without the relationship's key
+     * @throws DuplicateException When the engine already holds an index rebuilt without the relationship's key
      * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the relationship

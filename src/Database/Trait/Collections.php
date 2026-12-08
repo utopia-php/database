@@ -312,7 +312,7 @@ trait Collections
      * Every relationship of the collection is deleted with it, the indexes of the related collections shrunk first.
      *
      * @throws DatabaseException
-     * @throws DuplicateException When the data breaks a unique index of a related collection shrunk without the relationship
+     * @throws DuplicateException When the engine already holds an index of a related collection rebuilt without the relationship
      * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the table

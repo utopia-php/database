@@ -347,7 +347,7 @@ trait Attributes
      * @throws ConflictException
      * @throws DatabaseException
      * @throws DependencyException
-     * @throws DuplicateException When the data breaks a unique index rebuilt without the attribute
+     * @throws DuplicateException When the engine already holds an index rebuilt without the attribute
      * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the column

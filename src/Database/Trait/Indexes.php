@@ -27,6 +27,7 @@ use Utopia\Database\Schema;
 use Utopia\Database\Storage;
 use Utopia\Query\OrderDirection;
 use Utopia\Query\Schema\ColumnType;
+use Utopia\Query\Schema\IndexType;
 
 trait Indexes
 {
@@ -435,7 +436,7 @@ trait Indexes
                     continue;
                 }
 
-                $pruned = self::withoutPositions($index, $positions);
+                $pruned = $index->type === IndexType::Unique ? null : self::withoutPositions($index, $positions);
                 if ($pruned !== null) {
                     $pruned = $this->fitIndexToAttributes($pruned, $definition->attributes());
                 }

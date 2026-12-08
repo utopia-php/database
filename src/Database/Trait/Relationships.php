@@ -523,11 +523,13 @@ trait Relationships
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];
+        $junctionDefinition = null;
         if ($relationship->type === RelationshipType::ManyToMany) {
             $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
             try {
                 $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
+                $junctionDefinition = $junctionDocument->isEmpty() ? null : Collection::fromDocument($junctionDocument);
                 $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
             } catch (Throwable $error) {
                 $unshrink($error);
@@ -564,7 +566,9 @@ trait Relationships
             }
 
             $rollbacks = [];
-            if ($shouldRollback) {
+            if ($shouldRollback && $junctionDefinition !== null) {
+                $rollbacks[] = fn () => $adapter->createCollection($junctionDefinition->getId(), $junctionDefinition->attributes(), $junctionDefinition->indexes());
+            } elseif ($shouldRollback) {
                 $rollbacks[] = $side === RelationshipSide::Parent
                     ? fn () => $adapter->createRelationship($collection->getId(), $relationship)
                     : fn () => $adapter->createRelationship($relatedCollection->getId(), $relationship->inverse($collection->getId()));

@@ -31,6 +31,8 @@ final class MongoAdapterPathsTest extends TestCase
 {
     private const string NAMESPACE = 'paths';
 
+    private const int INDEX_NOT_FOUND = 27;
+
     /**
      * @var list<array{0: string, 1: list<mixed>}>
      */
@@ -397,6 +399,156 @@ final class MongoAdapterPathsTest extends TestCase
         ], $this->schemaWrites(), 'An index the metadata already lists on the target field must still be rebuilt on it');
     }
 
+    public function testRenamingBothKeysOfASelfRelationshipRebuildsItsIndexesOnceOverBoth(): void
+    {
+        $relationship = Relationship::oneToOne(relatedCollection: 'people', key: 'mentor', twoWay: true, twoWayKey: 'mentee');
+        $this->replyWithMetadata('people', [
+            Attribute::relationship('mentor', $relationship, RelationshipSide::Parent),
+            Attribute::relationship('mentee', $relationship->inverse('people'), RelationshipSide::Child),
+        ], [
+            Index::key(key: '_index_mentor', attributes: ['mentor']),
+            Index::key(key: '_index_mentee', attributes: ['mentee']),
+            Index::unique(key: 'unique_pair', attributes: ['mentor', 'mentee']),
+        ]);
+
+        $this->adapter()->updateRelationship('people', $relationship, RelationshipSide::Parent, new Update(key: 'guide', twoWayKey: 'pupil'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_people', ['$rename' => ['mentor' => 'guide', 'mentee' => 'pupil']]],
+            ['dropIndexes', self::NAMESPACE.'_people', ['unique_pair']],
+            ['createIndexes', self::NAMESPACE.'_people', ['unique_pair', ['guide', 'pupil'], true]],
+        ], $this->schemaWrites(), 'Both keys of a self-relationship must be renamed together and its index rebuilt once over both new fields, leaving the relationship indexes to renameIndex');
+    }
+
+    public function testRenamingARelationshipKeyLeavesItsRelationshipIndexToTheIndexRename(): void
+    {
+        $relationship = Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books');
+        $this->replyWithMetadata('books', [
+            Attribute::string(key: 'title', size: 64),
+            Attribute::relationship('author', $relationship, RelationshipSide::Parent),
+        ], [
+            Index::key(key: '_index_author', attributes: ['author']),
+            Index::unique(key: 'unique_author_title', attributes: ['author', 'title']),
+        ]);
+
+        $this->adapter()->updateRelationship('books', $relationship, RelationshipSide::Parent, new Update(key: 'writer'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'The relationship index of the renamed key is rebuilt by renameIndex, so the field rename must not rebuild it first');
+    }
+
+    public function testRenamingAFieldWhoseIndexTheSchemaLacksStillCreatesItOnTheNewField(): void
+    {
+        $this->replyWithIndexedFieldMetadata('author');
+        $this->replies['dropIndexes'] = static fn (): never => throw new MongoException('index not found with name [unique_author_title]', self::INDEX_NOT_FOUND);
+
+        $this->assertTrue($this->adapter()->renameAttribute('books', 'author', 'writer'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'An index the schema does not hold must still be created on the renamed field');
+    }
+
+    public function testRenamingAnObjectAttributeRebuildsTheIndexesOnItsPaths(): void
+    {
+        $this->replyWithMetadata('people', [
+            Attribute::object(key: 'profile'),
+            Attribute::string(key: 'name', size: 64),
+            Attribute::string(key: 'profile.name', size: 64),
+        ], [
+            Index::key(key: 'by_city', attributes: ['profile.city', 'name']),
+            Index::key(key: 'by_profile_name', attributes: ['profile.name']),
+        ]);
+
+        $this->assertTrue($this->adapter()->renameAttribute('people', 'profile', 'details'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_people', ['$rename' => ['profile' => 'details']]],
+            ['dropIndexes', self::NAMESPACE.'_people', ['by_city']],
+            ['createIndexes', self::NAMESPACE.'_people', ['by_city', ['details.city', 'name'], false]],
+        ], $this->schemaWrites(), 'An index on a path of the renamed object must follow it, and an attribute whose own key has a dot must not');
+    }
+
+    public function testRenamingAnAttributeInATransactionRebuildsTheIndexesOnceItCommits(): void
+    {
+        $this->replies['isReplicaSet'] = static fn (): bool => true;
+        $this->replyWithIndexedFieldMetadata('writer');
+        $adapter = $this->adapter();
+
+        $adapter->startTransaction();
+        $adapter->renameAttribute('books', 'author', 'writer');
+
+        $this->assertSame([['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]]], $this->schemaWrites(), 'No index may be dropped or created while the transaction holds the renamed collection');
+        $this->assertArrayHasKey('session', (array) ($this->argumentsOf('update')[0][3] ?? []), 'The rename must run in the transaction');
+
+        $this->assertTrue($adapter->commitTransaction());
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['commitTransaction', null, null],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'The indexes must be rebuilt on the new field once the rename is committed');
+    }
+
+    public function testRenamingAnAttributeInARolledBackTransactionRebuildsNoIndex(): void
+    {
+        $this->replies['isReplicaSet'] = static fn (): bool => true;
+        $this->replyWithIndexedFieldMetadata('author');
+        $adapter = $this->adapter();
+
+        $adapter->startTransaction();
+        $adapter->renameAttribute('books', 'author', 'writer');
+        $adapter->rollbackTransaction();
+        $adapter->startTransaction();
+        $adapter->commitTransaction();
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['commitTransaction', null, null],
+        ], $this->schemaWrites(), 'A rolled back rename leaves the field and its indexes where they were');
+    }
+
+    public function testRenamingAnAttributeAndBackInATransactionRebuildsNoIndex(): void
+    {
+        $this->replies['isReplicaSet'] = static fn (): bool => true;
+        $this->replyWithIndexedFieldMetadata('author');
+        $adapter = $this->adapter();
+
+        $adapter->startTransaction();
+        $adapter->renameAttribute('books', 'author', 'writer');
+        $adapter->renameAttribute('books', 'writer', 'author');
+        $adapter->commitTransaction();
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['writer' => 'author']]],
+            ['commitTransaction', null, null],
+        ], $this->schemaWrites(), 'A rename reverted in the same transaction leaves the indexes on the field they were built over');
+    }
+
+    public function testRenamingARelationshipKeyInATransactionRunsOutsideIt(): void
+    {
+        $this->replies['isReplicaSet'] = static fn (): bool => true;
+        $this->replyWithIndexedFieldMetadata('author');
+        $adapter = $this->adapter();
+
+        $adapter->startTransaction();
+        $adapter->updateRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books'), RelationshipSide::Parent, new Update(key: 'writer'));
+
+        $this->assertArrayNotHasKey('session', (array) ($this->argumentsOf('update')[0][3] ?? []), 'A relationship rename runs outside the transaction, as the index rename after it must');
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites());
+    }
+
     /**
      * @param  array<mixed>  $arguments
      * @return array<mixed>
@@ -462,6 +614,7 @@ final class MongoAdapterPathsTest extends TestCase
                 'update' => [$arguments[0] ?? null, $arguments[2] ?? null],
                 'dropIndexes' => [$arguments[0] ?? null, $arguments[1] ?? null],
                 'createIndexes' => [$arguments[0] ?? null, self::createdIndexOf($arguments)],
+                'commitTransaction' => [null, null],
                 default => null,
             };
             if ($write !== null) {
@@ -474,21 +627,30 @@ final class MongoAdapterPathsTest extends TestCase
 
     private function replyWithIndexedFieldMetadata(string $field): void
     {
-        $relationship = Relationship::manyToOne(relatedCollection: 'authors', key: $field, twoWayKey: 'books');
+        $this->replyWithMetadata('books', [
+            Attribute::string(key: 'title', size: 64),
+            Attribute::relationship($field, Relationship::manyToOne(relatedCollection: 'authors', key: $field, twoWayKey: 'books'), RelationshipSide::Parent),
+        ], [
+            Index::key(key: 'by_title', attributes: ['title']),
+            Index::unique(key: 'unique_author_title', attributes: [$field, 'title']),
+        ]);
+    }
+
+    /**
+     * @param  list<Attribute>  $attributes
+     * @param  list<Index>  $indexes
+     */
+    private function replyWithMetadata(string $collection, array $attributes, array $indexes): void
+    {
         $this->replies['find'] = static fn (): stdClass => self::batch([(object) [
-            Storage::UID => 'books',
-            'indexes' => \json_encode([
-                Index::key(key: 'by_title', attributes: ['title'])->toDocument()->getArrayCopy(),
-                Index::unique(key: 'unique_author_title', attributes: [$field, 'title'])->toDocument()->getArrayCopy(),
-            ]),
-            'attributes' => \json_encode([
-                Attribute::string(key: 'title', size: 64)->toDocument()->getArrayCopy(),
-                Attribute::relationship($field, $relationship, RelationshipSide::Parent)->toDocument()->getArrayCopy(),
-            ]),
+            Storage::UID => $collection,
+            'indexes' => \json_encode(\array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $indexes)),
+            'attributes' => \json_encode(\array_map(static fn (Attribute $attribute): array => $attribute->toDocument()->getArrayCopy(), $attributes)),
         ]]);
-        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => [
-            (object) ['name' => 'unique_author_title', 'buildState' => 'ready'],
-        ]]];
+        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => \array_map(
+            static fn (Index $index): object => (object) ['name' => $index->key, 'buildState' => 'ready'],
+            $indexes,
+        )]];
     }
 
     private function replyWithIndexMetadata(): void
@@ -591,6 +753,72 @@ final class MongoAdapterPathsTest extends TestCase
                 ($this->record)('dropIndexes', [$collection, $indexes, $options]);
 
                 return $this;
+            }
+
+            #[\Override]
+            public function isReplicaSet(): bool
+            {
+                return ($this->record)('isReplicaSet', []) === true;
+            }
+
+            /**
+             * @param  array<mixed>  $options
+             * @return array<mixed>
+             */
+            #[\Override]
+            public function startSession(array $options = []): array
+            {
+                ($this->record)('startSession', [$options]);
+
+                return ['id' => (object) ['id' => 1]];
+            }
+
+            /**
+             * @param  array<mixed>  $session
+             * @param  array<mixed>  $options
+             */
+            #[\Override]
+            public function startTransaction(array $session, array $options = []): bool
+            {
+                ($this->record)('startTransaction', [$session, $options]);
+
+                return true;
+            }
+
+            /**
+             * @param  array<mixed>  $session
+             * @param  array<mixed>  $options
+             */
+            #[\Override]
+            public function commitTransaction(array $session, array $options = []): bool
+            {
+                ($this->record)('commitTransaction', [$session, $options]);
+
+                return true;
+            }
+
+            /**
+             * @param  array<mixed>  $session
+             * @param  array<mixed>  $options
+             */
+            #[\Override]
+            public function abortTransaction(array $session, array $options = []): bool
+            {
+                ($this->record)('abortTransaction', [$session, $options]);
+
+                return true;
+            }
+
+            /**
+             * @param  array<mixed>  $sessions
+             * @param  array<mixed>  $options
+             */
+            #[\Override]
+            public function endSessions(array $sessions, array $options = []): bool
+            {
+                ($this->record)('endSessions', [$sessions, $options]);
+
+                return true;
             }
 
             /**

@@ -414,30 +414,32 @@ trait Indexes
             $definition = $this->silent(fn () => $this->getCollection($collection));
             $id = $definition->getId();
 
+            $removed = \array_fill_keys(\array_map(\strtolower(...), $keys), true);
             $declared = [];
             $objects = [];
             foreach ($definition->attributes() as $attribute) {
-                $declared[$attribute->key] = true;
-                if ($attribute->type === ColumnType::Object && \in_array($attribute->key, $keys, true)) {
-                    $objects[] = $attribute->key;
+                $name = \strtolower($attribute->key);
+                $declared[$name] = true;
+                if ($attribute->type === ColumnType::Object && isset($removed[$name])) {
+                    $objects[] = $name;
                 }
             }
 
             $indexes = $definition->indexes();
             $current = $indexes;
             foreach ($indexes as $position => $index) {
-                $removed = [];
+                $positions = [];
                 foreach ($index->attributes as $offset => $indexed) {
-                    if (self::isRemoved($indexed, $keys, $objects, $declared)) {
-                        $removed[] = $offset;
+                    if (self::isRemoved(\strtolower($indexed), $removed, $objects, $declared)) {
+                        $positions[] = $offset;
                     }
                 }
 
-                if ($removed === []) {
+                if ($positions === []) {
                     continue;
                 }
 
-                $pruned = self::withoutPositions($index, $removed);
+                $pruned = self::withoutPositions($index, $positions);
                 if ($pruned !== null) {
                     $pruned = $this->fitIndexToAttributes($pruned, $definition->attributes());
                 }
@@ -621,13 +623,13 @@ trait Indexes
     }
 
     /**
-     * @param  list<string>  $keys
+     * @param  array<string, true>  $removed
      * @param  list<string>  $objects
      * @param  array<string, true>  $declared
      */
-    private static function isRemoved(string $indexed, array $keys, array $objects, array $declared): bool
+    private static function isRemoved(string $indexed, array $removed, array $objects, array $declared): bool
     {
-        if (\in_array($indexed, $keys, true)) {
+        if (isset($removed[$indexed])) {
             return true;
         }
 

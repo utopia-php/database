@@ -175,7 +175,7 @@ trait IndexingTests
 
         try {
             $database->createIndex($books, Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-            $database->createIndex($books, Index::unique(key: 'name_author', attributes: ['name', 'author'], lengths: [32], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+            $database->createIndex($books, Index::key(key: 'name_author', attributes: ['name', 'author'], lengths: [32], orders: [OrderDirection::Asc, OrderDirection::Desc]));
 
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1']));
             $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a2']));
@@ -187,17 +187,12 @@ trait IndexingTests
 
             $rebuilt = $this->findIndexingIndex($database, $books, 'name_author');
             $this->assertNotNull($rebuilt);
-            $this->assertSame(IndexType::Unique, $rebuilt->type);
+            $this->assertSame(IndexType::Key, $rebuilt->type);
             $this->assertSame(['name'], $rebuilt->attributes);
             $this->assertSame([32], $rebuilt->lengths);
             $this->assertSame([OrderDirection::Asc], $rebuilt->orders);
-
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']))),
-                'The composite rebuilt without the relationship must enforce uniqueness of the attributes left',
-            );
-            $database->createDocument($books, new Document([Document::ID => 'b4', 'name' => 'Frank']));
+            $this->assertIndexingSchemaMatches($database, $books, 'author');
+            $this->assertIndexingSchemaLacks($database, $books, 'by_author', '_index_author');
 
             $database->createIndex($books, Index::key(key: 'by_author', attributes: ['name'], orders: [OrderDirection::Desc]));
             $this->assertSame(['by_author', 'name_author'], $this->indexingIndexKeys($database, $books), 'The key of an index deleted by the prune must be reusable');
@@ -233,7 +228,7 @@ trait IndexingTests
         }
     }
 
-    public function testDeletingATwoWayOneToOnePrunesBothCollections(): void
+    public function testDeletingATwoWayOneToOneDropsTheUniqueIndexesOfBothCollections(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -245,31 +240,30 @@ trait IndexingTests
         [$owners, $partners] = $this->createIndexingPartnership($database);
 
         try {
+            $database->createDocument($partners, new Document([Document::ID => 'c2', 'name' => 'alpha']));
+            $database->createDocument($owners, new Document([Document::ID => 'o2', 'name' => 'alpha']));
+
             $database->deleteRelationship($owners, 'partner');
 
             $this->assertNotContains('partner', $this->indexingAttributeKeys($database, $owners));
             $this->assertNotContains('owner', $this->indexingAttributeKeys($database, $partners));
-            $this->assertSame(['partner_name'], $this->indexingIndexKeys($database, $owners));
-            $this->assertSame(['owner_name'], $this->indexingIndexKeys($database, $partners));
-            $this->assertSame(['name'], $this->findIndexingIndex($database, $owners, 'partner_name')?->attributes);
-            $this->assertSame(['name'], $this->findIndexingIndex($database, $partners, 'owner_name')?->attributes);
+            $this->assertSame([], $this->indexingIndexKeys($database, $owners), 'The parent unique index that loses the relationship must be dropped even though the data repeats its other attribute');
+            $this->assertSame([], $this->indexingIndexKeys($database, $partners), 'The child unique index that loses the relationship must be dropped even though the data repeats its other attribute');
+            $this->assertIndexingSchemaForgets($database, $owners, 'partner');
+            $this->assertIndexingSchemaForgets($database, $partners, 'owner');
+            $this->assertIndexingSchemaLacks($database, $owners, 'partner_name', '_index_partner');
+            $this->assertIndexingSchemaLacks($database, $partners, 'owner_name', '_index_owner');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($owners, new Document([Document::ID => 'o3', 'name' => 'alpha']))),
-                'The parent composite rebuilt without the relationship must still be unique',
-            );
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'alpha']))),
-                'The child composite rebuilt without the relationship must still be unique',
-            );
+            $database->createDocument($owners, new Document([Document::ID => 'o3', 'name' => 'alpha']));
+            $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'alpha']));
+            $this->assertSame('alpha', $database->getDocument($owners, 'o3')->getAttribute('name'), 'A dropped parent unique index must no longer refuse a repeated name');
+            $this->assertSame('alpha', $database->getDocument($partners, 'c3')->getAttribute('name'), 'A dropped child unique index must no longer refuse a repeated name');
         } finally {
             $this->dropIndexingCollections($database, $owners, $partners);
         }
     }
 
-    public function testARelationshipDeleteRefusedByAShrunkUniqueIndexKeepsEverything(): void
+    public function testDeletingARelationshipDropsAUniqueIndexTheDataRepeatsTheRestOf(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -286,24 +280,105 @@ trait IndexingTests
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1']));
             $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Dune', 'author' => 'a2']));
 
+            $database->deleteRelationship($books, 'author');
+
+            $this->assertNotContains('author', $this->indexingAttributeKeys($database, $books), 'Deleting a relationship must succeed although the data repeats the rest of a unique index over it');
+            $this->assertSame([], $this->indexingIndexKeys($database, $books), 'A unique index that loses the relationship must be dropped, not shrunk to the attributes left');
+            $this->assertIndexingSchemaForgets($database, $books, 'author');
+            $this->assertIndexingSchemaLacks($database, $books, 'name_author', '_index_author');
+
+            $this->assertSame('Dune', $database->getDocument($books, 'b1')->getAttribute('name'));
+            $this->assertSame('Dune', $database->getDocument($books, 'b2')->getAttribute('name'));
+
+            $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']));
+            $this->assertSame('Dune', $database->getDocument($books, 'b3')->getAttribute('name'), 'A dropped unique index must no longer refuse a repeated name');
+        } finally {
+            $this->dropIndexingCollections($database, $books, $authors);
+        }
+    }
+
+    public function testDeletingARelationshipDropsAUniqueAndKeepsAKeyOnTheAttributeLeft(): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        [$books, $authors] = $this->createIndexingLibrary($database);
+
+        try {
+            $database->createAttribute($books, Attribute::string(key: 'sku', size: 64));
+            $database->createIndex($books, Index::unique(key: 'author_sku', attributes: ['author', 'sku']));
+            $database->createIndex($books, Index::key(key: 'by_sku', attributes: ['sku'], lengths: [32], orders: [OrderDirection::Desc]));
+            $key = $this->findIndexingIndex($database, $books, 'by_sku');
+            $this->assertNotNull($key);
+
+            $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1', 'sku' => 'S1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a2', 'sku' => 'S1']));
+
+            $database->deleteRelationship($books, 'author');
+
+            $this->assertNotContains('author', $this->indexingAttributeKeys($database, $books));
+            $this->assertSame(['by_sku'], $this->indexingIndexOrder($database, $books), 'A unique index that loses the relationship must be dropped and the key index on the attribute left kept');
+
+            $kept = $this->findIndexingIndex($database, $books, 'by_sku');
+            $this->assertNotNull($kept);
+            $this->assertSame($key->toDocument()->getArrayCopy(), $kept->toDocument()->getArrayCopy(), 'The key index on the attribute left must be kept unchanged');
+            $this->assertIndexingSchemaMatches($database, $books, 'author');
+            $this->assertIndexingSchemaLacks($database, $books, 'author_sku', '_index_author');
+
+            $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Frank', 'sku' => 'S1']));
+            $this->assertSame('S1', $database->getDocument($books, 'b3')->getAttribute('sku'), 'No unique index may be left on the attribute the dropped unique index kept');
+        } finally {
+            $this->dropIndexingCollections($database, $books, $authors);
+        }
+    }
+
+    public function testDeletingARelationshipShrinksAKeyBesideAUniqueOnTheAttributeLeft(): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        [$books, $authors] = $this->createIndexingLibrary($database);
+        $orders = $database->getAdapter()->supports(Capability::IndexIdentical) ? [] : [OrderDirection::Asc, OrderDirection::Desc];
+
+        try {
+            $database->createAttribute($books, Attribute::string(key: 'sku', size: 64));
+            $database->createIndex($books, Index::key(key: 'author_sku', attributes: ['author', 'sku'], orders: $orders));
+            $database->createIndex($books, Index::unique(key: 'unique_sku', attributes: ['sku']));
+
+            $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1', 'sku' => 'S1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a1', 'sku' => 'S2']));
+
+            $database->deleteRelationship($books, 'author');
+
+            $this->assertNotContains('author', $this->indexingAttributeKeys($database, $books));
+            $this->assertSame(['author_sku', 'unique_sku'], $this->indexingIndexOrder($database, $books), 'A key index shrunk to the attributes of a unique index must survive beside it: the types differ');
+
+            $shrunk = $this->findIndexingIndex($database, $books, 'author_sku');
+            $this->assertNotNull($shrunk);
+            $this->assertSame(IndexType::Key, $shrunk->type);
+            $this->assertSame(['sku'], $shrunk->attributes);
+            $this->assertSame(\array_slice($orders, 1), $shrunk->orders);
+
+            $unique = $this->findIndexingIndex($database, $books, 'unique_sku');
+            $this->assertNotNull($unique);
+            $this->assertSame(IndexType::Unique, $unique->type);
+            $this->assertSame(['sku'], $unique->attributes);
+            $this->assertIndexingSchemaMatches($database, $books, 'author');
+
             $this->assertInstanceOf(
                 DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->deleteRelationship($books, 'author')),
-                'Deleting a relationship whose pruned unique index the data violates must be refused as a Duplicate',
+                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Frank', 'sku' => 'S1']))),
+                'The unique index on the attribute left must still refuse a duplicate',
             );
-
-            $this->assertContains('author', $this->indexingAttributeKeys($database, $books));
-            $this->assertContains('_index_author', $this->indexingIndexKeys($database, $books));
-            $this->assertSame(['name', 'author'], $this->findIndexingIndex($database, $books, 'name_author')?->attributes, 'A refused delete must leave the original index metadata');
-            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($books, 'b1')->getAttribute('author')));
-            $this->assertSame('a2', $this->indexingRelatedId($database->getDocument($books, 'b2')->getAttribute('author')));
-
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune', 'author' => 'a1']))),
-                'A refused delete must leave the original unique index enforced',
-            );
-            $database->createDocument($books, new Document([Document::ID => 'b4', 'name' => 'Dune', 'author' => 'a3']));
+            $database->createDocument($books, new Document([Document::ID => 'b4', 'name' => 'Gone', 'sku' => 'S3']));
         } finally {
             $this->dropIndexingCollections($database, $books, $authors);
         }
@@ -380,7 +455,7 @@ trait IndexingTests
         }
     }
 
-    public function testDeletingTheOwningCollectionPrunesTheRelatedCollection(): void
+    public function testDeletingTheOwningCollectionDropsTheUniqueIndexOfTheRelatedCollection(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -394,19 +469,18 @@ trait IndexingTests
         try {
             $database->createDocument($partners, new Document([Document::ID => 'c2', 'name' => 'beta']));
             $database->createDocument($owners, new Document([Document::ID => 'o2', 'name' => 'alpha', 'partner' => 'c2']));
+            $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'alpha']));
 
             $database->deleteCollection($owners);
 
             $this->assertNull($database->findCollection($owners), 'The owning collection must be deleted even when its own pruned index would be violated');
             $this->assertNotContains('owner', $this->indexingAttributeKeys($database, $partners));
-            $this->assertSame(['owner_name'], $this->indexingIndexKeys($database, $partners));
-            $this->assertSame(['name'], $this->findIndexingIndex($database, $partners, 'owner_name')?->attributes);
+            $this->assertSame([], $this->indexingIndexKeys($database, $partners), 'The related collection unique index that loses the relationship must be dropped even though the data repeats its other attribute');
+            $this->assertIndexingSchemaForgets($database, $partners, 'owner');
+            $this->assertIndexingSchemaLacks($database, $partners, 'owner_name', '_index_owner');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'alpha']))),
-                'The surviving collection composite rebuilt without the relationship must still be unique',
-            );
+            $database->createDocument($partners, new Document([Document::ID => 'c4', 'name' => 'alpha']));
+            $this->assertSame('alpha', $database->getDocument($partners, 'c4')->getAttribute('name'), 'A dropped unique index must no longer refuse a repeated name');
         } finally {
             $this->dropIndexingCollections($database, $owners, $partners);
         }
@@ -454,8 +528,9 @@ trait IndexingTests
             $this->assertContains('linkedBy', $attributes, 'A self relationship must keep its twoWayKey');
 
             foreach ($stored as $position => $key) {
-                $database->createIndex($people, Index::unique(key: 'by_'.$key, attributes: [$key, 'name'], orders: [OrderDirection::Asc, $orders[$position]]));
+                $database->createIndex($people, Index::key(key: 'by_'.$key, attributes: [$key, 'name'], orders: [OrderDirection::Asc, $orders[$position]]));
             }
+            $database->createIndex($people, Index::unique(key: 'unique_links', attributes: ['name', ...$stored]));
 
             $database->createDocument($people, new Document([Document::ID => 'p1', 'name' => 'alpha']));
             $database->createDocument($people, new Document([Document::ID => 'p2', 'name' => 'beta']));
@@ -468,7 +543,7 @@ trait IndexingTests
             $this->assertNotContains('linked', $attributes);
             $this->assertNotContains('linkedBy', $attributes);
 
-            $expected = [];
+            $expected = ['unique_links'];
             foreach ($stored as $key) {
                 $renamed = $renames[$key];
                 $expected[] = 'by_'.$key;
@@ -478,6 +553,7 @@ trait IndexingTests
             }
             \sort($expected);
             $this->assertSame($expected, $this->indexingIndexKeys($database, $people));
+            $this->assertSame(['name', ...\array_map(static fn (string $key): string => $renames[$key], $stored)], $this->findIndexingIndex($database, $people, 'unique_links')?->attributes, 'Renaming both keys of a self relationship must rename them in a unique index over both');
 
             $written = $renames[$stored[0]];
             $database->createDocument($people, new Document([Document::ID => 'p3', 'name' => 'gamma', $written => 'p1']));
@@ -491,29 +567,28 @@ trait IndexingTests
 
             $expected = \array_map(static fn (string $key): string => 'by_'.$key, $stored);
             \sort($expected);
-            $this->assertSame($expected, $this->indexingIndexKeys($database, $people), 'Deleting a self relationship must prune both its keys from the user indexes and delete its own');
+            $this->assertSame($expected, $this->indexingIndexKeys($database, $people), 'Deleting a self relationship must prune both its keys from the user key indexes, drop the unique index over them and delete its own');
 
             foreach ($stored as $position => $key) {
                 $rebuilt = $this->findIndexingIndex($database, $people, 'by_'.$key);
                 $this->assertNotNull($rebuilt);
-                $this->assertSame(IndexType::Unique, $rebuilt->type);
+                $this->assertSame(IndexType::Key, $rebuilt->type);
                 $this->assertSame(['name'], $rebuilt->attributes);
                 $this->assertSame([$orders[$position]], $rebuilt->orders);
             }
 
             $this->assertIndexingSchemaForgets($database, $people, 'link', 'linkFrom');
+            $this->assertIndexingSchemaMatches($database, $people, 'link', 'linkFrom');
+            $this->assertIndexingSchemaLacks($database, $people, 'unique_links');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($people, new Document([Document::ID => 'p4', 'name' => 'alpha']))),
-                'A user index pruned of both keys of a self relationship must still be unique',
-            );
+            $database->createDocument($people, new Document([Document::ID => 'p4', 'name' => 'alpha']));
+            $this->assertSame('alpha', $database->getDocument($people, 'p4')->getAttribute('name'), 'A unique index pruned of a self relationship must be dropped, not shrunk to the name');
         } finally {
             $this->dropIndexingCollections($database, $people);
         }
     }
 
-    public function testAPrunedUniqueBesideARelationshipIndexSurvivesAsAUnique(): void
+    public function testAPrunedUniqueBesideARelationshipIndexIsDropped(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -524,41 +599,31 @@ trait IndexingTests
 
         [$books, $authors] = $this->createIndexingLibrary($database);
         $shelves = $this->createIndexingCollection($database, 'ixShelves_');
-        $orders = $database->getAdapter()->supports(Capability::IndexIdentical) ? [] : [OrderDirection::Desc, OrderDirection::Asc];
 
         try {
             $database->createRelationship($books, Relationship::manyToOne($shelves, key: 'shelf', twoWayKey: 'shelved'));
-            $database->createIndex($books, Index::unique(key: 'author_shelf', attributes: ['author', 'shelf'], orders: $orders));
+            $database->createIndex($books, Index::unique(key: 'author_shelf', attributes: ['author', 'shelf']));
 
             foreach (['s1', 's2'] as $id) {
                 $database->createDocument($shelves, new Document([Document::ID => $id, 'name' => $id]));
             }
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1', 'shelf' => 's1']));
-            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a2', 'shelf' => 's1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a1', 'shelf' => 's2']));
 
             $database->deleteRelationship($books, 'shelf');
 
             $this->assertNotContains('shelf', $this->indexingAttributeKeys($database, $books));
-            $this->assertSame(['_index_author', 'author_shelf'], $this->indexingIndexKeys($database, $books), 'A unique pruned to the attributes of a relationship index must not be deleted as identical to it');
-
-            $rebuilt = $this->findIndexingIndex($database, $books, 'author_shelf');
-            $this->assertNotNull($rebuilt);
-            $this->assertSame(IndexType::Unique, $rebuilt->type);
-            $this->assertSame(['author'], $rebuilt->attributes);
-            $this->assertSame(\array_slice($orders, 0, 1), $rebuilt->orders);
+            $this->assertSame(['_index_author'], $this->indexingIndexOrder($database, $books), 'A unique index that loses a relationship must be dropped beside the index of another relationship, although the data repeats the attribute left');
 
             $relationshipIndex = $this->findIndexingIndex($database, $books, '_index_author');
             $this->assertNotNull($relationshipIndex);
             $this->assertSame(IndexType::Key, $relationshipIndex->type);
             $this->assertSame(['author'], $relationshipIndex->attributes);
+            $this->assertIndexingSchemaMatches($database, $books, 'shelf');
+            $this->assertIndexingSchemaLacks($database, $books, 'author_shelf', '_index_shelf');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Frank', 'author' => 'a1']))),
-                'The unique rebuilt beside the relationship index must still refuse a duplicate',
-            );
-            $database->createDocument($books, new Document([Document::ID => 'b4', 'name' => 'Gone', 'author' => 'a3']));
-            $this->assertSame('a3', $this->indexingRelatedId($database->getDocument($books, 'b4')->getAttribute('author')));
+            $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Frank', 'author' => 'a1']));
+            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($books, 'b3')->getAttribute('author')), 'A dropped unique index must no longer refuse a repeated relationship value');
         } finally {
             $this->dropIndexingCollections($database, $books, $authors, $shelves);
         }
@@ -611,28 +676,25 @@ trait IndexingTests
         try {
             $database->createAttribute($books, Attribute::string(key: 'tag', size: 64));
             $database->createIndex($books, Index::key(key: 'zeta_tag', attributes: ['tag']));
-            $database->createIndex($books, Index::unique(key: 'name_author', attributes: ['name', 'author'], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+            $database->createIndex($books, Index::key(key: 'name_author', attributes: ['name', 'author'], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+            $database->createIndex($books, Index::unique(key: 'unique_author_name', attributes: ['author', 'name']));
             $database->createIndex($books, Index::key(key: 'alpha_tag_name', attributes: ['tag', 'name']));
             $database->createIndex($books, Index::key(key: 'author_tag', attributes: ['author', 'tag'], orders: [OrderDirection::Desc, OrderDirection::Desc]));
 
-            $original = ['_index_author', 'zeta_tag', 'name_author', 'alpha_tag_name', 'author_tag'];
-            $this->assertSame($original, $this->indexingIndexOrder($database, $books));
+            $this->assertSame(['_index_author', 'zeta_tag', 'name_author', 'unique_author_name', 'alpha_tag_name', 'author_tag'], $this->indexingIndexOrder($database, $books));
 
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1']));
             $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Dune', 'author' => 'a2']));
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->deleteRelationship($books, 'author')),
-                'Deleting a relationship whose pruned unique index the data violates must be refused as a Duplicate',
-            );
-            $this->assertSame($original, $this->indexingIndexOrder($database, $books), 'A refused prune must restore the indexes in their original order');
-
-            $database->deleteDocument($books, 'b2');
             $database->deleteRelationship($books, 'author');
 
-            $this->assertSame(['zeta_tag', 'name_author', 'alpha_tag_name', 'author_tag'], $this->indexingIndexOrder($database, $books), 'A rebuilt index must keep the position of the index it replaces');
-            $this->assertSame(['name'], $this->findIndexingIndex($database, $books, 'name_author')?->attributes);
+            $this->assertSame(['zeta_tag', 'name_author', 'alpha_tag_name', 'author_tag'], $this->indexingIndexOrder($database, $books), 'A rebuilt index must keep the position of the index it replaces, and a dropped unique index must leave the rest in order');
+
+            $rebuilt = $this->findIndexingIndex($database, $books, 'name_author');
+            $this->assertNotNull($rebuilt);
+            $this->assertSame(IndexType::Key, $rebuilt->type);
+            $this->assertSame(['name'], $rebuilt->attributes);
+            $this->assertSame([OrderDirection::Asc], $rebuilt->orders);
 
             $pruned = $this->findIndexingIndex($database, $books, 'author_tag');
             $this->assertNotNull($pruned);
@@ -690,27 +752,21 @@ trait IndexingTests
             $database->createIndex($titles, Index::key(key: 'by_publisher', attributes: ['publisher'], orders: [OrderDirection::Desc]));
 
             $database->createDocument($publishers, new Document([Document::ID => 'u1', 'name' => 'house']));
+            $database->createDocument($publishers, new Document([Document::ID => 'u2', 'name' => 'press']));
             $database->createDocument($titles, new Document([Document::ID => 't1', 'name' => 'Dune', 'publisher' => 'u1']));
-            $database->createDocument($titles, new Document([Document::ID => 't2', 'name' => 'Emma', 'publisher' => 'u1']));
+            $database->createDocument($titles, new Document([Document::ID => 't2', 'name' => 'Dune', 'publisher' => 'u2']));
 
             $database->deleteCollection($publishers);
 
             $this->assertNull($database->findCollection($publishers));
             $this->assertNotContains('publisher', $this->indexingAttributeKeys($database, $titles), 'Deleting the related collection must remove the relationship from the parent');
-            $this->assertSame(['name_publisher'], $this->indexingIndexKeys($database, $titles), 'Deleting the related collection must delete the relationship index and the indexes left empty on the parent');
-
-            $rebuilt = $this->findIndexingIndex($database, $titles, 'name_publisher');
-            $this->assertNotNull($rebuilt);
-            $this->assertSame(IndexType::Unique, $rebuilt->type);
-            $this->assertSame(['name'], $rebuilt->attributes);
+            $this->assertSame([], $this->indexingIndexKeys($database, $titles), 'Deleting the related collection must delete the relationship index, the indexes left empty and the unique index that loses the relationship, although the data repeats its other attribute');
 
             $this->assertIndexingSchemaForgets($database, $titles, 'publisher');
+            $this->assertIndexingSchemaLacks($database, $titles, 'name_publisher', 'by_publisher', '_index_publisher');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($titles, new Document([Document::ID => 't3', 'name' => 'Dune']))),
-                'The parent composite rebuilt without the relationship must still be unique',
-            );
+            $database->createDocument($titles, new Document([Document::ID => 't3', 'name' => 'Dune']));
+            $this->assertSame('Dune', $database->getDocument($titles, 't3')->getAttribute('name'), 'A dropped unique index must no longer refuse a repeated name');
         } finally {
             $this->dropIndexingCollections($database, $titles, $publishers);
         }
@@ -758,13 +814,16 @@ trait IndexingTests
             $database->deleteRelationship($books, 'shelf');
 
             $this->assertNotContains('shelf', $this->indexingAttributeKeys($database, $books));
-            $this->assertSame(['_index_author'], $this->indexingIndexOrder($database, $books), 'A pruned index of the same type, attributes and orders as the index of a relationship, unset orders read as ascending, must be deleted as a duplicate');
+            $this->assertSame(['_index_author'], $this->indexingIndexOrder($database, $books), $indexType === IndexType::Unique
+                ? 'A unique index that loses a relationship must be dropped beside the unique index of another relationship'
+                : 'A pruned index of the same type, attributes and orders as the index of a relationship, unset orders read as ascending, must be deleted as a duplicate');
 
             $relationshipIndex = $this->findIndexingIndex($database, $books, '_index_author');
             $this->assertNotNull($relationshipIndex);
             $this->assertSame($indexType, $relationshipIndex->type);
             $this->assertSame(['author'], $relationshipIndex->attributes);
             $this->assertIndexingSchemaMatches($database, $books, 'shelf');
+            $this->assertIndexingSchemaLacks($database, $books, 'author_shelf');
 
             $database->createIndex($books, Index::key(key: 'author_shelf', attributes: ['name']));
             $this->assertSame(['_index_author', 'author_shelf'], $this->indexingIndexOrder($database, $books), 'The key of an index deleted as a duplicate of a relationship index must be reusable');
@@ -868,7 +927,7 @@ trait IndexingTests
     }
 
     #[DataProvider('indexingOneWayFlips')]
-    public function testMakingAOneToOneOneWayShrinksEveryChildIndex(bool $fromChild, ?string $rename): void
+    public function testMakingAOneToOneOneWayShrinksOrDropsEveryChildIndex(bool $fromChild, ?string $rename): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -898,12 +957,7 @@ trait IndexingTests
                 $this->assertNotContains('owner', $this->indexingAttributeKeys($database, $partners), 'A flip combined with a rename must rename the child key');
             }
 
-            $this->assertSame(['owner_name', 'owner_tag', 'alpha_tag'], $this->indexingIndexOrder($database, $partners), 'Making a one-to-one one-way must shrink every child index naming the child key, its own index included, keeping the positions of the rest');
-
-            $shrunk = $this->findIndexingIndex($database, $partners, 'owner_name');
-            $this->assertNotNull($shrunk);
-            $this->assertSame(IndexType::Unique, $shrunk->type);
-            $this->assertSame(['name'], $shrunk->attributes);
+            $this->assertSame(['owner_tag', 'alpha_tag'], $this->indexingIndexOrder($database, $partners), 'Making a one-to-one one-way must shrink every child key index naming the child key and drop its own index and every child unique index naming it, keeping the positions of the rest');
 
             $pruned = $this->findIndexingIndex($database, $partners, 'owner_tag');
             $this->assertNotNull($pruned);
@@ -915,6 +969,7 @@ trait IndexingTests
 
             $this->assertIndexingSchemaMatches($database, $partners, 'owner', $childKey);
             $this->assertIndexingSchemaMatches($database, $owners);
+            $this->assertIndexingSchemaLacks($database, $partners, 'owner_name', '_index_owner');
 
             $this->assertSame(128, $database->updateAttribute($partners, 'name', new AttributeUpdate(size: 128))->size, 'An attribute that shared an index with the child key must stay updatable after the flip');
 
@@ -935,7 +990,7 @@ trait IndexingTests
         }
     }
 
-    public function testAOneWayFlipRefusedByAShrunkUniqueIndexKeepsEverything(): void
+    public function testAOneWayFlipDropsAChildUniqueIndexTheDataRepeatsTheRestOf(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -948,25 +1003,21 @@ trait IndexingTests
 
         try {
             $database->createDocument($partners, new Document([Document::ID => 'c2', 'name' => 'alpha']));
+            $this->assertSame(['_index_owner', 'owner_name'], $this->indexingIndexOrder($database, $partners));
 
-            $original = ['_index_owner', 'owner_name'];
-            $this->assertSame($original, $this->indexingIndexOrder($database, $partners));
+            $database->updateRelationship($owners, 'partner', new Update(twoWay: false));
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->updateRelationship($owners, 'partner', new Update(twoWay: false))),
-                'Making a one-to-one one-way whose shrunk child unique index the data violates must be refused as a Duplicate',
-            );
+            $this->assertFalse($this->indexingRelationshipOf($database, $owners, 'partner')->twoWay, 'The flip must succeed although the data repeats the rest of a child unique index over the child key');
+            $this->assertFalse($this->indexingRelationshipOf($database, $partners, 'owner')->twoWay, 'The child side must be one-way after the flip');
+            $this->assertSame([], $this->indexingIndexOrder($database, $partners), 'A child unique index that loses the child key must be dropped, not shrunk to the attributes left');
+            $this->assertSame(['_index_partner', 'partner_name'], $this->indexingIndexOrder($database, $owners), 'The flip must leave the parent indexes alone');
+            $this->assertIndexingSchemaMatches($database, $partners, 'owner');
+            $this->assertIndexingSchemaLacks($database, $partners, 'owner_name', '_index_owner');
 
-            $this->assertTrue($this->indexingRelationshipOf($database, $owners, 'partner')->twoWay, 'A refused flip must keep the parent side two-way');
-            $this->assertTrue($this->indexingRelationshipOf($database, $partners, 'owner')->twoWay, 'A refused flip must keep the child side two-way');
-            $this->assertSame($original, $this->indexingIndexOrder($database, $partners), 'A refused flip must restore every child index in its original order');
-            $this->assertSame(['owner'], $this->findIndexingIndex($database, $partners, '_index_owner')?->attributes);
-            $this->assertSame(['owner', 'name'], $this->findIndexingIndex($database, $partners, 'owner_name')?->attributes, 'A refused flip must leave the original index metadata');
-            $this->assertIndexingSchemaMatches($database, $partners);
-
-            $this->assertSame('o1', $this->indexingRelatedId($database->getDocument($partners, 'c1')->getAttribute('owner')), 'A refused flip must keep the child value');
-            $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'beta']));
+            $this->assertSame('alpha', $database->getDocument($partners, 'c2')->getAttribute('name'));
+            $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'alpha']));
+            $this->assertSame('alpha', $database->getDocument($partners, 'c3')->getAttribute('name'), 'A dropped child unique index must no longer refuse a repeated name');
+            $this->assertSame('c1', $this->indexingRelatedId($database->getDocument($owners, 'o1')->getAttribute('partner')), 'The parent must keep its value after the flip');
         } finally {
             $this->dropIndexingCollections($database, $partners, $owners);
         }
@@ -990,7 +1041,7 @@ trait IndexingTests
     }
 
     #[DataProvider('indexingCollectionCascades')]
-    public function testDeletingACollectionShrinksTheIndexesOfItsRelatedCollection(RelationshipType $type, bool $twoWay, RelationshipSide $deleted): void
+    public function testDeletingACollectionShrinksOrDropsTheIndexesOfItsRelatedCollection(RelationshipType $type, bool $twoWay, RelationshipSide $deleted): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -1016,7 +1067,8 @@ trait IndexingTests
 
             $database->createIndex($survivor, Index::key(key: 'zeta_name', attributes: ['name'], orders: [OrderDirection::Desc]));
             if ($stored) {
-                $database->createIndex($survivor, Index::unique(key: 'by_link', attributes: [$survivorKey, 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+                $database->createIndex($survivor, Index::key(key: 'by_link', attributes: [$survivorKey, 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+                $database->createIndex($survivor, Index::unique(key: 'unique_link', attributes: ['name', $survivorKey]));
             }
 
             $database->createDocument($survivor, new Document([Document::ID => 'v1', 'name' => 'alpha']));
@@ -1026,33 +1078,28 @@ trait IndexingTests
 
             $this->assertNull($database->findCollection($doomed));
             $this->assertSame(['name'], $this->indexingAttributeKeys($database, $survivor), 'Deleting a collection must remove its relationship from the related collection');
-            $this->assertSame($stored ? ['zeta_name', 'by_link'] : ['zeta_name'], $this->indexingIndexOrder($database, $survivor), 'Deleting a collection must delete the relationship index of the related collection and shrink its other indexes in place');
+            $this->assertSame($stored ? ['zeta_name', 'by_link'] : ['zeta_name'], $this->indexingIndexOrder($database, $survivor), 'Deleting a collection must delete the relationship index and the unique indexes over the relationship of the related collection and shrink its other indexes in place');
 
             if ($stored) {
                 $rebuilt = $this->findIndexingIndex($database, $survivor, 'by_link');
                 $this->assertNotNull($rebuilt);
-                $this->assertSame(IndexType::Unique, $rebuilt->type);
+                $this->assertSame(IndexType::Key, $rebuilt->type);
                 $this->assertSame(['name'], $rebuilt->attributes);
                 $this->assertSame([OrderDirection::Asc], $rebuilt->orders);
             }
 
             $this->assertIndexingSchemaForgets($database, $survivor, $survivorKey);
             $this->assertIndexingSchemaMatches($database, $survivor, $survivorKey);
+            $this->assertIndexingSchemaLacks($database, $survivor, 'unique_link', '_index_'.$survivorKey);
 
-            if ($stored) {
-                $this->assertInstanceOf(
-                    DuplicateException::class,
-                    $this->captureIndexingError(static fn () => $database->createDocument($survivor, new Document([Document::ID => 'v3', 'name' => 'alpha']))),
-                    'The related collection unique rebuilt without the relationship must still be unique',
-                );
-            }
-            $database->createDocument($survivor, new Document([Document::ID => 'v4', 'name' => 'gamma']));
+            $database->createDocument($survivor, new Document([Document::ID => 'v3', 'name' => 'alpha']));
+            $this->assertSame('alpha', $database->getDocument($survivor, 'v3')->getAttribute('name'), 'No unique index over the relationship may be left on the related collection');
         } finally {
             $this->dropIndexingCollections($database, $parents, $children);
         }
     }
 
-    public function testDeletingACollectionShrinksAnIndexOverSeveralOfItsRelationships(): void
+    public function testDeletingACollectionShrinksOrDropsAnIndexOverSeveralOfItsRelationships(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -1067,41 +1114,40 @@ trait IndexingTests
         try {
             $database->createRelationship($authors, Relationship::oneToMany($books, key: 'written', twoWay: true, twoWayKey: 'writer'));
             $database->createRelationship($authors, Relationship::oneToMany($books, key: 'edited', twoWay: true, twoWayKey: 'editor'));
-            $database->createIndex($books, Index::unique(key: 'credits', attributes: ['writer', 'editor', 'name'], orders: [OrderDirection::Desc, OrderDirection::Desc, OrderDirection::Asc]));
-            $this->assertSame(['_index_writer', '_index_editor', 'credits'], $this->indexingIndexOrder($database, $books));
+            $database->createIndex($books, Index::key(key: 'credits', attributes: ['writer', 'editor', 'name'], orders: [OrderDirection::Desc, OrderDirection::Desc, OrderDirection::Asc]));
+            $database->createIndex($books, Index::unique(key: 'unique_credits', attributes: ['writer', 'editor', 'name']));
+            $this->assertSame(['_index_writer', '_index_editor', 'credits', 'unique_credits'], $this->indexingIndexOrder($database, $books));
 
             foreach (['a1', 'a2'] as $id) {
                 $database->createDocument($authors, new Document([Document::ID => $id, 'name' => $id]));
             }
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'writer' => 'a1', 'editor' => 'a2']));
-            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'writer' => 'a2', 'editor' => 'a1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Dune', 'writer' => 'a2', 'editor' => 'a1']));
 
             $database->deleteCollection($authors);
 
             $this->assertNull($database->findCollection($authors));
             $this->assertSame(['name'], $this->indexingAttributeKeys($database, $books), 'Deleting a collection must remove every one of its relationships from the related collection');
-            $this->assertSame(['credits'], $this->indexingIndexOrder($database, $books), 'Deleting a collection must shrink an index over several of its relationships and delete their own indexes');
+            $this->assertSame(['credits'], $this->indexingIndexOrder($database, $books), 'Deleting a collection must shrink a key index over several of its relationships, drop a unique index over them although the data repeats the rest, and delete their own indexes');
 
             $credits = $this->findIndexingIndex($database, $books, 'credits');
             $this->assertNotNull($credits);
-            $this->assertSame(IndexType::Unique, $credits->type);
+            $this->assertSame(IndexType::Key, $credits->type);
             $this->assertSame(['name'], $credits->attributes);
             $this->assertSame([OrderDirection::Asc], $credits->orders);
 
             $this->assertIndexingSchemaForgets($database, $books, 'writer', 'editor');
             $this->assertIndexingSchemaMatches($database, $books, 'writer', 'editor');
+            $this->assertIndexingSchemaLacks($database, $books, 'unique_credits', '_index_writer', '_index_editor');
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']))),
-                'An index shrunk of several relationships must still be unique',
-            );
+            $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']));
+            $this->assertSame('Dune', $database->getDocument($books, 'b3')->getAttribute('name'), 'A unique index dropped by the cascade must no longer refuse a repeated name');
         } finally {
             $this->dropIndexingCollections($database, $books, $authors);
         }
     }
 
-    public function testACollectionDeleteRefusedByAShrunkUniqueIndexKeepsEveryRelationship(): void
+    public function testDeletingACollectionDropsTheUniqueIndexesOfEveryRelatedCollection(): void
     {
         $database = $this->getDatabase();
         if (! $this->supportsIndexingRelationships($database)) {
@@ -1125,38 +1171,37 @@ trait IndexingTests
                 $database->createDocument($authors, new Document([Document::ID => $id, 'name' => $id]));
             }
             $database->createDocument($shelves, new Document([Document::ID => 's1', 'name' => 'top', 'keeper' => 'a1']));
+            $database->createDocument($shelves, new Document([Document::ID => 's2', 'name' => 'top', 'keeper' => 'a2']));
             $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'writer' => 'a1']));
             $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Dune', 'writer' => 'a2']));
 
-            $shelfIndexes = ['_index_keeper', 'keeper_name', 'by_name'];
-            $bookIndexes = ['_index_writer', 'writer_name'];
-            $this->assertSame($shelfIndexes, $this->indexingIndexOrder($database, $shelves));
-            $this->assertSame($bookIndexes, $this->indexingIndexOrder($database, $books));
+            $this->assertSame(['_index_keeper', 'keeper_name', 'by_name'], $this->indexingIndexOrder($database, $shelves));
+            $this->assertSame(['_index_writer', 'writer_name'], $this->indexingIndexOrder($database, $books));
 
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->deleteCollection($authors)),
-                'Deleting a collection whose related collection unique index the data violates once shrunk must be refused as a Duplicate',
-            );
+            $database->deleteCollection($authors);
 
-            $this->assertNotNull($database->findCollection($authors), 'A refused collection delete must keep the collection');
-            $this->assertSame(['name', 'shelves', 'written'], $this->indexingAttributeKeys($database, $authors), 'A refused collection delete must keep every relationship');
-            $this->assertContains('keeper', $this->indexingAttributeKeys($database, $shelves));
-            $this->assertContains('writer', $this->indexingAttributeKeys($database, $books));
-            $this->assertSame($shelfIndexes, $this->indexingIndexOrder($database, $shelves), 'A refused collection delete must restore the indexes it already shrank on another related collection, in order');
-            $this->assertSame($bookIndexes, $this->indexingIndexOrder($database, $books), 'A refused collection delete must restore the indexes of the violated collection, in order');
-            $this->assertSame(['keeper', 'name'], $this->findIndexingIndex($database, $shelves, 'keeper_name')?->attributes);
-            $this->assertSame(['writer', 'name'], $this->findIndexingIndex($database, $books, 'writer_name')?->attributes);
-            $this->assertIndexingSchemaMatches($database, $shelves);
-            $this->assertIndexingSchemaMatches($database, $books);
+            $this->assertNull($database->findCollection($authors), 'Deleting a collection must succeed although the data of every related collection repeats the rest of a unique index over its relationship');
+            $this->assertSame(['name'], $this->indexingAttributeKeys($database, $shelves));
+            $this->assertSame(['name'], $this->indexingAttributeKeys($database, $books));
+            $this->assertSame(['by_name'], $this->indexingIndexOrder($database, $shelves), 'A unique index that loses the relationship must be dropped and a key index on the attribute left kept');
+            $this->assertSame([], $this->indexingIndexOrder($database, $books), 'A unique index that loses the relationship must be dropped on every related collection');
 
-            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($shelves, 's1')->getAttribute('keeper')));
-            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($books, 'b1')->getAttribute('writer')));
-            $this->assertInstanceOf(
-                DuplicateException::class,
-                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune', 'writer' => 'a1']))),
-                'A refused collection delete must leave the original unique index enforced',
-            );
+            $kept = $this->findIndexingIndex($database, $shelves, 'by_name');
+            $this->assertNotNull($kept);
+            $this->assertSame(IndexType::Key, $kept->type);
+            $this->assertSame(['name'], $kept->attributes);
+            $this->assertSame([OrderDirection::Desc], $kept->orders);
+
+            $this->assertIndexingSchemaForgets($database, $shelves, 'keeper');
+            $this->assertIndexingSchemaForgets($database, $books, 'writer');
+            $this->assertIndexingSchemaMatches($database, $shelves, 'keeper');
+            $this->assertIndexingSchemaLacks($database, $shelves, 'keeper_name', '_index_keeper');
+            $this->assertIndexingSchemaLacks($database, $books, 'writer_name', '_index_writer');
+
+            $this->assertSame('top', $database->getDocument($shelves, 's2')->getAttribute('name'));
+            $this->assertSame('Dune', $database->getDocument($books, 'b2')->getAttribute('name'));
+            $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']));
+            $this->assertSame('Dune', $database->getDocument($books, 'b3')->getAttribute('name'), 'A unique index dropped by the cascade must no longer refuse a repeated name');
         } finally {
             $this->dropIndexingCollections($database, $books, $shelves, $authors);
         }
@@ -1278,6 +1323,19 @@ trait IndexingTests
 
         foreach ($database->getSchemaIndexes($collection) as $index) {
             $this->assertSame([], \array_values(\array_intersect(\array_map(\strtolower(...), $index->columns), $forgotten)), 'The engine index '.$index->name.' must no longer cover a forgotten column');
+        }
+    }
+
+    private function assertIndexingSchemaLacks(Database $database, string $collection, string ...$keys): void
+    {
+        if (! $database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+            return;
+        }
+
+        $dropped = \array_map(\strtolower(...), $keys);
+
+        foreach ($database->getSchemaIndexes($collection) as $index) {
+            $this->assertNotContains(\strtolower($index->name), $dropped, 'The engine must hold no index '.$index->name.', on the tenant column alone or otherwise');
         }
     }
 

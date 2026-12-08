@@ -34,27 +34,34 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
   attributes left. One left empty is deleted. One whose type, attributes and orders, a missing order counting as
   ascending, then equal another index of the collection as the list stands, the relationships' `_index_` indexes
   included, is deleted as a duplicate. A path into a deleted object attribute, such as `profile.city`, leaves the index
-  too. Index attributes are matched to the departing key ignoring case, and an attribute the collection does not
-  declare, which is not internal and not a path into a declared object attribute, is removed by the same rule. An index
-  already missing from the engine is created again instead of failing the call. Each collection's list of indexes is
-  written once per shrink. No `Event::IndexDelete` or `Event::IndexCreate` is dispatched for these changes, so a caller
-  that keeps its own copy of the indexes, such as Appwrite, reads `indexes()` again from every collection the call
-  changed: the attribute's collection for `deleteAttribute()`, both collections for `deleteRelationship()`, every
-  related collection for `deleteCollection()`, and the related collection for the one-way update.
+  too. Index attributes are matched to the departing key and to the declared attributes ignoring case. On every
+  collection the call shrinks, but not on the collection `deleteCollection()` deletes, every index also loses each
+  attribute the collection does not declare, unless it is internal (`$id`, `$sequence`, `$collection`, `$tenant`,
+  `$createdAt`, `$updatedAt`, `$permissions`) or a path into a declared object attribute; a profile without
+  `Capability::DefinedAttributes`, such as MongoDB in schemaless mode, keeps them. An index already missing from the
+  engine is created again instead of failing the call. Each collection's list of indexes is written once per shrink, so
+  `deleteAttribute()` writes the definition twice: the shrunk indexes, then the attributes. No `Event::IndexDelete` or
+  `Event::IndexCreate` is dispatched for these changes, so a caller that keeps its own copy of the indexes, such as
+  Appwrite, reads `indexes()` again from every collection the call changed: the attribute's collection for
+  `deleteAttribute()`, both collections for `deleteRelationship()`, every related collection for `deleteCollection()`,
+  and the collection holding the child side for the one-way update.
 - A unique index whose values repeat once shrunk, or a rebuilt index the engine refuses as a duplicate, makes any of
   those calls throw `Exception\Duplicate` or `Exception\Unique`, and the call is rolled back with the original indexes
   in their original order. `deleteAttribute()` can now throw it on every adapter; 10.4.1 threw it only on MariaDB, MySQL
   and SQLite, which rebuilt the index.
 - A rollback of any of those calls that cannot restore an index throws `Utopia\Database\Exception`, whose message names
   the operation and the keys of the indexes not restored and says the rollback is incomplete, with the failure that
-  started the rollback as its previous exception.
+  started the rollback as its previous exception. After a failed definition write, `deleteAttribute()` instead appends
+  that message to its `Failed to persist metadata` message after ` | Cleanup error: `, the write's failure staying the
+  previous exception.
 - A definition write that fails after `deleteAttribute()` or `deleteRelationship()` has dropped a column restores the
   indexes and creates the column again, empty: its values are lost, and on MongoDB the field was already unset.
 - `updateAttribute()` that changes the column re-validates only the indexes that name the attribute or a path into it,
   instead of every index of the collection. An index stored before 10.5.0 on a relationship side that stores no value
   now refuses updates to the attributes it names until it is deleted. The re-validation skips the check for identical
   indexes, so a key and a unique index over the same attributes, or two indexes over the same attributes in another
-  order, as a shrink can leave them, no longer refuse an update on a profile without `Capability::IndexIdentical`.
+  order, as a shrink can leave them, no longer refuse an update on a profile without `Capability::IndexIdentical`:
+  MongoDB, Memory and Redis.
 - `deleteCollection()` shrinks the indexes of the collection being deleted and of every related collection before it
   drops anything, deleting the indexes of the collection being deleted that name a relationship key without creating
   them again. A `Duplicate` on any related collection leaves the collection, its relationships and every index as they
@@ -95,6 +102,9 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
   relationship's other attribute.
 - `deleteRelationship()` no longer fails on SQLite and MariaDB when a user index names the relationship's column, and no
   longer leaves index definitions naming the deleted key on the other adapters.
+- `deleteRelationship()`, and `deleteCollection()` as it drops a relationship, create a many-to-many's junction
+  collection again, empty, when the definition write fails after it was dropped. 10.4.1 restored only its definition, so
+  every later read or write of the relationship failed.
 - `deleteCollection()` deletes a collection whose one-to-one, one-to-many or many-to-one relationship points at a
   collection that has no definition left, instead of failing with `Exception\NotFound` every time. A many-to-many one
   still throws `Exception\NotFound`, now before anything changes.
@@ -103,8 +113,8 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
 
 - On MongoDB, the indexes that `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and the one-way
   `updateRelationship()` shrink are deleted and created outside the session of a `withTransaction()` they run in, so
-  they can wait for the lock on the collection that the transaction holds and are not undone if it rolls back. Run
-  those calls outside a transaction on MongoDB.
+  they can wait for the lock on the collection that the transaction holds and are not undone if it rolls back, while
+  the definition writes are. Run those calls outside a transaction on MongoDB.
 
 ## 8.1.4
 

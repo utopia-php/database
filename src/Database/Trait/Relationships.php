@@ -480,7 +480,7 @@ trait Relationships
      * @throws RefusedException
      * @throws StructureException
      */
-    private function dropRelationship(string $collection, string $key, ?string $deleting = null): void
+    private function dropRelationship(string $collection, string $key): void
     {
         if (! $this->adapterHasFeature(Feature\Relationships::class)) {
             throw new DatabaseException('Adapter does not support relationships');
@@ -508,7 +508,7 @@ trait Relationships
             ? [$collection->getId() => [$key, $twoWayKey]]
             : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
 
-        $restores = $this->shrinkIndexes($this->indexChanges($removals, $deleting));
+        $restores = $this->shrinkIndexes($this->indexChanges($removals));
 
         if ($relationship->type === RelationshipType::ManyToMany) {
             $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);

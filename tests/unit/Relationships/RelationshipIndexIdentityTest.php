@@ -72,7 +72,7 @@ final class RelationshipIndexIdentityTest extends TestCase
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('adapters')]
-    public function testAPrunedIndexIsNotComparedWithTheUniqueIndexOfARelationship(Closure $adapter): void
+    public function testAPrunedIndexIdenticalToTheUniqueIndexOfARelationshipIsDeleted(Closure $adapter): void
     {
         $database = $this->database($adapter());
         $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', key: 'author'));
@@ -82,16 +82,96 @@ final class RelationshipIndexIdentityTest extends TestCase
 
         $database->deleteRelationship('books', 'shelf');
 
-        $rebuilt = $this->index($database, 'books', 'author_shelf');
-        $this->assertNotNull($rebuilt, 'the index of a relationship is not one a pruned index can duplicate');
-        $this->assertSame(IndexType::Unique, $rebuilt->type);
-        $this->assertSame(['author'], $rebuilt->attributes);
-        $this->assertSame(['author'], $this->index($database, 'books', '_index_author')?->attributes);
+        $this->assertNull($this->index($database, 'books', 'author_shelf'), 'a pruned index identical to the unique index of a relationship is deleted');
+        $this->assertSame(['_index_author'], $this->indexKeys($database, 'books'));
+        $kept = $this->index($database, 'books', '_index_author');
+        $this->assertNotNull($kept, 'the relationship index the pruned one matched is kept');
+        $this->assertSame(IndexType::Unique, $kept->type);
+        $this->assertSame(['author'], $kept->attributes);
+
+        if ($this->isPhysical($database)) {
+            $this->assertNull($this->schemaIndex($database, 'books', 'author_shelf'));
+            $this->assertSame(['author'], $this->schemaIndex($database, 'books', '_index_author')?->columns);
+        }
+
+        $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada']));
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $this->assertDuplicateRefused(fn () => $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Letters', 'author' => 'ada'])));
+    }
+
+    /**
+     * @return array<string, array{Closure(): Adapter, list<OrderDirection>}>
+     */
+    public static function relationshipKeyIndexOrders(): array
+    {
+        $cases = [];
+        foreach (self::adapters() as $name => [$adapter]) {
+            $cases["{$name} without orders"] = [$adapter, []];
+            $cases["{$name} in ascending order"] = [$adapter, [OrderDirection::Asc, OrderDirection::Asc]];
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  list<OrderDirection>  $orders
+     */
+    #[DataProvider('relationshipKeyIndexOrders')]
+    public function testAPrunedIndexIdenticalToTheKeyIndexOfARelationshipIsDeleted(Closure $adapter, array $orders): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'shelves', key: 'shelf'));
+        $database->createIndex('books', Index::key(key: 'author_shelf', attributes: ['author', 'shelf'], orders: $orders));
+        $this->assertSame(['_index_author', '_index_shelf', 'author_shelf'], $this->indexKeys($database, 'books'));
+
+        $database->deleteRelationship('books', 'shelf');
+
+        $this->assertNull($this->index($database, 'books', 'author_shelf'), 'a pruned index identical to the key index of a relationship is deleted');
+        $this->assertSame(['_index_author'], $this->indexKeys($database, 'books'));
+        $kept = $this->index($database, 'books', '_index_author');
+        $this->assertNotNull($kept);
+        $this->assertSame(IndexType::Key, $kept->type);
+        $this->assertSame(['author'], $kept->attributes);
+
+        if ($this->isPhysical($database)) {
+            $this->assertNull($this->schemaIndex($database, 'books', 'author_shelf'));
+            $this->assertSame(['author'], $this->schemaIndex($database, 'books', '_index_author')?->columns);
+        }
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testAMissingOrderIsIdenticalToAnAscendingOne(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
+        $database->createIndex('books', Index::key(key: 'by_title', attributes: ['title']));
+        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+        $database->createIndex('books', Index::key(key: 'by_year', attributes: ['year'], orders: [OrderDirection::Asc]));
+        $database->createIndex('books', Index::key(key: 'year_author', attributes: ['year', 'author']));
+        $database->createIndex('books', Index::key(key: 'year_desc_author', attributes: ['year', 'author'], orders: [OrderDirection::Desc]));
 
         $database->deleteRelationship('books', 'author');
 
-        $this->assertNull($this->index($database, 'books', '_index_author'));
-        $this->assertNull($this->index($database, 'books', 'author_shelf'), 'an index left on no attribute is still deleted');
+        $this->assertNull($this->index($database, 'books', 'title_author'), 'an ascending order is identical to no order');
+        $this->assertNull($this->index($database, 'books', 'year_author'), 'no order is identical to an ascending order');
+        $this->assertSame(['by_title', 'by_year', 'year_desc_author'], $this->indexKeys($database, 'books'));
+        $this->assertSame([], $this->index($database, 'books', 'by_title')?->orders);
+        $this->assertSame([OrderDirection::Asc], $this->index($database, 'books', 'by_year')?->orders);
+        $differentOrder = $this->index($database, 'books', 'year_desc_author');
+        $this->assertNotNull($differentOrder, 'a descending order is not identical to no order');
+        $this->assertSame(['year'], $differentOrder->attributes);
+        $this->assertSame([OrderDirection::Desc], $differentOrder->orders);
+
+        if ($this->isPhysical($database)) {
+            $this->assertNull($this->schemaIndex($database, 'books', 'title_author'));
+            $this->assertNull($this->schemaIndex($database, 'books', 'year_author'));
+            $this->assertSame(['year'], $this->schemaIndex($database, 'books', 'year_desc_author')?->columns);
+        }
     }
 
     /**

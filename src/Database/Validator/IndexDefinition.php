@@ -519,6 +519,7 @@ class IndexDefinition extends Validator
                 ColumnType::Double,
                 ColumnType::BigInteger,
                 ColumnType::Id => [2, 2],
+                ColumnType::Relationship => [Database::LENGTH_KEY, Database::LENGTH_KEY],
                 ColumnType::Integer => $resolvedSize >= self::BIG_INTEGER_SIZE ? [2, 2] : [1, 1],
                 default => [1, 1],
             };

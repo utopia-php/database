@@ -317,7 +317,7 @@ trait Collections
 
         foreach ($definition->attributes() as $attribute) {
             if ($attribute->type === ColumnType::Relationship) {
-                $this->deleteRelationship($collection, $attribute->key);
+                $this->dropRelationship($collection, $attribute->key, $definition->getId());
             }
         }
 

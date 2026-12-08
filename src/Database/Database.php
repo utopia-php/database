@@ -183,8 +183,6 @@ class Database
 
     private const string COLLECTION_DOCUMENT_SECURITY = Collection::DOCUMENT_SECURITY;
 
-    private const string INDEX_ATTRIBUTES = 'attributes';
-
     /**
      * Keys of a collection definition that createCollection() sets itself rather than carrying over as metadata.
      */

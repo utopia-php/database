@@ -347,6 +347,8 @@ trait Attributes
      * @throws ConflictException
      * @throws DatabaseException
      * @throws DependencyException
+     * @throws DuplicateException When the data breaks a unique index rebuilt without the attribute
+     * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the column
      */
@@ -379,27 +381,29 @@ trait Attributes
             }
         }
 
-        unset($attributes[$position]);
-        $this->writeAttributes($definition, \array_values($attributes));
-        $this->writeIndexList($definition, self::withoutIndexedAttribute($indexes, $key));
+        $restores = $this->shrinkIndexes($this->indexChanges([$definition->getId() => [$key]]));
 
-        $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
+        $definition = $this->silent(fn () => $this->getCollection($definition->getId()));
+        $this->writeAttributes($definition, \array_values(\array_filter(
+            $definition->attributes(),
+            static fn (Attribute $stored): bool => $stored->key !== $key,
+        )));
 
-        // An engine drops an index with its column only when no other column is left in it, and under
-        // shared tables every index also holds the tenant column. An index whose last attribute this was
-        // would survive on the tenant column alone and refuse the next index created under its name.
-        if ($this->adapter->hasSharedTables()) {
-            foreach ($indexes as $index) {
-                if ($index->attributes === [$key]) {
-                    $this->deleteIndexFromSchema($definition->getId(), $index->key);
-                }
-            }
+        try {
+            $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
+        } catch (Throwable $error) {
+            self::bestEffort($restores);
+
+            throw $error;
         }
 
         $this->updateMetadata(
             collection: $definition,
-            rollbackOperation: fn () => $this->adapter->createAttribute($definition->getId(), $attribute),
-            shouldRollback: $deletedInSchema,
+            rollbackOperation: fn () => self::bestEffort([
+                ...($deletedInSchema ? [fn () => $this->adapter->createAttribute($definition->getId(), $attribute)] : []),
+                ...$restores,
+            ]),
+            shouldRollback: $deletedInSchema || $restores !== [],
             operationDescription: "attribute deletion '{$key}'",
             silentRollback: true
         );
@@ -914,45 +918,6 @@ trait Attributes
         }
 
         return $renamed;
-    }
-
-    /**
-     * Drops the attribute from every index on it, and every index left on no attribute.
-     *
-     * @param  list<Index>  $indexes
-     * @return list<Index>
-     *
-     * @throws IndexException
-     */
-    private static function withoutIndexedAttribute(array $indexes, string $key): array
-    {
-        $remaining = [];
-        foreach ($indexes as $index) {
-            if (! \in_array($key, $index->attributes, true)) {
-                $remaining[] = $index;
-                continue;
-            }
-
-            // Lengths and orders are positional, so drop the entry at each removed attribute's position too.
-            $document = $index->toDocument();
-            $attributes = $index->attributes;
-            $lengths = (array) $document->getAttribute('lengths', []);
-            $orders = (array) $document->getAttribute('orders', []);
-            foreach (\array_reverse(\array_keys($attributes, $key, true)) as $position) {
-                \array_splice($attributes, $position, 1);
-                \array_splice($lengths, $position, 1);
-                \array_splice($orders, $position, 1);
-            }
-
-            if ($attributes !== []) {
-                $remaining[] = Index::fromDocument($document
-                    ->setAttribute(self::INDEX_ATTRIBUTES, $attributes)
-                    ->setAttribute('lengths', $lengths)
-                    ->setAttribute('orders', $orders));
-            }
-        }
-
-        return $remaining;
     }
 
     /**

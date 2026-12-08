@@ -264,7 +264,7 @@ trait Attributes
                 $validator = $this->indexValidator($attributes, $originalIndexes);
 
                 foreach ($indexes as $index) {
-                    if (! $validator->isValid($index)) {
+                    if (self::indexesAttribute($index, $newKey) && ! $validator->isValid($index)) {
                         throw new IndexException($validator->getDescription());
                     }
                 }
@@ -918,6 +918,19 @@ trait Attributes
         }
 
         return $renamed;
+    }
+
+    private static function indexesAttribute(Index $index, string $key): bool
+    {
+        $key = \strtolower($key);
+        foreach ($index->attributes as $indexed) {
+            $indexed = \strtolower($indexed);
+            if ($indexed === $key || \str_starts_with($indexed, $key.'.')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

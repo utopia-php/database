@@ -77,7 +77,8 @@ relationships or collections, or updates attributes named in a legacy relationsh
   drops anything, deleting the indexes of the collection being deleted that name a relationship key without creating
   them again. On each related collection, a unique index that names the key is deleted and every other one is shrunk. A
   failed shrink on any related collection leaves the collection, its relationships and every index as they were, and so
-  does a failure of the first drop. A later failure, such as a refused drop, leaves every relationship dropped before
+  does a failure of the first drop, unless it may have committed, such as `Exception\Unconfirmed`, which is rethrown
+  unchanged without a rollback. A later failure, such as a refused drop, leaves every relationship dropped before
   the failure gone, and is completed by calling `deleteCollection()` again. It no longer calls the public
   `deleteRelationship()`, so an override of it in a subclass is not invoked. Deleting the related collection of a
   relationship, one-way included, removes its key from the indexes of the collection that remains as it drops the

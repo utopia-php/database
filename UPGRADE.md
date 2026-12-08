@@ -216,7 +216,8 @@ such as on an index the engine refuses to create, rolls back every shrink on eve
 and all its relationships as they were.
 
 The relationships are then dropped one at a time, and the collection after them. A failure of the first drop rolls
-back every shrink too, and leaves everything as it was. A later failure, such as an adapter that refuses a drop or a
+back every shrink too, and leaves everything as it was, unless the drop may have committed, such as one that throws
+`Exception\Unconfirmed`: it is then rethrown unchanged and nothing is rolled back. A later failure, such as an adapter that refuses a drop or a
 definition write that fails, leaves every relationship dropped before the failure gone, and the indexes shrunk as the
 finished delete would leave them; nothing is rolled back. Run `deleteCollection()` again to complete the delete.
 

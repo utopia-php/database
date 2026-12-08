@@ -368,7 +368,7 @@ trait Collections
             try {
                 $this->dropRelationship($collection, $attribute->key, $definition->getId());
             } catch (Throwable $error) {
-                if (! $started) {
+                if (! $started && ! $this->mayHaveCommitted($error)) {
                     $unshrink($error);
                 }
 

@@ -443,6 +443,46 @@ final class RedisAdapterPathsTest extends TestCase
         $this->assertSame($before, [$this->strings, $this->sets, $this->hashes], 'without stored definitions there is no junction to rename');
     }
 
+    public function testARenamedAttributeKeepsItsUniqueIndex(): void
+    {
+        $database = $this->database();
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::NOTES,
+            attributes: [Attribute::string(key: 'title', size: 64)],
+            indexes: [Index::unique(key: 'unique_title', attributes: ['title'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+        $database->createDocument(self::NOTES, new Document(['$id' => 'first', 'title' => 'same']));
+
+        $database->renameAttribute(self::NOTES, 'title', 'heading');
+
+        try {
+            $database->createDocument(self::NOTES, new Document(['$id' => 'second', 'heading' => 'same']));
+            $this->fail('A duplicate of the renamed attribute must still be refused by its unique index');
+        } catch (DuplicateException $exception) {
+            $this->assertInstanceOf(UniqueException::class, $exception);
+        }
+    }
+
+    public function testARenamedRelationshipKeyKeepsItsCompositeUniqueIndex(): void
+    {
+        $database = $this->petsDatabase(RelationshipType::ManyToOne, key: 'owner', twoWayKey: 'pets', from: 'pets', to: 'owners');
+        $database->createIndex('pets', Index::unique(key: 'unique_owner_name', attributes: ['owner', 'name']));
+        $database->createDocument('owners', new Document(['$id' => 'alice', 'name' => 'Alice']));
+        $database->createDocument('pets', new Document(['$id' => 'rex', 'name' => 'Rex', 'owner' => 'alice']));
+
+        $database->updateRelationship('pets', 'owner', new Update(key: 'keeper'));
+
+        try {
+            $database->createDocument('pets', new Document(['$id' => 'fido', 'name' => 'Rex', 'keeper' => 'alice']));
+            $this->fail('A duplicate pair over the renamed relationship key must still be refused by the composite unique index');
+        } catch (DuplicateException $exception) {
+            $this->assertInstanceOf(UniqueException::class, $exception);
+        }
+        $this->assertSame('alice', $this->idOf($database->getDocument('pets', 'rex')->getAttribute('keeper')));
+    }
+
     private function petsDatabase(RelationshipType $type, string $key, string $twoWayKey, string $from = 'owners', string $to = 'pets'): Database
     {
         $database = $this->database();

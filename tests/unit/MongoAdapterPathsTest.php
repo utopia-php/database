@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 use Utopia\Database\Adapter\Mongo;
+use Utopia\Database\Attribute;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
@@ -357,6 +358,45 @@ final class MongoAdapterPathsTest extends TestCase
         $this->assertSame('x', $created->getAttribute('$custom'));
     }
 
+    public function testRenamingARelationshipKeyRebuildsTheIndexesOnTheNewField(): void
+    {
+        $this->replyWithIndexedFieldMetadata('author');
+
+        $this->adapter()->updateRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books'), RelationshipSide::Parent, new Update(key: 'writer'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'The index over the renamed key must be dropped and created again on the new field, and no other index touched');
+    }
+
+    public function testRenamingAnAttributeRebuildsTheIndexesOnTheNewField(): void
+    {
+        $this->replyWithIndexedFieldMetadata('author');
+
+        $this->assertTrue($this->adapter()->renameAttribute('books', 'author', 'writer'));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'The index over the renamed attribute must be dropped and created again on the new field, and no other index touched');
+    }
+
+    public function testRenamingAnAttributeTheMetadataAlreadyNamesRebuildsTheIndexesOnTheTarget(): void
+    {
+        $this->replyWithIndexedFieldMetadata('writer');
+
+        $this->assertTrue($this->adapter()->updateAttribute('books', 'author', Attribute::string(key: 'writer', size: 64)));
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'_books', ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::NAMESPACE.'_books', ['unique_author_title']],
+            ['createIndexes', self::NAMESPACE.'_books', ['unique_author_title', ['writer', 'title'], true]],
+        ], $this->schemaWrites(), 'An index the metadata already lists on the target field must still be rebuilt on it');
+    }
+
     /**
      * @param  array<mixed>  $arguments
      * @return array<mixed>
@@ -395,6 +435,60 @@ final class MongoAdapterPathsTest extends TestCase
         $reply = $this->replies[$method] ?? null;
 
         return $reply !== null ? $reply($arguments) : null;
+    }
+
+    /**
+     * @param  list<mixed>  $arguments
+     * @return array{0: mixed, 1: list<int|string>|null, 2: mixed}
+     */
+    private static function createdIndexOf(array $arguments): array
+    {
+        $indexes = $arguments[1] ?? null;
+        $index = \is_array($indexes) ? ($indexes[0] ?? null) : null;
+        $index = \is_array($index) ? $index : [];
+        $key = $index['key'] ?? null;
+
+        return [$index['name'] ?? null, \is_array($key) ? \array_keys($key) : null, $index['unique'] ?? false];
+    }
+
+    /**
+     * @return list<array{0: string, 1: mixed, 2: mixed}>
+     */
+    private function schemaWrites(): array
+    {
+        $writes = [];
+        foreach ($this->calls as [$method, $arguments]) {
+            $write = match ($method) {
+                'update' => [$arguments[0] ?? null, $arguments[2] ?? null],
+                'dropIndexes' => [$arguments[0] ?? null, $arguments[1] ?? null],
+                'createIndexes' => [$arguments[0] ?? null, self::createdIndexOf($arguments)],
+                default => null,
+            };
+            if ($write !== null) {
+                $writes[] = [$method, ...$write];
+            }
+        }
+
+        return $writes;
+    }
+
+    private function replyWithIndexedFieldMetadata(string $field): void
+    {
+        $relationship = Relationship::manyToOne(relatedCollection: 'authors', key: $field, twoWayKey: 'books');
+        $this->replies['find'] = static fn (): stdClass => self::batch([(object) [
+            Storage::UID => 'books',
+            'indexes' => \json_encode([
+                Index::key(key: 'by_title', attributes: ['title'])->toDocument()->getArrayCopy(),
+                Index::unique(key: 'unique_author_title', attributes: [$field, 'title'])->toDocument()->getArrayCopy(),
+            ]),
+            'attributes' => \json_encode([
+                Attribute::string(key: 'title', size: 64)->toDocument()->getArrayCopy(),
+                Attribute::relationship($field, $relationship, RelationshipSide::Parent)->toDocument()->getArrayCopy(),
+            ]),
+        ]]);
+        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => [
+            (object) ['name' => 'unique_author_title', 'buildState' => 'ready'],
+        ]]];
     }
 
     private function replyWithIndexMetadata(): void

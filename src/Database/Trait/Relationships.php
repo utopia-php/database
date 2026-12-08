@@ -154,8 +154,8 @@ trait Relationships
                 Attribute::string(key: $twoWayKey, required: true),
             ];
             $junctionIndexes = [
-                Index::key(key: '_index_'.$key, attributes: [$key]),
-                Index::key(key: '_index_'.$twoWayKey, attributes: [$twoWayKey]),
+                Index::key(key: self::RELATIONSHIP_INDEX_PREFIX.$key, attributes: [$key]),
+                Index::key(key: self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey, attributes: [$twoWayKey]),
             ];
             try {
                 $this->silent(fn () => $this->createCollection(Collection::create($junctionCollection, attributes: $junctionAttributes, indexes: $junctionIndexes)));
@@ -194,8 +194,8 @@ trait Relationships
                 $committedFailure = $error;
             }
 
-            $indexKey = '_index_'.$key;
-            $twoWayIndexKey = '_index_'.$twoWayKey;
+            $indexKey = self::RELATIONSHIP_INDEX_PREFIX.$key;
+            $twoWayIndexKey = self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey;
             $indexes = match ($relationship->type) {
                 RelationshipType::OneToOne => $relationship->twoWay
                     ? [
@@ -917,7 +917,7 @@ trait Relationships
     private function renameRelationshipIndex(string $collection, string $key, string $newKey): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
-        $indexKey = '_index_'.$key;
+        $indexKey = self::RELATIONSHIP_INDEX_PREFIX.$key;
 
         $indexes = $definition->indexes();
         $found = false;
@@ -942,7 +942,7 @@ trait Relationships
         );
         $this->withRetries(fn () => $this->purgeCachedCollection($collection));
 
-        $this->silent(fn () => $this->renameIndex($collection, $indexKey, '_index_'.$newKey));
+        $this->silent(fn () => $this->renameIndex($collection, $indexKey, self::RELATIONSHIP_INDEX_PREFIX.$newKey));
     }
 
     /**

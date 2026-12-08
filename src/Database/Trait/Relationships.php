@@ -29,6 +29,8 @@ use Utopia\Database\SetType;
 
 trait Relationships
 {
+    private const string RELATIONSHIP_INDEX_PREFIX = '_index_';
+
     /**
      * @template T
      *
@@ -442,8 +444,9 @@ trait Relationships
     /**
      * Delete the relationship stored under $key on $collection, from either of its sides, and its inverse.
      *
-     * Its keys leave every index on them: an index left on no attribute, or on the same attributes and orders as
-     * another index of its collection, is deleted, and any other is rebuilt on the attributes it has left.
+     * Its keys leave every index on them: an index left on no attribute, or on the same type, attributes and orders as
+     * another index of its collection that is not a relationship's own, is deleted, and any other is rebuilt on the
+     * attributes it has left.
      *
      * @throws AuthorizationException
      * @throws ConflictException
@@ -460,9 +463,6 @@ trait Relationships
     }
 
     /**
-     * @param  ?string  $dropping  The collection being deleted with the relationship, whose indexes on its keys are
-     *                             deleted without a rebuild
-     *
      * @throws AuthorizationException
      * @throws ConflictException
      * @throws DatabaseException
@@ -472,7 +472,7 @@ trait Relationships
      * @throws RefusedException
      * @throws StructureException
      */
-    private function dropRelationship(string $collection, string $key, ?string $dropping): void
+    private function dropRelationship(string $collection, string $key, ?string $deleting): void
     {
         if (! $this->adapterHasFeature(Feature\Relationships::class)) {
             throw new DatabaseException('Adapter does not support relationships');
@@ -493,7 +493,7 @@ trait Relationships
         $collectionAttributes = self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
-        $prunes = self::relationshipIndexPrunes($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, $dropping);
+        $prunes = self::relationshipIndexPrunes($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, $deleting);
 
         /** @var list<array{string, Index}> $deletedIndexes */
         $deletedIndexes = [];
@@ -620,7 +620,7 @@ trait Relationships
         RelationshipSide $side,
         string $key,
         string $twoWayKey,
-        ?string $dropping,
+        ?string $deleting,
     ): array {
         $sides = $collection->getId() === $relatedCollection->getId()
             ? [[$collection, [$key, $twoWayKey]]]
@@ -628,7 +628,7 @@ trait Relationships
 
         $prunes = [];
         foreach ($sides as [$definition, $keys]) {
-            \array_push($prunes, ...self::indexPrunes($definition->getId(), $definition->indexes(), $keys, $definition->getId() === $dropping));
+            \array_push($prunes, ...self::indexPrunes($definition->getId(), $definition->indexes(), $keys, $definition->getId() === $deleting));
         }
 
         $stored = [
@@ -650,7 +650,8 @@ trait Relationships
 
     /**
      * Walks the indexes in their stored order, each pruned in place, so a pruned index is deleted when it is left on
-     * no attribute or on the same attributes and orders as another index as the list then stands.
+     * no attribute or on the same type, attributes and orders as another index as the list then stands, the indexes
+     * of relationships aside.
      *
      * @param  list<Index>  $indexes
      * @param  list<string>  $keys
@@ -658,7 +659,7 @@ trait Relationships
      *
      * @throws IndexException
      */
-    private static function indexPrunes(string $collection, array $indexes, array $keys, bool $dropping): array
+    private static function indexPrunes(string $collection, array $indexes, array $keys, bool $deleting): array
     {
         $current = $indexes;
         $prunes = [];
@@ -672,7 +673,7 @@ trait Relationships
                 $pruned = self::withoutIndexedAttribute($pruned, $key);
             }
 
-            $rebuilt = $dropping ? null : ($pruned[0] ?? null);
+            $rebuilt = $deleting ? null : ($pruned[0] ?? null);
             if ($rebuilt !== null) {
                 $current[$position] = $rebuilt;
                 if (self::hasIdenticalIndex($current, $rebuilt)) {
@@ -692,7 +693,13 @@ trait Relationships
     private static function hasIdenticalIndex(array $indexes, Index $index): bool
     {
         foreach ($indexes as $other) {
-            if ($other->key !== $index->key && $other->attributes === $index->attributes && $other->orders === $index->orders) {
+            if (
+                $other->key !== $index->key
+                && ! \str_starts_with($other->key, self::RELATIONSHIP_INDEX_PREFIX)
+                && $other->type === $index->type
+                && $other->attributes === $index->attributes
+                && $other->orders === $index->orders
+            ) {
                 return true;
             }
         }
@@ -821,8 +828,8 @@ trait Relationships
         string $twoWayKey,
     ): array {
         $parent = $side === RelationshipSide::Parent;
-        $own = [$collection, '_index_'.$key, $key];
-        $other = [$relatedCollection, '_index_'.$twoWayKey, $twoWayKey];
+        $own = [$collection, self::RELATIONSHIP_INDEX_PREFIX.$key, $key];
+        $other = [$relatedCollection, self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey, $twoWayKey];
 
         [$unique, $keyed] = match ($type) {
             RelationshipType::OneToOne => [$twoWay ? ($parent ? [$own, $other] : [$other, $own]) : [$parent ? $own : $other], []],

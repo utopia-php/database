@@ -2,10 +2,12 @@
 
 10.5.0 lets key and unique indexes name relationship attributes, refuses an index on a relationship side that stores no
 value, and makes the library the only place that changes an index when a column leaves it. `deleteAttribute()`,
-`deleteRelationship()`, `deleteCollection()` and `updateRelationship()` making a two-way one-to-one one-way all shrink
-the indexes that name the removed key by the same rule, on every adapter, before any column is dropped. Each of them can
-now throw `Exception\Duplicate` from a unique index it shrinks, and is then rolled back. A caller that keeps its own
-copy of a collection's indexes, such as Appwrite, reads them again after each of those calls.
+`deleteRelationship()`, `deleteCollection()` and `updateRelationship()` making a two-way one-to-one one-way all change
+the indexes that name the removed key by the same rule, on every adapter, before any column is dropped. A unique index
+that loses an attribute is deleted, never shrunk, so none of those calls fails on values that repeat; a caller that
+relied on the engine shrinking a unique index over several attributes creates the constraint it wants again. Every
+other index is shrunk in place. A caller that keeps its own copy of a collection's indexes, such as Appwrite, reads
+them again after each of those calls.
 `IndexDefinition::isValid()` runs the relationship check itself, so a caller that validates an index first needs no
 other call. A relationship of a collection to itself now needs a `key` and `twoWayKey` that differ.
 [CHANGELOG.md](CHANGELOG.md#1050) lists every change.
@@ -72,54 +74,80 @@ if (!$validator->isValid($index)) {
 
 ## Deleting an attribute
 
-When a column leaves a collection, the library removes its key from every index of that collection that names it, before
-the column is dropped, through `deleteIndex()` and `createIndex()` on the adapter, so the engine's indexes match the
-definition on every adapter. One rule serves `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and
+When a column leaves a collection, the library changes every index of that collection that names it, before the column
+is dropped, through `deleteIndex()` and `createIndex()` on the adapter, so the engine's indexes match the definition on
+every adapter. One rule serves `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and
 `updateRelationship()` making a one-to-one one-way. The indexes of each collection are taken in their stored order:
 
-- One that names other attributes too is shrunk in place: it is deleted and created again under the same key with the
-  remaining attributes and the lengths and orders that went with them, and keeps its position in the collection's list
-  of indexes.
+- A unique index that names the departing key is deleted, whatever else it names. It is never shrunk: a unique
+  `['title', 'author']` shrunk to `['title']` once `author` goes would be a stricter constraint than the one created,
+  and would fail on titles that already repeat.
+- Any other index, a key, fulltext, spatial, trigram, object or vector one, that names other attributes too is shrunk in
+  place: it is deleted and created again under the same key with the remaining attributes and the lengths and orders
+  that went with them, and keeps its position in the collection's list of indexes.
 - One left with no attributes is deleted, under shared tables too, so its key can be used again.
-- One whose type, attributes and orders then equal those of another index of the collection is deleted as a duplicate.
-  An order that is missing or null counts as ascending, and lengths are not compared. Every other index is compared, the
-  relationships' own `_index_` indexes included, as the list stands at that point, with the indexes before it already
-  shrunk or deleted.
+- One whose attributes and orders then equal those of another index of the same type is deleted as a duplicate. An
+  order that is missing or null counts as ascending, and lengths are not compared. Every other index of that type is
+  compared, the relationships' own `_index_` indexes included, as the list stands at that point, with the indexes
+  before it already shrunk or deleted. A key index and a unique index over the same attributes are not duplicates of
+  each other, so both stay: a key `['author', 'sku']` beside a unique `['sku']` becomes a key `['sku']` once `author`
+  goes, and the unique index stays as it was.
+
+The engines disagree on a unique index over several columns when one of its columns is dropped: MariaDB refuses the
+drop with error 1072, MySQL shrinks the index and fails on values that then repeat, PostgreSQL drops the whole index,
+and SQLite refuses to drop a column that an index names. The library deletes or shrinks every index that names the
+column before the column is dropped, so the engines never meet that case, and every adapter ends with the same indexes.
+
+**Behaviour change:** a unique constraint that loses a column is removed rather than shrunk. A caller that relied on
+the engine shrinking a unique index over several columns, as MySQL did, creates the constraint it wants again after
+the call:
+
+```php
+$database->deleteAttribute('books', 'author');
+$database->createIndex('books', Index::unique('unique_title', ['title']));
+```
 
 An index attribute that is a path into a deleted object attribute, such as `profile.city` when `profile` goes, leaves
 the index with it, unless the collection declares an attribute with that key. Index attributes are matched to the
 departing key and to the declared attributes ignoring case, as `updateAttribute()` matches them, so deleting `title`
 also removes `Title` from an index, and `Profile.city` leaves with `profile`.
 
-The shrink also removes every attribute the collection does not declare from every index of each collection it
-shrinks, indexes that do not name the departing key included: the attribute's collection for `deleteAttribute()`, both
-collections for `deleteRelationship()`, every related collection for `deleteCollection()` and the child collection for
-the one-way update. On the collection being deleted, only the indexes that name a relationship key the delete removes
-are deleted, and its undeclared attributes are not looked at. An internal attribute, `$id`, `$sequence`, `$collection`, `$tenant`, `$createdAt`, `$updatedAt` or `$permissions`, and a path into
-a declared object attribute stay. A profile without `Capability::DefinedAttributes`, such as MongoDB in schemaless mode,
-keeps every attribute it does not declare. Such a dangling attribute is left in an index stored before 10.5.0, such as
-one that kept the key of a relationship 10.4.1 deleted, and an index that names it is shrunk, deleted or deleted as a
-duplicate by the same rule. An index the shrink changes whose physical form the engine has already dropped, such as one
-PostgreSQL dropped with a column under 10.4.1, is created again with the attributes left instead of failing the call.
+The shrink also applies the rule to every attribute the collection does not declare, in every index of each collection
+it shrinks, indexes that do not name the departing key included: the attribute's collection for `deleteAttribute()`,
+both collections for `deleteRelationship()`, every related collection for `deleteCollection()` and the child collection
+for the one-way update. On the collection being deleted, only the indexes that name a relationship key the delete
+removes are deleted, and its undeclared attributes are not looked at. An internal attribute, `$id`, `$sequence`,
+`$collection`, `$tenant`, `$createdAt`, `$updatedAt` or `$permissions`, and a path into a declared object attribute
+stay. A profile without `Capability::DefinedAttributes`, such as MongoDB in schemaless mode, keeps every attribute it
+does not declare. Such a dangling attribute is left in an index stored before 10.5.0, such as one that kept the key of a
+relationship 10.4.1 deleted, and an index that names it is deleted, shrunk or deleted as a duplicate by the same rule.
+
+On PostgreSQL, 10.4.1 silently dropped the whole physical index when a column it named was dropped, while the
+definition kept the index with the attributes left. A later shrink of such an index, or the removal of an undeclared
+attribute from it, creates a key or fulltext index again with the attributes left, so the engine holds an index it had
+silently lost, and deletes a unique one. On MongoDB, deleting an index the engine no longer holds, code 27, is treated
+as not found, as on the other adapters, so the shrink and `deleteIndex()` remove it from the definition instead of
+failing.
 
 The list of indexes of each collection the shrink changes is written once, rather than once for each index deleted or
 created. The call then writes the definition again without the departing attributes, so `deleteAttribute()` writes its
 collection's definition twice: the shrunk indexes before the column is dropped, and the attributes after it.
 
-| Operation | Index still names other attributes | Index names nothing else | Rest equals another index |
-|---|---|---|---|
-| `deleteAttribute()` | shrunk in place | deleted | deleted as a duplicate |
-| `deleteRelationship()`, both collections | shrunk in place | deleted | deleted as a duplicate |
-| `deleteCollection()`, the collection deleted | deleted | deleted | deleted |
-| `deleteCollection()`, each related collection | shrunk in place | deleted | deleted as a duplicate |
-| `updateRelationship()` making a one-to-one one-way, the child collection | shrunk in place | deleted, `_index_` included | deleted as a duplicate |
+| Operation | Unique index | Other index still naming other attributes | Other index naming nothing else | Rest equals an index of the same type |
+|---|---|---|---|---|
+| `deleteAttribute()` | deleted | shrunk in place | deleted | deleted as a duplicate |
+| `deleteRelationship()`, both collections | deleted | shrunk in place | deleted | deleted as a duplicate |
+| `deleteCollection()`, the collection deleted | deleted | deleted | deleted | deleted |
+| `deleteCollection()`, each related collection | deleted | shrunk in place | deleted | deleted as a duplicate |
+| `updateRelationship()` making a one-to-one one-way, the child collection | deleted | shrunk in place | deleted, `_index_` included | deleted as a duplicate |
 
-A unique index whose stored values repeat once it is shrunk, such as a unique `['title', 'author']` once `author` goes,
-makes the call throw `Exception\Duplicate` or its subclass `Exception\Unique`, and so does an index the engine refuses
-as a duplicate of one it already holds under another key. The call is then rolled back: the shrunk indexes are deleted,
-the original indexes are created again in their original order, and the attribute and its column stay as they were. The
-same rollback runs when the adapter refuses the column drop, and the failure is rethrown unchanged. Remove the repeated
-values, or delete that index, and delete the attribute again.
+Since a unique index is deleted rather than shrunk, no shrink fails on the values the collection holds. A shrink can
+still fail for other reasons: the engine can refuse to create a shrunk index, as MongoDB does with code 85 for one it
+already holds under another key (the call then throws `Exception\Duplicate`), the adapter can fail, or the definition
+write can fail. The call is then rolled back: the shrunk indexes are deleted, the original indexes are created again in
+their original order, and the attribute and its column stay as they were. The same rollback runs when the adapter
+refuses the column drop, and the failure is rethrown unchanged. On SQLite, a rolled back shrink leaves every fulltext
+index of the collection intact.
 
 A definition write that fails after the column is dropped also restores the indexes, but the column comes back empty:
 it is created again without the values it held, which are lost. On MongoDB the field was already unset in every
@@ -148,10 +176,12 @@ outside a transaction on MongoDB.
 
 10.4.1 removed the key from the index definitions and left the physical index to the engine. PostgreSQL dropped the
 whole index, so a unique index stopped refusing repeats on the attributes left in its definition; MariaDB and MySQL
-shrank it in the engine; SQLite rebuilt it itself; MongoDB and Redis kept indexing the removed field. 10.4.1 also kept
-an index whose rest equalled another index, and left a path into a deleted object attribute in the index.
-`deleteAttribute()` threw `Exception\Duplicate` only on MariaDB, MySQL and SQLite, which rebuilt the index; it can now
-throw it on every adapter.
+shrank a key index in the engine, while MariaDB refused to drop a column of a unique index over several columns and
+MySQL shrank such an index, failing on values that then repeated; SQLite rebuilt the index itself; MongoDB and Redis
+kept indexing the removed field. 10.4.1 also kept an index whose rest equalled another index, and left a path into a
+deleted object attribute in the index. A unique index that loses an attribute is now deleted on every adapter, so
+`deleteAttribute()` no longer throws `Exception\Duplicate` or `Exception\Unique` because of the values the collection
+holds.
 
 ## Deleting a relationship
 
@@ -159,16 +189,16 @@ throw it on every adapter.
 in [Deleting an attribute](#deleting-an-attribute): `key` on the collection it is deleted from and `twoWayKey` on the
 related collection, or both on a relationship of a collection to itself. This runs before the columns are dropped and
 the junction collection of a many-to-many is deleted. The relationships' own `_index_` indexes are compared like any
-other. On a collection with many-to-one relationships `author` and `shelf`, deleting `shelf` deletes a key index
-`['author', 'shelf']` as a duplicate of the key index `_index_author`, while a unique `['author', 'shelf']` beside it
-becomes a unique `['author']`.
+other key index. On a collection with many-to-one relationships `author` and `shelf`, deleting `shelf` deletes a key
+index `['author', 'shelf']` as a duplicate of the key index `_index_author` and a unique `['shelf', 'sku']` outright,
+while a key `['shelf', 'sku']` becomes a key `['sku']` and stays beside a unique `['sku']`.
 
-A `Duplicate` from a shrunk index, or a failure of the junction delete or the column drop, rolls the delete back: the
-indexes of both collections are restored in their original order, and the relationship and its junction collection stay
-as they were. A definition write that fails after the columns are dropped restores the indexes too and creates the
-dropped column again, but empty: the values the relationship held are lost. A many-to-many's junction collection is
-created again from its definition, empty too, so the links it held are lost. 10.4.1 restored the junction's definition
-but not its table, so every later read or write of the relationship failed. The call then throws
+A failure of a shrink, such as an index the engine refuses to create, or of the junction delete or the column drop,
+rolls the delete back: the indexes of both collections are restored in their original order, and the relationship and
+its junction collection stay as they were. A definition write that fails after the columns are dropped restores the
+indexes too and creates the dropped column again, but empty: the values the relationship held are lost. A many-to-many's
+junction collection is created again from its definition, empty too, so the links it held are lost. 10.4.1 restored the
+junction's definition but not its table, so every later read or write of the relationship failed. The call then throws
 `Utopia\Database\Exception` with the write's failure as its previous exception. 10.4.1 kept the deleted key in those
 index definitions: on SQLite and MariaDB the column drop then failed, and on the other adapters the definitions named an
 attribute that no longer existed.
@@ -178,9 +208,10 @@ attribute that no longer existed.
 `deleteCollection()` shrinks the indexes of every collection its relationships touch before it drops anything. On the
 collection being deleted, every index that names one of its relationship keys is deleted without being created again.
 Each related collection loses the relationship's `twoWayKey` by the rule in [Deleting an
-attribute](#deleting-an-attribute), a relationship of the collection to itself both keys at once. A `Duplicate` from any
-related collection rolls back every shrink on every collection, and leaves the collection and all its relationships as
-they were; remove the repeated values and run `deleteCollection()` again.
+attribute](#deleting-an-attribute), a relationship of the collection to itself both keys at once: a unique index that
+names one is deleted, and every other index that names one is shrunk. A shrink that fails on any related collection,
+such as on an index the engine refuses to create, rolls back every shrink on every collection, and leaves the collection
+and all its relationships as they were.
 
 The relationships are then dropped one at a time, and the collection after them. A failure of the first drop rolls
 back every shrink too, and leaves everything as it was. A later failure, such as an adapter that refuses a drop or a
@@ -198,20 +229,22 @@ collection could not be deleted.
 
 Deleting the related collection of a relationship, one-way included, deletes the relationship from the collection that
 remains: its attribute goes, with its column and `_index_` index where it has them, and its key leaves that collection's
-indexes. A unique `['name', 'publisher']` on `titles` becomes a unique `['name']` when the `publishers` collection is
-deleted.
+indexes. A unique `['name', 'publisher']` on `titles` is deleted when the `publishers` collection is deleted, and a key
+`['name', 'publisher']` becomes a key `['name']`.
 
 ## Making a one-to-one one-way
 
 `updateRelationship()` with a `Relationship\Update` whose `twoWay` is `false` on a two-way one-to-one stops storing a
 value on the child side, the related collection's `twoWayKey` attribute. Every index of the child collection that names
-the child's key is then shrunk by the rule in [Deleting an attribute](#deleting-an-attribute), its `_index_` index
-included, so no stored index names an attribute that `isValid()` refuses. The shrink runs on the child's key as it was
-before the update, so with a new `key` or `twoWayKey` in the same update no index names the child's old or new key.
+the child's key then loses it by the rule in [Deleting an attribute](#deleting-an-attribute), its `_index_` index
+included: a unique index is deleted and every other index is shrunk, so no stored index names an attribute that
+`isValid()` refuses. The shrink runs on the child's key as it was before the update, so with a new `key` or `twoWayKey`
+in the same update no index names the child's old or new key.
 
-A `Duplicate` from a shrunk index rolls the whole update back: the relationship stays two-way on both collections, a
-rename in the same update is reverted, the indexes are restored in their original order, and the exception is rethrown
-unchanged, unless an index cannot be restored, as in [Deleting an attribute](#deleting-an-attribute).
+A shrink that fails, such as on an index the engine refuses to create, rolls the whole update back: the relationship
+stays two-way on both collections, a rename in the same update is reverted, the indexes are restored in their original
+order, and the exception is rethrown unchanged, unless an index cannot be restored, as in [Deleting an
+attribute](#deleting-an-attribute).
 
 The child's column stays in its table under the name it had before the update, with the values it held, which are no
 longer written. `deleteRelationship()` on the one-way relationship later drops only the parent's column, so the child's
@@ -232,8 +265,8 @@ index missing from the list was deleted, and one still in it may name fewer attr
 | `deleteCollection()` | every collection related to the one deleted |
 | `updateRelationship()` making a two-way one-to-one one-way | the collection holding the child side: the related collection, or the one named when the call names the child's key |
 
-Read them again when the call throws as well. A `Duplicate` leaves the indexes as they were, but a rollback that cannot
-restore an index, or a `deleteCollection()` that fails after its first drop, leaves them changed.
+Read them again when the call throws as well. A failure that is rolled back leaves the indexes as they were, but a
+rollback that cannot restore an index, or a `deleteCollection()` that fails after its first drop, leaves them changed.
 
 ## Renaming a relationship or attribute
 

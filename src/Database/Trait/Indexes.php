@@ -282,7 +282,7 @@ trait Indexes
 
             if ($this->validation()->get()) {
                 $validator = $this->indexValidator($attributes, [...$existing, ...$prepared]);
-                if (! $validator->isValid($index) || ! $validator->checkRelationshipIndexes($index)) {
+                if (! $validator->isValid($index)) {
                     throw new IndexException($validator->getDescription());
                 }
             }

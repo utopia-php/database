@@ -90,7 +90,7 @@ trait Collections
         if ($this->validation()->get()) {
             $validator = new IndexDefinition($attributes, [], $this->profile());
             foreach ($indexes as $index) {
-                if (! $validator->isValid($index) || ! $validator->checkRelationshipIndexes($index)) {
+                if (! $validator->isValid($index)) {
                     throw new IndexException($validator->getDescription());
                 }
             }

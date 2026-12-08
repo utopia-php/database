@@ -965,17 +965,11 @@ final class RelationshipSchemaTest extends TestCase
     }
 
     /**
-     * @return array<string, array<string, mixed>>
+     * @return list<array<string, mixed>>
      */
     private function indexDefinitions(Database $database, string $collection): array
     {
-        $definitions = [];
-        foreach ($database->getCollection($collection)->indexes() as $index) {
-            $definitions[$index->key] = $index->toDocument()->getArrayCopy();
-        }
-        \ksort($definitions);
-
-        return $definitions;
+        return \array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $database->getCollection($collection)->indexes());
     }
 
     /**

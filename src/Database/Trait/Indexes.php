@@ -381,6 +381,34 @@ trait Indexes
     }
 
     /**
+     * @param  list<string>  $keys
+     *
+     * @throws DatabaseException
+     */
+    private function orderIndexes(string $collection, array $keys): void
+    {
+        $definition = $this->silent(fn () => $this->getCollection($collection));
+        $indexes = $definition->indexes();
+        $positions = \array_flip($keys);
+
+        $ordered = $indexes;
+        \usort($ordered, static fn (Index $left, Index $right): int => ($positions[$left->key] ?? \PHP_INT_MAX) <=> ($positions[$right->key] ?? \PHP_INT_MAX));
+        if ($ordered === $indexes) {
+            return;
+        }
+
+        $this->writeIndexList($definition, $ordered);
+        $this->updateMetadata(
+            collection: $definition,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "index order of '{$definition->getId()}'"
+        );
+
+        $this->purgeCommittedCollection($definition->getId());
+    }
+
+    /**
      * @param  list<Index>  $indexes
      */
     private function writeIndexList(Collection $definition, array $indexes): void

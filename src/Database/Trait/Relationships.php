@@ -446,7 +446,7 @@ trait Relationships
      *
      * Its keys leave every index on them: an index left on no attribute, or on the same type, attributes and orders as
      * another index of its collection that is not a relationship's own, is deleted, and any other is rebuilt on the
-     * attributes it has left.
+     * attributes it has left in its place in the index order.
      *
      * @throws AuthorizationException
      * @throws ConflictException
@@ -494,6 +494,10 @@ trait Relationships
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
         $prunes = self::relationshipIndexPrunes($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, $deleting);
+        $order = [
+            $collection->getId() => self::indexKeys($collection->indexes()),
+            $relatedCollection->getId() => self::indexKeys($relatedCollection->indexes()),
+        ];
 
         /** @var list<array{string, Index}> $deletedIndexes */
         $deletedIndexes = [];
@@ -502,7 +506,7 @@ trait Relationships
         $deletedJunction = null;
 
         try {
-            $this->silent(function () use ($collection, $relatedCollection, $relationship, $side, $prunes, &$deletedIndexes, &$rebuiltIndexes, &$deletedJunction) {
+            $this->silent(function () use ($collection, $relatedCollection, $relationship, $side, $prunes, $order, &$deletedIndexes, &$rebuiltIndexes, &$deletedJunction) {
                 foreach ($prunes as [$indexCollection, $index, $rebuilt]) {
                     $this->deleteIndex($indexCollection, $index->key);
                     $deletedIndexes[] = [$indexCollection, $index];
@@ -511,6 +515,10 @@ trait Relationships
                         $this->skipValidation(fn () => $this->createIndex($indexCollection, $rebuilt));
                         $rebuiltIndexes[] = [$indexCollection, $rebuilt->key];
                     }
+                }
+
+                foreach (\array_unique(\array_column($rebuiltIndexes, 0)) as $indexCollection) {
+                    $this->orderIndexes($indexCollection, $order[$indexCollection] ?? []);
                 }
 
                 if ($relationship->type === RelationshipType::ManyToMany) {
@@ -522,7 +530,7 @@ trait Relationships
                 }
             });
         } catch (Throwable $error) {
-            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $deletedJunction));
+            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction));
 
             throw $error;
         }
@@ -535,7 +543,7 @@ trait Relationships
         try {
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
-            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $deletedJunction));
+            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction));
 
             throw $error;
         }
@@ -561,7 +569,7 @@ trait Relationships
                     : fn () => $adapter->createRelationship($relatedCollection->getId(), $relationship->inverse($collection->getId()));
             }
 
-            self::bestEffort([...$rollbacks, ...$this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $deletedJunction)]);
+            self::bestEffort([...$rollbacks, ...$this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction)]);
 
             throw new DatabaseException(
                 "Failed to persist metadata after retries for relationship deletion '{$key}': ".$error->getMessage(),
@@ -580,14 +588,15 @@ trait Relationships
 
     /**
      * The steps that put back what deleteRelationship() changed before dropping the relationship: the indexes it
-     * rebuilt are deleted before the ones it deleted are created again under their keys, then the definition of its
-     * junction collection is put back.
+     * rebuilt are deleted before the ones it deleted are created again under their keys and put back in their $order,
+     * then the definition of its junction collection is put back.
      *
      * @param  list<array{string, Index}>  $deletedIndexes
      * @param  list<array{string, string}>  $rebuiltIndexes
+     * @param  array<string, list<string>>  $order
      * @return list<callable(): mixed>
      */
-    private function relationshipDefinitionRestores(array $deletedIndexes, array $rebuiltIndexes, ?Document $deletedJunction): array
+    private function relationshipDefinitionRestores(array $deletedIndexes, array $rebuiltIndexes, array $order, ?Document $deletedJunction): array
     {
         $restores = [];
         foreach ($rebuiltIndexes as [$indexCollection, $indexKey]) {
@@ -596,6 +605,10 @@ trait Relationships
 
         foreach ($deletedIndexes as [$indexCollection, $index]) {
             $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($indexCollection, $index)));
+        }
+
+        foreach (\array_unique(\array_column($deletedIndexes, 0)) as $indexCollection) {
+            $restores[] = fn () => $this->silent(fn () => $this->orderIndexes($indexCollection, $order[$indexCollection] ?? []));
         }
 
         if ($deletedJunction !== null && ! $deletedJunction->isEmpty()) {
@@ -705,6 +718,15 @@ trait Relationships
         }
 
         return false;
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     * @return list<string>
+     */
+    private static function indexKeys(array $indexes): array
+    {
+        return \array_map(static fn (Index $index): string => $index->key, $indexes);
     }
 
     /**

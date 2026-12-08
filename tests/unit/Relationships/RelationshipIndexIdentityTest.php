@@ -24,6 +24,7 @@ use Utopia\Database\Relationship;
 use Utopia\Database\Role;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Validator\Authorization;
+use Utopia\Query\OrderDirection;
 use Utopia\Query\Schema\IndexType;
 
 final class RelationshipIndexIdentityTest extends TestCase
@@ -114,6 +115,62 @@ final class RelationshipIndexIdentityTest extends TestCase
         $this->assertNotNull($rebuilt, 'a key index is not identical to a fulltext index on the same attributes');
         $this->assertSame(IndexType::Key, $rebuilt->type);
         $this->assertSame(['title'], $rebuilt->attributes);
+        $this->assertSame(['search', 'title_author'], $this->indexKeys($database, 'books'));
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testARebuiltIndexKeepsItsPosition(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
+        $database->createIndex('books', Index::key(key: 'by_title', attributes: ['title']));
+        $database->createIndex('books', Index::key(key: 'year_author', attributes: ['year', 'author'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex('books', Index::key(key: 'author_title', attributes: ['author', 'title'], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+        $database->createIndex('books', Index::key(key: 'by_year', attributes: ['year'], orders: [OrderDirection::Asc]));
+        $database->createIndex('authors', Index::key(key: 'book_name', attributes: ['book', 'name']));
+        $database->createIndex('authors', Index::key(key: 'by_name_desc', attributes: ['name'], orders: [OrderDirection::Desc]));
+        $this->assertSame(['_index_author', 'by_title', 'year_author', 'by_author', 'author_title', 'by_year'], $this->indexKeys($database, 'books'));
+
+        $database->deleteRelationship('books', 'author');
+
+        $this->assertSame(['by_title', 'year_author', 'author_title', 'by_year'], $this->indexKeys($database, 'books'), 'each rebuilt index stays where it was');
+        $this->assertSame(['book_name', 'by_name_desc'], $this->indexKeys($database, 'authors'), 'a rebuilt index on the related collection stays where it was');
+        $rebuilt = $this->index($database, 'books', 'author_title');
+        $this->assertNotNull($rebuilt);
+        $this->assertSame(['title'], $rebuilt->attributes);
+        $this->assertSame([OrderDirection::Desc], $rebuilt->orders);
+        $this->assertSame(['name'], $this->index($database, 'authors', 'book_name')?->attributes);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testAFailedRebuildRestoresTheIndexesInTheirOrder(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
+        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author']));
+        $database->createIndex('books', Index::key(key: 'by_year', attributes: ['year']));
+        $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada']));
+        $database->createDocument('authors', new Document([Document::ID => 'grace', 'name' => 'Grace']));
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Notes', 'author' => 'grace']));
+        $indexes = $this->indexDefinitions($database, 'books');
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a pruned unique index the data violates must fail the delete');
+        } catch (Throwable $error) {
+            $this->assertInstanceOf(DuplicateException::class, $error, 'the violation is reported as a duplicate, got '.$error::class.': '.$error->getMessage());
+        }
+
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was, in its place');
     }
 
     private function assertDuplicateRefused(Closure $create): void
@@ -151,6 +208,22 @@ final class RelationshipIndexIdentityTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function indexKeys(Database $database, string $collection): array
+    {
+        return \array_map(static fn (Index $index): string => $index->key, $database->getCollection($collection)->indexes());
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function indexDefinitions(Database $database, string $collection): array
+    {
+        return \array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $database->getCollection($collection)->indexes());
     }
 
     /**

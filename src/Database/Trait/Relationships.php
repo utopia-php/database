@@ -111,10 +111,19 @@ trait Relationships
 
         $collectionId = $collection->getId();
         $relatedCollectionId = $relatedCollection->getId();
+        $self = $collectionId === $relatedCollectionId;
+        if ($self) {
+            $relatedCollection = $collection;
+        }
+
         $key = $relationship->key ?: $adapter->filter($relatedCollectionId);
         $twoWayKey = $relationship->twoWayKey ?: $adapter->filter($collectionId);
         $relationship = $relationship->apply(new RelationshipUpdate(key: $key, twoWayKey: $twoWayKey));
         $type = $relationship->type;
+
+        if ($self && \strtolower($key) === \strtolower($twoWayKey)) {
+            throw new DuplicateException('Related attribute already exists');
+        }
 
         foreach ($collection->attributes() as $attribute) {
             if (\strtolower($attribute->key) === \strtolower($key)) {
@@ -135,7 +144,7 @@ trait Relationships
         $child = Attribute::relationship($twoWayKey, $relationship->inverse($collectionId), RelationshipSide::Child);
 
         $this->checkAttribute($collectionId, $parent);
-        $this->checkAttribute($relatedCollectionId, $child);
+        $this->checkAttribute($relatedCollectionId, $child, $self ? [$parent] : []);
 
         $junctionCollection = null;
         if ($type === RelationshipType::ManyToMany) {
@@ -168,10 +177,7 @@ trait Relationships
             $committedFailure = null;
             try {
                 $this->withRetries(function () use ($collection, $relatedCollection) {
-                    $this->withTransaction(function () use ($collection, $relatedCollection) {
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
-                    });
+                    $this->withTransaction(fn () => $this->updateRelatedCollections($collection, $relatedCollection));
                 });
             } catch (Throwable $error) {
                 if (! $this->mayHaveCommitted($error)) {
@@ -229,10 +235,8 @@ trait Relationships
                 try {
                     $this->withTransaction(function () use ($collection, $relatedCollection, $key, $twoWayKey) {
                         $this->forgetAttribute($collection, $key);
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-
                         $this->forgetAttribute($relatedCollection, $twoWayKey);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+                        $this->updateRelatedCollections($collection, $relatedCollection);
                     });
                 } catch (Throwable $cleanupError) {
                     $definitionsRemoved = $this->failedAfterCommit($cleanupError);
@@ -316,6 +320,10 @@ trait Relationships
         $updated = $current->apply($update);
         $newKey = $update->key ?? $key;
         $newTwoWayKey = $update->twoWayKey ?? $oldTwoWayKey;
+        if ($collectionId === $relatedCollectionId && \strtolower($newKey) === \strtolower($newTwoWayKey)) {
+            throw new DuplicateException('Related attribute already exists');
+        }
+
         $altering = $newKey !== $key || $newTwoWayKey !== $oldTwoWayKey;
         $renamed = $updated->apply(new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey));
         $junction = $current->type === RelationshipType::ManyToMany
@@ -490,7 +498,9 @@ trait Relationships
         $relatedCollection = $this->silent(fn () => $this->getCollection($relationship->relatedCollection));
         $twoWayKey = $relationship->twoWayKey ?? '';
 
-        $collectionAttributes = self::attributeDocuments($collection->attributes(), $key);
+        $collectionAttributes = $collection->getId() === $relatedCollection->getId()
+            ? self::attributeDocuments($collection->attributes(), $key, $twoWayKey)
+            : self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
         $prunes = self::relationshipIndexPrunes($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, $deleting);
@@ -550,12 +560,7 @@ trait Relationships
 
         try {
             $this->withRetries(function () use ($collection, $relatedCollection) {
-                $this->silent(function () use ($collection, $relatedCollection) {
-                    $this->withTransaction(function () use ($collection, $relatedCollection) {
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
-                    });
-                });
+                $this->silent(fn () => $this->withTransaction(fn () => $this->updateRelatedCollections($collection, $relatedCollection)));
             });
         } catch (Throwable $error) {
             if ($this->mayHaveCommitted($error)) {
@@ -1005,18 +1010,18 @@ trait Relationships
     }
 
     /**
-     * The stored form of $attributes, the first one under $without left out.
+     * The stored form of $attributes, the first one under each key in $without left out.
      *
      * @param  list<Attribute>  $attributes
      * @return list<Document>
      */
-    private static function attributeDocuments(array $attributes, string $without): array
+    private static function attributeDocuments(array $attributes, string ...$without): array
     {
         $documents = [];
-        $removed = false;
         foreach ($attributes as $attribute) {
-            if (! $removed && $attribute->key === $without) {
-                $removed = true;
+            $position = \array_search($attribute->key, $without, true);
+            if ($position !== false) {
+                unset($without[$position]);
 
                 continue;
             }
@@ -1024,6 +1029,17 @@ trait Relationships
         }
 
         return $documents;
+    }
+
+    /**
+     * A collection related to itself is written once, so $collection must then hold the changes of both sides.
+     */
+    private function updateRelatedCollections(Collection $collection, Collection $relatedCollection): void
+    {
+        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
+        if ($relatedCollection->getId() !== $collection->getId()) {
+            $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+        }
     }
 
     /**

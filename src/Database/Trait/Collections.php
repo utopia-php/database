@@ -315,9 +315,16 @@ trait Collections
     {
         $definition = $this->silent(fn () => $this->getOwnCollection($collection));
 
+        $dropped = [];
         foreach ($definition->attributes() as $attribute) {
-            if ($attribute->type === ColumnType::Relationship) {
-                $this->dropRelationship($collection, $attribute->key, $definition->getId());
+            $relationship = $attribute->relationship;
+            if ($attribute->type !== ColumnType::Relationship || $relationship === null || \in_array($attribute->key, $dropped, true)) {
+                continue;
+            }
+
+            $this->dropRelationship($collection, $attribute->key, $definition->getId());
+            if ($relationship->relatedCollection === $definition->getId()) {
+                $dropped[] = $relationship->twoWayKey;
             }
         }
 

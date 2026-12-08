@@ -465,6 +465,28 @@ final class RedisAdapterPathsTest extends TestCase
         }
     }
 
+    public function testARenamedObjectAttributeKeepsTheUniqueIndexOnItsPath(): void
+    {
+        $database = $this->database();
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::NOTES,
+            attributes: [Attribute::object(key: 'meta')],
+            indexes: [Index::unique(key: 'unique_colour', attributes: ['meta.colour'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+        $database->createDocument(self::NOTES, new Document([Document::ID => 'first', 'meta' => ['colour' => 'red']]));
+
+        $database->renameAttribute(self::NOTES, 'meta', 'details');
+
+        try {
+            $database->createDocument(self::NOTES, new Document([Document::ID => 'second', 'details' => ['colour' => 'red']]));
+            $this->fail('A duplicate on a path of the renamed object must still be refused by its unique index');
+        } catch (DuplicateException $exception) {
+            $this->assertInstanceOf(UniqueException::class, $exception);
+        }
+    }
+
     public function testARenamedRelationshipKeyKeepsItsCompositeUniqueIndex(): void
     {
         $database = $this->petsDatabase(RelationshipType::ManyToOne, key: 'owner', twoWayKey: 'pets', from: 'pets', to: 'owners');

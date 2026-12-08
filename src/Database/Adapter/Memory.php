@@ -990,11 +990,11 @@ class Memory extends Adapter implements Feature\Relationships
             if (! isset($this->data[$key])) {
                 return;
             }
-            $this->renameIndexedField($key, $touchedIndexes, $newKey, $oldKey);
             if ($hadAttribute) {
                 $this->data[$key]['attributes'][$oldKey] = $this->data[$key]['attributes'][$newKey];
                 unset($this->data[$key]['attributes'][$newKey]);
             }
+            $this->renameIndexedField($key, $touchedIndexes, $newKey, $oldKey);
             foreach ($touched as $storageKey) {
                 if (! isset($this->data[$key]['documents'][$storageKey])) {
                     continue;
@@ -1008,11 +1008,14 @@ class Memory extends Adapter implements Feature\Relationships
     }
 
     /**
+     * Called once the attribute record is stored under $to, whose type decides whether paths under $from follow it.
+     *
      * @param  array<string>  $indexIds
      * @return list<string>
      */
     private function renameIndexedField(string $key, array $indexIds, string $from, string $to): array
     {
+        $object = ($this->data[$key]['attributes'][$to]['type'] ?? null) === ColumnType::Object->value;
         $touched = [];
         foreach ($indexIds as $indexId) {
             $attributes = $this->data[$key]['indexes'][$indexId]['attributes'] ?? null;
@@ -1021,8 +1024,12 @@ class Memory extends Adapter implements Feature\Relationships
             }
             $changed = false;
             foreach ($attributes as $position => $attribute) {
-                if (\is_string($attribute) && $this->filter($attribute) === $from) {
-                    $attributes[$position] = $to;
+                if (! \is_string($attribute)) {
+                    continue;
+                }
+                $renamed = $this->renamedIndexAttribute($key, $attribute, $from, $to, $object);
+                if ($renamed !== null) {
+                    $attributes[$position] = $renamed;
                     $changed = true;
                 }
             }
@@ -1033,6 +1040,21 @@ class Memory extends Adapter implements Feature\Relationships
         }
 
         return $touched;
+    }
+
+    private function renamedIndexAttribute(string $key, string $attribute, string $from, string $to, bool $object): ?string
+    {
+        if ($this->filter($attribute) === $from) {
+            return $to;
+        }
+
+        if (! $object || ! \str_contains($attribute, '.') || isset($this->data[$key]['attributes'][$this->filter($attribute)])) {
+            return null;
+        }
+
+        [$head, $path] = \explode('.', $attribute, 2);
+
+        return $this->filter($head) === $from ? $to.'.'.$path : null;
     }
 
     protected function dropDocumentField(string $collection, string $field): void

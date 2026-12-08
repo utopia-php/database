@@ -587,15 +587,20 @@ class Redis extends Adapter implements
         $this->transaction(function (RedisClient $client) use ($metaKey, $old, $new): void {
             $attributes = $this->readAttributesField($client, $metaKey);
             $touched = false;
+            $object = false;
+            $keys = [];
             foreach ($attributes as $i => $attribute) {
-                $existingId = $this->recordIdentifier($attribute);
-                if ($this->filter($existingId) !== $old) {
+                $existingId = $this->filter($this->recordIdentifier($attribute));
+                if ($existingId !== $old) {
+                    $keys[$existingId] = true;
                     continue;
                 }
                 $attribute[Document::ID] = $new;
                 $attribute['key'] = $new;
                 $attributes[$i] = $attribute;
                 $touched = true;
+                $keys[$new] = true;
+                $object = $object || ($attribute['type'] ?? null) === ColumnType::Object->value;
             }
             if ($touched) {
                 $client->hSet($metaKey, 'attrs', \json_encode($attributes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
@@ -609,8 +614,20 @@ class Redis extends Adapter implements
                     continue;
                 }
                 foreach ($indexAttributes as $offset => $indexAttribute) {
-                    if (\is_string($indexAttribute) && $this->filter($indexAttribute) === $old) {
+                    if (! \is_string($indexAttribute)) {
+                        continue;
+                    }
+                    if ($this->filter($indexAttribute) === $old) {
                         $indexAttributes[$offset] = $new;
+                        $renamed = true;
+                        continue;
+                    }
+                    if (! $object || ! \str_contains($indexAttribute, '.') || isset($keys[$this->filter($indexAttribute)])) {
+                        continue;
+                    }
+                    [$head, $path] = \explode('.', $indexAttribute, 2);
+                    if ($this->filter($head) === $old) {
+                        $indexAttributes[$offset] = $new.'.'.$path;
                         $renamed = true;
                     }
                 }

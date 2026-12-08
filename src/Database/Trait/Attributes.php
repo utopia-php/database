@@ -227,8 +227,8 @@ trait Attributes
             || ($updated->isSpatial() && ! $this->adapter->supports(Capability::IndexSpatialNull));
 
         $originalIndexes = $definition->indexes();
+        $indexes = $renaming ? self::renameIndexedAttribute($originalIndexes, $key, $newKey, $attributes) : $originalIndexes;
         $attributes = self::replacing($attributes, $key, $updated);
-        $indexes = $renaming ? self::renameIndexedAttribute($originalIndexes, $key, $newKey) : $originalIndexes;
 
         $this->writeAttributes($definition, $attributes);
         if ($renaming) {
@@ -450,6 +450,7 @@ trait Attributes
         }
 
         $renamed = $attributes[$position]->apply(new Update(key: $new));
+        $indexes = self::renameIndexedAttribute($indexes, $old, $new, $attributes);
         $attributes = self::replacing($attributes, $old, $renamed);
 
         try {
@@ -465,7 +466,7 @@ trait Attributes
         }
 
         $this->writeAttributes($definition, $attributes);
-        $this->writeIndexes($definition, self::renameIndexedAttribute($indexes, $old, $new));
+        $this->writeIndexes($definition, $indexes);
 
         $this->updateMetadata(
             collection: $definition,
@@ -886,20 +887,30 @@ trait Attributes
 
     /**
      * @param  list<Index>  $indexes
+     * @param  list<Attribute>  $attributes
      * @return list<Index>
      *
      * @throws IndexException
      */
-    private static function renameIndexedAttribute(array $indexes, string $old, string $new): array
+    private static function renameIndexedAttribute(array $indexes, string $old, string $new, array $attributes = []): array
     {
+        $keys = [];
+        $object = false;
+        foreach ($attributes as $attribute) {
+            $keys[$attribute->key] = true;
+            $object = $object || ($attribute->key === $old && $attribute->type === ColumnType::Object);
+        }
+
+        $rename = static fn (string $indexed): string => match (true) {
+            $indexed === $old => $new,
+            $object && \str_starts_with($indexed, $old.'.') && ! isset($keys[$indexed]) => $new.\substr($indexed, \strlen($old)),
+            default => $indexed,
+        };
+
         $renamed = [];
         foreach ($indexes as $index) {
-            $renamed[] = \in_array($old, $index->attributes, true)
-                ? $index->withAttributes(\array_map(
-                    static fn (string $attribute): string => $attribute === $old ? $new : $attribute,
-                    $index->attributes,
-                ))
-                : $index;
+            $indexed = \array_map($rename, $index->attributes);
+            $renamed[] = $indexed === $index->attributes ? $index : $index->withAttributes($indexed);
         }
 
         return $renamed;

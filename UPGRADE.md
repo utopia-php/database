@@ -91,7 +91,9 @@ every adapter. One rule serves `deleteAttribute()`, `deleteRelationship()`, `del
   compared, the relationships' own `_index_` indexes included, as the list stands at that point, with the indexes
   before it already shrunk or deleted. A key index and a unique index over the same attributes are not duplicates of
   each other, so both stay: a key `['author', 'sku']` beside a unique `['sku']` becomes a key `['sku']` once `author`
-  goes, and the unique index stays as it was.
+  goes, and the unique index stays as it was. On MongoDB the two get different partial filters, a key index requiring
+  only its first field to exist and a unique index requiring every field to exist with its stored type; if the engine
+  refuses the shrunk key index beside the unique one, the call is rolled back as described below.
 
 The engines disagree on a unique index over several columns when one of its columns is dropped: MariaDB refuses the
 drop with error 1072, MySQL shrinks the index and fails on values that then repeat, PostgreSQL drops the whole index,

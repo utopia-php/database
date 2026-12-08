@@ -232,7 +232,7 @@ trait Attributes
 
         $this->writeAttributes($definition, $attributes);
         if ($renaming) {
-            $this->writeIndexes($definition, $indexes);
+            $this->writeIndexList($definition, $indexes);
         }
 
         if (
@@ -381,7 +381,7 @@ trait Attributes
 
         unset($attributes[$position]);
         $this->writeAttributes($definition, \array_values($attributes));
-        $this->writeIndexes($definition, self::withoutIndexedAttribute($indexes, $key));
+        $this->writeIndexList($definition, self::withoutIndexedAttribute($indexes, $key));
 
         $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
 
@@ -466,7 +466,7 @@ trait Attributes
         }
 
         $this->writeAttributes($definition, $attributes);
-        $this->writeIndexes($definition, $indexes);
+        $this->writeIndexList($definition, $indexes);
 
         $this->updateMetadata(
             collection: $definition,
@@ -963,17 +963,6 @@ trait Attributes
         $definition->setAttribute(
             self::COLLECTION_ATTRIBUTES,
             \array_map(static fn (Attribute $attribute): Document => $attribute->toDocument(), $attributes),
-        );
-    }
-
-    /**
-     * @param  list<Index>  $indexes
-     */
-    private function writeIndexes(Collection $definition, array $indexes): void
-    {
-        $definition->setAttribute(
-            self::COLLECTION_INDEXES,
-            \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes),
         );
     }
 

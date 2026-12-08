@@ -453,8 +453,8 @@ trait Relationships
      * Delete the relationship stored under $key on $collection, from either of its sides, and its inverse.
      *
      * Its keys leave every index on them: an index left on no attribute, or on the same type, attributes and orders as
-     * another index of its collection that is not a relationship's own, is deleted, and any other is rebuilt on the
-     * attributes it has left in its place in the index order.
+     * another index of its collection, is deleted, and any other is rebuilt on the attributes it has left in its place
+     * in the index order.
      *
      * @throws AuthorizationException
      * @throws ConflictException
@@ -467,7 +467,7 @@ trait Relationships
      */
     public function deleteRelationship(string $collection, string $key): void
     {
-        $this->dropRelationship($collection, $key, null);
+        $this->dropRelationship($collection, $key);
     }
 
     /**
@@ -480,7 +480,7 @@ trait Relationships
      * @throws RefusedException
      * @throws StructureException
      */
-    private function dropRelationship(string $collection, string $key, ?string $deleting): void
+    private function dropRelationship(string $collection, string $key, ?string $deleting = null): void
     {
         if (! $this->adapterHasFeature(Feature\Relationships::class)) {
             throw new DatabaseException('Adapter does not support relationships');
@@ -497,52 +497,34 @@ trait Relationships
 
         $relatedCollection = $this->silent(fn () => $this->getCollection($relationship->relatedCollection));
         $twoWayKey = $relationship->twoWayKey ?? '';
+        $self = $collection->getId() === $relatedCollection->getId();
 
-        $collectionAttributes = $collection->getId() === $relatedCollection->getId()
+        $collectionAttributes = $self
             ? self::attributeDocuments($collection->attributes(), $key, $twoWayKey)
             : self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
-        $prunes = self::relationshipIndexPrunes($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, $deleting);
-        $order = [
-            $collection->getId() => self::indexKeys($collection->indexes()),
-            $relatedCollection->getId() => self::indexKeys($relatedCollection->indexes()),
-        ];
+        $removals = $self
+            ? [$collection->getId() => [$key, $twoWayKey]]
+            : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
 
-        /** @var list<array{string, Index}> $deletedIndexes */
-        $deletedIndexes = [];
-        /** @var list<array{string, string}> $rebuiltIndexes */
-        $rebuiltIndexes = [];
-        $deletedJunction = null;
+        $restores = $this->shrinkIndexes($this->indexChanges($removals, $deleting));
 
-        try {
-            $this->silent(function () use ($collection, $relatedCollection, $relationship, $side, $prunes, $order, &$deletedIndexes, &$rebuiltIndexes, &$deletedJunction) {
-                foreach ($prunes as [$indexCollection, $index, $rebuilt]) {
-                    $this->deleteIndex($indexCollection, $index->key);
-                    $deletedIndexes[] = [$indexCollection, $index];
+        if ($relationship->type === RelationshipType::ManyToMany) {
+            $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
-                    if ($rebuilt !== null) {
-                        $this->skipValidation(fn () => $this->createIndex($indexCollection, $rebuilt));
-                        $rebuiltIndexes[] = [$indexCollection, $rebuilt->key];
-                    }
-                }
+            try {
+                $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
+                $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
+            } catch (Throwable $error) {
+                self::bestEffort($restores);
 
-                foreach (\array_unique(\array_column($rebuiltIndexes, 0)) as $indexCollection) {
-                    $this->orderIndexes($indexCollection, $order[$indexCollection] ?? []);
-                }
+                throw $error;
+            }
 
-                if ($relationship->type === RelationshipType::ManyToMany) {
-                    $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
-
-                    $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
-                    $this->deleteDocument(self::METADATA, $junction);
-                    $deletedJunction = $junctionDocument;
-                }
-            });
-        } catch (Throwable $error) {
-            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction));
-
-            throw $error;
+            if (! $junctionDocument->isEmpty()) {
+                $restores[] = fn () => $this->silent(fn () => $this->createDocument(self::METADATA, $junctionDocument));
+            }
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
@@ -553,7 +535,7 @@ trait Relationships
         try {
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
-            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction));
+            self::bestEffort($restores);
 
             throw $error;
         }
@@ -574,7 +556,7 @@ trait Relationships
                     : fn () => $adapter->createRelationship($relatedCollection->getId(), $relationship->inverse($collection->getId()));
             }
 
-            self::bestEffort([...$rollbacks, ...$this->relationshipDefinitionRestores($deletedIndexes, $rebuiltIndexes, $order, $deletedJunction)]);
+            self::bestEffort([...$rollbacks, ...$restores]);
 
             throw new DatabaseException(
                 "Failed to persist metadata after retries for relationship deletion '{$key}': ".$error->getMessage(),
@@ -589,163 +571,6 @@ trait Relationships
         if ($listeners !== []) {
             $this->dispatch(new Event\Attribute\Deleted($collection->getId(), $attribute), $listeners);
         }
-    }
-
-    /**
-     * The steps that put back what deleteRelationship() changed before dropping the relationship: the indexes it
-     * rebuilt are deleted before the ones it deleted are created again under their keys and put back in their $order,
-     * then the definition of its junction collection is put back.
-     *
-     * @param  list<array{string, Index}>  $deletedIndexes
-     * @param  list<array{string, string}>  $rebuiltIndexes
-     * @param  array<string, list<string>>  $order
-     * @return list<callable(): mixed>
-     */
-    private function relationshipDefinitionRestores(array $deletedIndexes, array $rebuiltIndexes, array $order, ?Document $deletedJunction): array
-    {
-        $restores = [];
-        foreach ($rebuiltIndexes as [$indexCollection, $indexKey]) {
-            $restores[] = fn () => $this->silent(fn () => $this->deleteIndex($indexCollection, $indexKey));
-        }
-
-        foreach ($deletedIndexes as [$indexCollection, $index]) {
-            $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($indexCollection, $index)));
-        }
-
-        foreach (\array_unique(\array_column($deletedIndexes, 0)) as $indexCollection) {
-            $restores[] = fn () => $this->silent(fn () => $this->orderIndexes($indexCollection, $order[$indexCollection] ?? []));
-        }
-
-        if ($deletedJunction !== null && ! $deletedJunction->isEmpty()) {
-            $restores[] = fn () => $this->silent(fn () => $this->createDocument(self::METADATA, $deletedJunction));
-        }
-
-        return $restores;
-    }
-
-    /**
-     * The indexes deleteRelationship() changes, as [collection, index, the index rebuilt without the relationship's
-     * keys or null to delete it], with the indexes createRelationship() created.
-     *
-     * @return list<array{string, Index, ?Index}>
-     *
-     * @throws IndexException
-     */
-    private static function relationshipIndexPrunes(
-        Collection $collection,
-        Collection $relatedCollection,
-        Relationship $relationship,
-        RelationshipSide $side,
-        string $key,
-        string $twoWayKey,
-        ?string $deleting,
-    ): array {
-        $sides = $collection->getId() === $relatedCollection->getId()
-            ? [[$collection, [$key, $twoWayKey]]]
-            : [[$collection, [$key]], [$relatedCollection, [$twoWayKey]]];
-
-        $prunes = [];
-        foreach ($sides as [$definition, $keys]) {
-            \array_push($prunes, ...self::indexPrunes($definition->getId(), $definition->indexes(), $keys, $definition->getId() === $deleting));
-        }
-
-        $stored = [
-            $collection->getId() => $collection->indexes(),
-            $relatedCollection->getId() => $relatedCollection->indexes(),
-        ];
-        foreach (self::relationshipIndexes($relationship->type, $side, $relationship->twoWay, $collection->getId(), $relatedCollection->getId(), $key, $twoWayKey) as [$indexCollection, $index]) {
-            if (self::prunesIndex($prunes, $indexCollection, $index->key)) {
-                continue;
-            }
-
-            $indexes = $stored[$indexCollection] ?? [];
-            $position = self::indexPosition($indexes, $index->key);
-            $prunes[] = [$indexCollection, $position === null ? $index : $indexes[$position], null];
-        }
-
-        return $prunes;
-    }
-
-    /**
-     * Walks the indexes in their stored order, each pruned in place, so a pruned index is deleted when it is left on
-     * no attribute or on the same type, attributes and orders as another index as the list then stands, the indexes
-     * of relationships aside.
-     *
-     * @param  list<Index>  $indexes
-     * @param  list<string>  $keys
-     * @return list<array{string, Index, ?Index}>
-     *
-     * @throws IndexException
-     */
-    private static function indexPrunes(string $collection, array $indexes, array $keys, bool $deleting): array
-    {
-        $current = $indexes;
-        $prunes = [];
-        foreach ($indexes as $position => $index) {
-            if (\array_intersect($keys, $index->attributes) === []) {
-                continue;
-            }
-
-            $pruned = [$index];
-            foreach ($keys as $key) {
-                $pruned = self::withoutIndexedAttribute($pruned, $key);
-            }
-
-            $rebuilt = $deleting ? null : ($pruned[0] ?? null);
-            if ($rebuilt !== null) {
-                $current[$position] = $rebuilt;
-                if (self::hasIdenticalIndex($current, $rebuilt)) {
-                    $rebuilt = null;
-                }
-            }
-
-            $prunes[] = [$collection, $index, $rebuilt];
-        }
-
-        return $prunes;
-    }
-
-    /**
-     * @param  array<int, Index>  $indexes
-     */
-    private static function hasIdenticalIndex(array $indexes, Index $index): bool
-    {
-        foreach ($indexes as $other) {
-            if (
-                $other->key !== $index->key
-                && ! \str_starts_with($other->key, self::RELATIONSHIP_INDEX_PREFIX)
-                && $other->type === $index->type
-                && $other->attributes === $index->attributes
-                && $other->orders === $index->orders
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * @param  list<Index>  $indexes
-     * @return list<string>
-     */
-    private static function indexKeys(array $indexes): array
-    {
-        return \array_map(static fn (Index $index): string => $index->key, $indexes);
-    }
-
-    /**
-     * @param  list<array{string, Index, ?Index}>  $prunes
-     */
-    private static function prunesIndex(array $prunes, string $collection, string $key): bool
-    {
-        foreach ($prunes as [$indexCollection, $index]) {
-            if ($indexCollection === $collection && $index->key === $key) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -841,42 +666,6 @@ trait Relationships
     }
 
     /**
-     * The indexes createRelationship() creates for a relationship, by the collection each is on, seen from $side.
-     *
-     * @return list<array{string, Index}>
-     */
-    private static function relationshipIndexes(
-        RelationshipType $type,
-        RelationshipSide $side,
-        bool $twoWay,
-        string $collection,
-        string $relatedCollection,
-        string $key,
-        string $twoWayKey,
-    ): array {
-        $parent = $side === RelationshipSide::Parent;
-        $own = [$collection, self::RELATIONSHIP_INDEX_PREFIX.$key, $key];
-        $other = [$relatedCollection, self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey, $twoWayKey];
-
-        [$unique, $keyed] = match ($type) {
-            RelationshipType::OneToOne => [$twoWay ? ($parent ? [$own, $other] : [$other, $own]) : [$parent ? $own : $other], []],
-            RelationshipType::OneToMany => [[], [$parent ? $other : $own]],
-            RelationshipType::ManyToOne => [[], [$parent ? $own : $other]],
-            RelationshipType::ManyToMany => [[], []],
-        };
-
-        $indexes = [];
-        foreach ($unique as [$indexCollection, $indexKey, $indexed]) {
-            $indexes[] = [$indexCollection, Index::unique(key: $indexKey, attributes: [$indexed])];
-        }
-        foreach ($keyed as [$indexCollection, $indexKey, $indexed]) {
-            $indexes[] = [$indexCollection, Index::key(key: $indexKey, attributes: [$indexed])];
-        }
-
-        return $indexes;
-    }
-
-    /**
      * The relationship indexes a rename of its keys renames, as [collection, from key, to key].
      *
      * @return list<array{string, string, string}>
@@ -933,7 +722,7 @@ trait Relationships
             throw new NotFoundException('Index not found');
         }
 
-        $this->writeIndexes($definition, $indexes);
+        $this->writeIndexList($definition, $indexes);
         $this->updateMetadata(
             collection: $definition,
             rollbackOperation: null,
@@ -971,7 +760,7 @@ trait Relationships
 
         $definition->setAttribute(self::COLLECTION_ATTRIBUTES, \array_map(static fn (Attribute $stored): Document => $stored->toDocument(), $attributes));
         if ($attribute->key !== $key) {
-            $this->writeIndexes($definition, self::renameIndexedAttribute($definition->indexes(), $key, $attribute->key));
+            $this->writeIndexList($definition, self::renameIndexedAttribute($definition->indexes(), $key, $attribute->key));
         }
         $this->updateMetadata(
             collection: $definition,

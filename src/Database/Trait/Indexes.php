@@ -21,8 +21,11 @@ use Utopia\Database\Exception\Refused as RefusedException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
+use Utopia\Database\Index\Change;
 use Utopia\Database\Schema;
 use Utopia\Database\Storage;
+use Utopia\Query\OrderDirection;
+use Utopia\Query\Schema\ColumnType;
 
 trait Indexes
 {
@@ -189,7 +192,7 @@ trait Indexes
      * @throws UniqueException
      * @throws Exception
      */
-    private function storeIndexes(string $collection, array $indexes): array
+    private function storeIndexes(string $collection, array $indexes, bool $adopt = true): array
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
         $attributes = $definition->attributes();
@@ -200,7 +203,7 @@ trait Indexes
         $created = [];
         try {
             foreach ($prepared as $index) {
-                if ($this->createIndexInSchema($definition->getId(), $index, $attributes)) {
+                if ($this->createIndexInSchema($definition->getId(), $index, $attributes, $adopt)) {
                     $created[] = $index->key;
                 }
             }
@@ -291,6 +294,8 @@ trait Indexes
     }
 
     /**
+     * An index the schema already holds is adopted as an orphan of a partial failure, unless $adopt is false.
+     *
      * @param  list<Attribute>  $attributes
      * @return bool True when this call created the index, false when the schema already held it
      *
@@ -299,9 +304,9 @@ trait Indexes
      * @throws RefusedException When the adapter does not create the index
      * @throws UniqueException When the stored documents violate a unique index
      */
-    private function createIndexInSchema(string $collection, Index $index, array $attributes): bool
+    private function createIndexInSchema(string $collection, Index $index, array $attributes, bool $adopt = true): bool
     {
-        if ($this->reconcileSchemaOnlyIndex($collection, $index)) {
+        if ($adopt && $this->reconcileSchemaOnlyIndex($collection, $index)) {
             return false;
         }
 
@@ -309,7 +314,11 @@ trait Indexes
             $created = $this->adapter->createIndex($collection, $index, self::indexAttributeTypes($index, $attributes));
         } catch (UniqueException $error) {
             throw $error;
-        } catch (DuplicateException) {
+        } catch (DuplicateException $error) {
+            if (! $adopt) {
+                throw $error;
+            }
+
             // The metadata holds no index under this key, so the schema's copy is an orphan of a
             // partial failure: it is kept and the metadata written for it.
             return false;
@@ -417,6 +426,247 @@ trait Indexes
             self::COLLECTION_INDEXES,
             \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes),
         );
+    }
+
+    /**
+     * The indexes that lose the columns of $removals, by collection id, walked in their stored order. Each is
+     * rebuilt in place without them, and deleted instead when it is left on no attribute, when it is on
+     * $deleting, or when it is left identical to another index of its collection as the list then stands.
+     * A removed object attribute also leaves every dotted path into it that is not itself an attribute.
+     *
+     * @param  array<string, list<string>>  $removals
+     * @return list<Change>
+     *
+     * @throws DatabaseException
+     * @throws IndexException
+     * @throws NotFoundException
+     */
+    private function indexChanges(array $removals, ?string $deleting = null): array
+    {
+        $changes = [];
+        foreach ($removals as $collection => $keys) {
+            $definition = $this->silent(fn () => $this->getCollection($collection));
+            $id = $definition->getId();
+
+            $declared = [];
+            $objects = [];
+            foreach ($definition->attributes() as $attribute) {
+                $declared[$attribute->key] = true;
+                if ($attribute->type === ColumnType::Object && \in_array($attribute->key, $keys, true)) {
+                    $objects[] = $attribute->key;
+                }
+            }
+
+            $indexes = $definition->indexes();
+            $current = $indexes;
+            foreach ($indexes as $position => $index) {
+                $removed = [];
+                foreach ($index->attributes as $at => $indexed) {
+                    if (self::removesIndexed($indexed, $keys, $objects, $declared)) {
+                        $removed[] = $at;
+                    }
+                }
+
+                if ($removed === []) {
+                    continue;
+                }
+
+                $pruned = self::withoutPositions($index, $removed);
+                $rebuilt = $id === $deleting || $pruned === null || self::hasIdenticalIndex($current, $pruned)
+                    ? null
+                    : $pruned;
+
+                if ($rebuilt === null) {
+                    unset($current[$position]);
+                } else {
+                    $current[$position] = $rebuilt;
+                }
+
+                $changes[] = new Change($id, $index, $rebuilt);
+            }
+        }
+
+        return $changes;
+    }
+
+    /**
+     * Applies $changes through deleteIndex() and createIndex(), each rebuilt index put back at its position.
+     * A rebuilt index is never adopted from the schema, so any duplicate the engine reports fails the call.
+     * On failure everything applied is put back before the error is rethrown.
+     *
+     * @param  list<Change>  $changes
+     * @return list<callable(): mixed> The steps that put back what was applied
+     *
+     * @throws Throwable
+     */
+    private function shrinkIndexes(array $changes): array
+    {
+        /** @var array<string, list<string>> $order */
+        $order = [];
+        /** @var list<Change> $deleted */
+        $deleted = [];
+        /** @var list<Change> $rebuilt */
+        $rebuilt = [];
+
+        try {
+            foreach ($changes as $change) {
+                $order[$change->collection] ??= self::indexKeys($this->silent(fn () => $this->getCollection($change->collection))->indexes());
+
+                $this->silent(fn () => $this->deleteIndex($change->collection, $change->index->key));
+                $deleted[] = $change;
+
+                $index = $change->rebuilt;
+                if ($index !== null) {
+                    $this->silent(fn () => $this->skipValidation(fn () => $this->storeIndexes($change->collection, [$index], adopt: false)));
+                    $rebuilt[] = $change;
+                }
+            }
+
+            foreach (self::changedCollections($rebuilt) as $collection) {
+                $this->silent(fn () => $this->orderIndexes($collection, $order[$collection] ?? []));
+            }
+        } catch (Throwable $error) {
+            self::bestEffort($this->indexRestores($deleted, $rebuilt, $order));
+
+            throw $error;
+        }
+
+        return $this->indexRestores($deleted, $rebuilt, $order);
+    }
+
+    /**
+     * The steps that put back what shrinkIndexes() applied: the rebuilt indexes are deleted before the originals
+     * are created again under their keys and put back in their $order.
+     *
+     * @param  list<Change>  $deleted
+     * @param  list<Change>  $rebuilt
+     * @param  array<string, list<string>>  $order
+     * @return list<callable(): mixed>
+     */
+    private function indexRestores(array $deleted, array $rebuilt, array $order): array
+    {
+        $restores = [];
+        foreach ($rebuilt as $change) {
+            $restores[] = fn () => $this->silent(fn () => $this->deleteIndex($change->collection, $change->index->key));
+        }
+
+        foreach ($deleted as $change) {
+            $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($change->collection, $change->index)));
+        }
+
+        foreach (self::changedCollections($deleted) as $collection) {
+            $restores[] = fn () => $this->silent(fn () => $this->orderIndexes($collection, $order[$collection] ?? []));
+        }
+
+        return $restores;
+    }
+
+    /**
+     * @param  list<Change>  $changes
+     * @return list<string>
+     */
+    private static function changedCollections(array $changes): array
+    {
+        return \array_values(\array_unique(\array_map(static fn (Change $change): string => $change->collection, $changes)));
+    }
+
+    /**
+     * @param  list<string>  $keys
+     * @param  list<string>  $objects
+     * @param  array<string, true>  $declared
+     */
+    private static function removesIndexed(string $indexed, array $keys, array $objects, array $declared): bool
+    {
+        if (\in_array($indexed, $keys, true)) {
+            return true;
+        }
+
+        if (isset($declared[$indexed])) {
+            return false;
+        }
+
+        foreach ($objects as $object) {
+            if (\str_starts_with($indexed, $object.'.')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The index without the attributes at $positions, with the lengths and orders at them; null when none is left.
+     *
+     * @param  list<int>  $positions  In ascending order
+     *
+     * @throws IndexException
+     */
+    private static function withoutPositions(Index $index, array $positions): ?Index
+    {
+        $attributes = $index->attributes;
+        $lengths = $index->lengths;
+        $orders = $index->orders;
+
+        foreach (\array_reverse($positions) as $position) {
+            \array_splice($attributes, $position, 1);
+            if ($position < \count($lengths)) {
+                \array_splice($lengths, $position, 1);
+            }
+            if ($position < \count($orders)) {
+                \array_splice($orders, $position, 1);
+            }
+        }
+
+        if ($attributes === []) {
+            return null;
+        }
+
+        return $index
+            ->withAttributes($attributes)
+            ->withLengths($lengths)
+            ->withOrders($orders);
+    }
+
+    /**
+     * Whether another index has the same type, attributes and orders, a missing or null order read as ascending.
+     *
+     * @param  array<int, Index>  $indexes
+     */
+    private static function hasIdenticalIndex(array $indexes, Index $index): bool
+    {
+        $orders = self::indexOrders($index);
+        foreach ($indexes as $other) {
+            if (
+                $other->key !== $index->key
+                && $other->type === $index->type
+                && $other->attributes === $index->attributes
+                && self::indexOrders($other) === $orders
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return list<OrderDirection>
+     */
+    private static function indexOrders(Index $index): array
+    {
+        return \array_map(
+            static fn (int $position): OrderDirection => $index->orders[$position] ?? OrderDirection::Asc,
+            \array_keys($index->attributes),
+        );
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     * @return list<string>
+     */
+    private static function indexKeys(array $indexes): array
+    {
+        return \array_map(static fn (Index $index): string => $index->key, $indexes);
     }
 
     /**

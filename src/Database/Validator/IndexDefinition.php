@@ -166,6 +166,28 @@ class IndexDefinition extends Validator
     }
 
     /**
+     * Check that no index attribute is a relationship side that stores no value on this
+     * collection. Kept out of isValid() so stored definitions keep re-validating; callers
+     * accepting a new definition run it after isValid().
+     */
+    public function checkRelationshipIndexes(Index $index): bool
+    {
+        foreach ($index->attributes as $name) {
+            $attribute = $this->findAttribute($name);
+            if ($attribute === null || $attribute->relationship === null || $attribute->side === null) {
+                continue;
+            }
+            if (! $attribute->relationship->hasColumn($attribute->side)) {
+                $this->message = 'Index attribute "'.$name.'" is a relationship that stores no value on this collection';
+
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Check that the index type is supported by the current adapter.
      *
      * @param Index $index The index to validate

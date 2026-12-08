@@ -10,6 +10,7 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Index;
+use Utopia\Database\RelationshipType;
 use Utopia\Query\OrderDirection;
 use Utopia\Query\Schema\ColumnType;
 use Utopia\Query\Schema\IndexType;
@@ -116,6 +117,9 @@ class IndexDefinition extends Validator
         if (! $this->checkValidAttributes($index)) {
             return false;
         }
+        if (! $this->checkRelationshipIndexes($index)) {
+            return false;
+        }
         if (! $this->checkEmptyIndexAttributes($index)) {
             return false;
         }
@@ -165,23 +169,29 @@ class IndexDefinition extends Validator
         return true;
     }
 
-    /**
-     * Check that no index attribute is a relationship side that stores no value on this
-     * collection. Kept out of isValid() so stored definitions keep re-validating; callers
-     * accepting a new definition run it after isValid().
-     */
     public function checkRelationshipIndexes(Index $index): bool
     {
+        if (! $this->profile->supports(Capability::DefinedAttributes)) {
+            return true;
+        }
         foreach ($index->attributes as $name) {
             $attribute = $this->findAttribute($name);
-            if ($attribute === null || $attribute->relationship === null || $attribute->side === null) {
+            if ($attribute === null || $attribute->type !== ColumnType::Relationship) {
                 continue;
             }
-            if (! $attribute->relationship->hasColumn($attribute->side)) {
-                $this->message = 'Index attribute "'.$name.'" is a relationship that stores no value on this collection';
+            if ($attribute->relationship === null || $attribute->side === null) {
+                $this->message = 'Cannot index relationship "'.$attribute->key.'": its relationship definition is missing.';
 
                 return false;
             }
+            if ($attribute->relationship->hasColumn($attribute->side)) {
+                continue;
+            }
+            $this->message = $attribute->relationship->type === RelationshipType::ManyToMany
+                ? 'Cannot index relationship "'.$attribute->key.'": its value is stored in a junction collection.'
+                : 'Cannot index relationship "'.$attribute->key.'": its value is stored on the related collection.';
+
+            return false;
         }
 
         return true;

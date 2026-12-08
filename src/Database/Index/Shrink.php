@@ -5,11 +5,9 @@ namespace Utopia\Database\Index;
 use Utopia\Database\Index;
 
 /**
- * An index a removed column changes: rebuilt on the attributes it has left, or deleted when rebuilt is null.
- *
  * @internal
  */
-final readonly class Change
+final readonly class Shrink
 {
     public function __construct(
         public string $collection,

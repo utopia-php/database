@@ -21,7 +21,7 @@ use Utopia\Database\Exception\Refused as RefusedException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
-use Utopia\Database\Index\Change;
+use Utopia\Database\Index\Shrink;
 use Utopia\Database\Schema;
 use Utopia\Database\Storage;
 use Utopia\Query\OrderDirection;
@@ -294,8 +294,6 @@ trait Indexes
     }
 
     /**
-     * An index the schema already holds is adopted as an orphan of a partial failure, unless $adopt is false.
-     *
      * @param  list<Attribute>  $attributes
      * @return bool True when this call created the index, false when the schema already held it
      *
@@ -429,13 +427,8 @@ trait Indexes
     }
 
     /**
-     * The indexes that lose the columns of $removals, by collection id, walked in their stored order. Each is
-     * rebuilt in place without them, and deleted instead when it is left on no attribute, when it is on
-     * $deleting, or when it is left identical to another index of its collection as the list then stands.
-     * A removed object attribute also leaves every dotted path into it that is not itself an attribute.
-     *
      * @param  array<string, list<string>>  $removals
-     * @return list<Change>
+     * @return list<Shrink>
      *
      * @throws DatabaseException
      * @throws IndexException
@@ -443,7 +436,7 @@ trait Indexes
      */
     private function indexChanges(array $removals, ?string $deleting = null): array
     {
-        $changes = [];
+        $shrinks = [];
         foreach ($removals as $collection => $keys) {
             $definition = $this->silent(fn () => $this->getCollection($collection));
             $id = $definition->getId();
@@ -461,9 +454,9 @@ trait Indexes
             $current = $indexes;
             foreach ($indexes as $position => $index) {
                 $removed = [];
-                foreach ($index->attributes as $at => $indexed) {
-                    if (self::removesIndexed($indexed, $keys, $objects, $declared)) {
-                        $removed[] = $at;
+                foreach ($index->attributes as $offset => $indexed) {
+                    if (self::isRemoved($indexed, $keys, $objects, $declared)) {
+                        $removed[] = $offset;
                     }
                 }
 
@@ -482,43 +475,39 @@ trait Indexes
                     $current[$position] = $rebuilt;
                 }
 
-                $changes[] = new Change($id, $index, $rebuilt);
+                $shrinks[] = new Shrink($id, $index, $rebuilt);
             }
         }
 
-        return $changes;
+        return $shrinks;
     }
 
     /**
-     * Applies $changes through deleteIndex() and createIndex(), each rebuilt index put back at its position.
-     * A rebuilt index is never adopted from the schema, so any duplicate the engine reports fails the call.
-     * On failure everything applied is put back before the error is rethrown.
-     *
-     * @param  list<Change>  $changes
+     * @param  list<Shrink>  $shrinks
      * @return list<callable(): mixed> The steps that put back what was applied
      *
      * @throws Throwable
      */
-    private function shrinkIndexes(array $changes): array
+    private function shrinkIndexes(array $shrinks): array
     {
         /** @var array<string, list<string>> $order */
         $order = [];
-        /** @var list<Change> $deleted */
+        /** @var list<Shrink> $deleted */
         $deleted = [];
-        /** @var list<Change> $rebuilt */
+        /** @var list<Shrink> $rebuilt */
         $rebuilt = [];
 
         try {
-            foreach ($changes as $change) {
-                $order[$change->collection] ??= self::indexKeys($this->silent(fn () => $this->getCollection($change->collection))->indexes());
+            foreach ($shrinks as $shrink) {
+                $order[$shrink->collection] ??= self::indexKeys($this->silent(fn () => $this->getCollection($shrink->collection))->indexes());
 
-                $this->silent(fn () => $this->deleteIndex($change->collection, $change->index->key));
-                $deleted[] = $change;
+                $this->silent(fn () => $this->deleteIndex($shrink->collection, $shrink->index->key));
+                $deleted[] = $shrink;
 
-                $index = $change->rebuilt;
+                $index = $shrink->rebuilt;
                 if ($index !== null) {
-                    $this->silent(fn () => $this->skipValidation(fn () => $this->storeIndexes($change->collection, [$index], adopt: false)));
-                    $rebuilt[] = $change;
+                    $this->silent(fn () => $this->skipValidation(fn () => $this->storeIndexes($shrink->collection, [$index], adopt: false)));
+                    $rebuilt[] = $shrink;
                 }
             }
 
@@ -535,23 +524,20 @@ trait Indexes
     }
 
     /**
-     * The steps that put back what shrinkIndexes() applied: the rebuilt indexes are deleted before the originals
-     * are created again under their keys and put back in their $order.
-     *
-     * @param  list<Change>  $deleted
-     * @param  list<Change>  $rebuilt
+     * @param  list<Shrink>  $deleted
+     * @param  list<Shrink>  $rebuilt
      * @param  array<string, list<string>>  $order
      * @return list<callable(): mixed>
      */
     private function indexRestores(array $deleted, array $rebuilt, array $order): array
     {
         $restores = [];
-        foreach ($rebuilt as $change) {
-            $restores[] = fn () => $this->silent(fn () => $this->deleteIndex($change->collection, $change->index->key));
+        foreach ($rebuilt as $shrink) {
+            $restores[] = fn () => $this->silent(fn () => $this->deleteIndex($shrink->collection, $shrink->index->key));
         }
 
-        foreach ($deleted as $change) {
-            $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($change->collection, $change->index)));
+        foreach ($deleted as $shrink) {
+            $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($shrink->collection, $shrink->index)));
         }
 
         foreach (self::changedCollections($deleted) as $collection) {
@@ -562,12 +548,12 @@ trait Indexes
     }
 
     /**
-     * @param  list<Change>  $changes
+     * @param  list<Shrink>  $shrinks
      * @return list<string>
      */
-    private static function changedCollections(array $changes): array
+    private static function changedCollections(array $shrinks): array
     {
-        return \array_values(\array_unique(\array_map(static fn (Change $change): string => $change->collection, $changes)));
+        return \array_values(\array_unique(\array_map(static fn (Shrink $shrink): string => $shrink->collection, $shrinks)));
     }
 
     /**
@@ -575,7 +561,7 @@ trait Indexes
      * @param  list<string>  $objects
      * @param  array<string, true>  $declared
      */
-    private static function removesIndexed(string $indexed, array $keys, array $objects, array $declared): bool
+    private static function isRemoved(string $indexed, array $keys, array $objects, array $declared): bool
     {
         if (\in_array($indexed, $keys, true)) {
             return true;
@@ -595,8 +581,6 @@ trait Indexes
     }
 
     /**
-     * The index without the attributes at $positions, with the lengths and orders at them; null when none is left.
-     *
      * @param  list<int>  $positions  In ascending order
      *
      * @throws IndexException
@@ -628,8 +612,6 @@ trait Indexes
     }
 
     /**
-     * Whether another index has the same type, attributes and orders, a missing or null order read as ascending.
-     *
      * @param  array<int, Index>  $indexes
      */
     private static function hasIdenticalIndex(array $indexes, Index $index): bool

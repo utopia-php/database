@@ -370,6 +370,26 @@ trait Relationships
             }
         }
 
+        $reverseAdapter = fn () => $adapterUpdated && $adapter->updateRelationship(
+            $collectionId,
+            $renamed,
+            $side,
+            new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
+        );
+
+        $shrinks = [];
+        if ($current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay) {
+            try {
+                $shrinks = $this->shrinkIndexes($this->indexChanges($side === RelationshipSide::Parent
+                    ? [$relatedCollectionId => [$oldTwoWayKey]]
+                    : [$collectionId => [$key]]));
+            } catch (Throwable $error) {
+                self::bestEffort([$reverseAdapter]);
+
+                throw $error;
+            }
+        }
+
         $parentAfter = Attribute::relationship($newKey, $renamed, $side);
         $inverseAfter = Attribute::relationship($newTwoWayKey, $renamed->inverse($collectionId), $inverse->side);
 
@@ -396,16 +416,7 @@ trait Relationships
                 $this->withRetries(fn () => $this->purgeCachedCollection($junction));
             }
         } catch (Throwable $error) {
-            self::bestEffort($restores);
-
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
-                )]);
-            }
+            self::bestEffort([...$restores, $reverseAdapter, ...$shrinks]);
 
             throw $error;
         }
@@ -418,20 +429,15 @@ trait Relationships
                 $indexRenamesCompleted[] = [$indexedCollection, $to, $from];
             }
         } catch (Throwable $error) {
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $current->twoWay),
-                )]);
-            }
-
-            self::bestEffort(\array_map(
-                fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
-                \array_reverse($indexRenamesCompleted),
-            ));
-            self::bestEffort($restores);
+            self::bestEffort([
+                $reverseAdapter,
+                ...\array_map(
+                    fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
+                    \array_reverse($indexRenamesCompleted),
+                ),
+                ...$restores,
+                ...$shrinks,
+            ]);
 
             throw new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
         }

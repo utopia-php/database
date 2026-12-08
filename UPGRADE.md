@@ -1269,8 +1269,9 @@ method as a no-op, so a hook overrides only what it needs:
   deleted, and so is one whose remaining attributes and orders, in order, equal those of another index of the
   collection, counting the indexes before it as already pruned. This runs before the columns are dropped. A unique
   index whose stored values repeat once it is shrunk, such as a unique `['title', 'author']` once `author` goes, makes
-  the delete throw `Utopia\Database\Exception\Duplicate` or its subclass `Unique`, as a `deleteAttribute()` that
-  shrinks a unique index can, and leaves the indexes, the relationship and its junction collection as they were.
+  the delete throw `Utopia\Database\Exception\Duplicate` or its subclass `Unique`, as `deleteAttribute()` does on
+  SQLite when it shrinks a unique index that way, and leaves the indexes, the relationship and its junction collection
+  as they were.
   Remove the repeated values, or delete that index, and delete the relationship again. 10.4.1 and earlier kept the
   deleted key in those index definitions: on SQLite and MariaDB the column drop then failed, and on the other
   adapters the definitions named an attribute that no longer existed.

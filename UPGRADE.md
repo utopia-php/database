@@ -100,10 +100,10 @@ copy of a collection's indexes reads `getCollection()->indexes()` again after th
 
 10.4.1 removed the key from the index definitions and left the physical index to the engine. PostgreSQL dropped the
 whole index, so a unique index stopped refusing repeats on the attributes left in its definition; MariaDB and MySQL
-shrank it in the engine, or failed with error 1072; SQLite rebuilt it itself; MongoDB and Redis kept indexing the
-removed field. 10.4.1 also kept an index whose rest equalled another index, and left a path into a deleted object
-attribute in the index. `deleteAttribute()` threw `Exception\Duplicate` only where the engine rebuilt the index; it can
-now throw it on every adapter.
+shrank it in the engine; SQLite rebuilt it itself; MongoDB and Redis kept indexing the removed field. 10.4.1 also kept an
+index whose rest equalled another index, and left a path into a deleted object attribute in the index.
+`deleteAttribute()` threw `Exception\Duplicate` only on MariaDB, MySQL and SQLite, which rebuilt the index; it can now
+throw it on every adapter.
 
 ## Deleting a relationship
 
@@ -129,10 +129,15 @@ attribute](#deleting-an-attribute), a relationship of the collection to itself b
 related collection rolls back every shrink on every collection, and leaves the collection and all its relationships as
 they were; remove the repeated values and run `deleteCollection()` again.
 
-The relationships are then dropped one at a time, and the collection after them. A failure from then on, such as an
-adapter that refuses a drop or a definition write that fails, leaves the relationships dropped before it dropped, and
-the indexes shrunk as the finished delete would leave them; nothing is rolled back. Run `deleteCollection()` again to
-complete the delete.
+The relationships are then dropped one at a time, and the collection after them. A failure of the first drop rolls
+back every shrink too, and leaves everything as it was. A later failure, such as an adapter that refuses a drop or a
+definition write that fails, leaves the relationships dropped before it dropped, and the indexes shrunk as the finished
+delete would leave them; nothing is rolled back. Run `deleteCollection()` again to complete the delete.
+
+A relationship whose related collection has no definition left is deleted with the collection without touching the
+missing side, so the delete goes ahead. A many-to-many one is the exception: `deleteCollection()` throws
+`Exception\NotFound` before anything changes. 10.4.1 threw `Exception\NotFound` for every such relationship, so the
+collection could not be deleted.
 
 `deleteCollection()` does not call the public `deleteRelationship()`, so a subclass of `Database` that overrides
 `deleteRelationship()` is not invoked when a collection is deleted. Run what the override adds before calling
@@ -148,16 +153,17 @@ deleted.
 `updateRelationship()` with a `Relationship\Update` whose `twoWay` is `false` on a two-way one-to-one stops storing a
 value on the child side, the related collection's `twoWayKey` attribute. Every index of the child collection that names
 the child's key is then shrunk by the rule in [Deleting an attribute](#deleting-an-attribute), its `_index_` index
-included, so no stored index names an attribute that `isValid()` refuses. A new `key` or `twoWayKey` in the same update
-is applied first, and the indexes are shrunk under the new names.
+included, so no stored index names an attribute that `isValid()` refuses. The shrink runs on the child's key as it was
+before the update, so with a new `key` or `twoWayKey` in the same update no index names the child's old or new key.
 
 A `Duplicate` from a shrunk index rolls the whole update back: the relationship stays two-way on both collections, a
 rename in the same update is reverted, the indexes are restored in their original order, and the exception is rethrown
 unchanged.
 
-The child's column stays in its table with the values it held, which are no longer written. Making the relationship
-two-way again creates no index and restores none of the indexes the shrink changed. 10.4.1 kept the indexes that named
-the child's key.
+The child's column stays in its table under the name it had before the update, with the values it held, which are no
+longer written. `deleteRelationship()` on the one-way relationship later drops only the parent's column, so the child's
+column stays until its collection is deleted. Making the relationship two-way again creates no index and restores none
+of the indexes the shrink changed. 10.4.1 kept the indexes that named the child's key.
 
 ## Renaming a relationship or attribute
 

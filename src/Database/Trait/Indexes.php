@@ -480,28 +480,41 @@ trait Indexes
         $indexes = [];
         /** @var array<string, list<Attribute>> $attributes */
         $attributes = [];
+        $pending = null;
+        $original = [];
+        /** @var array<string, Shrink> $applied */
+        $applied = [];
 
         try {
             foreach ($grouped as $collection => $group) {
-                $definition = $this->silent(fn () => $this->getCollection($collection));
-                $attributes[$collection] = $definition->attributes();
-                $original = $definition->indexes();
+                $pending = $this->silent(fn () => $this->getCollection($collection));
+                $attributes[$collection] = $pending->attributes();
+                $original = $pending->indexes();
+                $applied = [];
 
                 foreach ($group as $shrink) {
                     if ($this->deleteIndexFromSchema($collection, $shrink->index->key)) {
                         $dropped[] = $shrink;
                     }
+                    $applied[$shrink->index->key] = new Shrink($collection, $shrink->index, null);
 
                     if ($shrink->rebuilt !== null) {
                         $this->createIndexInSchema($collection, $shrink->rebuilt, $attributes[$collection], adopt: false);
                         $rebuilt[] = $shrink;
+                        $applied[$shrink->index->key] = $shrink;
                     }
                 }
 
                 $indexes[$collection] = $original;
-                $this->storeIndexList($definition, self::shrunkIndexes($original, $group));
+                $this->storeIndexList($pending, self::shrunkIndexes($original, $group));
+                $pending = null;
             }
         } catch (Throwable $error) {
+            if ($pending !== null) {
+                $indexes[$pending->getId()] = $original;
+                $this->storeAppliedIndexList($pending, self::shrunkIndexes($original, \array_values($applied)));
+            }
+
             $this->restoreIndexes($operation, $shrinks, $dropped, $rebuilt, $indexes, $attributes, $error);
 
             throw $error;
@@ -593,6 +606,21 @@ trait Indexes
         );
 
         $this->purgeCommittedCollection($definition->getId());
+    }
+
+    /**
+     * Adapters that resolve an engine object through the stored definition, such as the FTS5 table of a SQLite
+     * fulltext index, must read the indexes as the engine holds them while a failed shrink is put back.
+     *
+     * @param  list<Index>  $indexes
+     */
+    private function storeAppliedIndexList(Collection $definition, array $indexes): void
+    {
+        try {
+            $this->storeIndexList($definition, $indexes);
+        } catch (Throwable $error) {
+            Console::error("Failed to store the applied index list of '{$definition->getId()}' before restoring it: ".$error->getMessage());
+        }
     }
 
     /**

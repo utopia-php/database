@@ -377,17 +377,19 @@ trait Relationships
             new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
         );
 
-        $shrinks = [];
-        if ($current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay) {
-            try {
-                $shrinks = $this->shrinkIndexes($this->indexChanges($side === RelationshipSide::Parent
-                    ? [$relatedCollectionId => [$oldTwoWayKey]]
-                    : [$collectionId => [$key]]));
-            } catch (Throwable $error) {
-                self::bestEffort([$reverseAdapter]);
+        try {
+            $unshrink = $this->shrinkIndexes(
+                $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay
+                    ? $this->indexChanges($side === RelationshipSide::Parent
+                        ? [$relatedCollectionId => [$oldTwoWayKey]]
+                        : [$collectionId => [$key]])
+                    : [],
+                "relationship update '{$key}'",
+            );
+        } catch (Throwable $error) {
+            self::bestEffort([$reverseAdapter]);
 
-                throw $error;
-            }
+            throw $error;
         }
 
         $parentAfter = Attribute::relationship($newKey, $renamed, $side);
@@ -416,7 +418,8 @@ trait Relationships
                 $this->withRetries(fn () => $this->purgeCachedCollection($junction));
             }
         } catch (Throwable $error) {
-            self::bestEffort([...$restores, $reverseAdapter, ...$shrinks]);
+            self::bestEffort([...$restores, $reverseAdapter]);
+            $unshrink($error);
 
             throw $error;
         }
@@ -436,10 +439,12 @@ trait Relationships
                     \array_reverse($indexRenamesCompleted),
                 ),
                 ...$restores,
-                ...$shrinks,
             ]);
 
-            throw new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
+            $failure = new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
+            $unshrink($failure);
+
+            throw $failure;
         }
 
         $this->purgeCommittedCollection($collectionId);
@@ -514,8 +519,10 @@ trait Relationships
             ? [$collection->getId() => [$key, $twoWayKey]]
             : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
 
-        $restores = $this->shrinkIndexes($this->indexChanges($removals));
+        $unshrink = $this->shrinkIndexes($this->indexChanges($removals), "relationship deletion '{$key}'");
 
+        /** @var list<callable(): mixed> $restores */
+        $restores = [];
         if ($relationship->type === RelationshipType::ManyToMany) {
             $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
@@ -523,7 +530,7 @@ trait Relationships
                 $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
                 $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
             } catch (Throwable $error) {
-                self::bestEffort($restores);
+                $unshrink($error);
 
                 throw $error;
             }
@@ -542,6 +549,7 @@ trait Relationships
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
             self::bestEffort($restores);
+            $unshrink($error);
 
             throw $error;
         }
@@ -564,10 +572,13 @@ trait Relationships
 
             self::bestEffort([...$rollbacks, ...$restores]);
 
-            throw new DatabaseException(
+            $failure = new DatabaseException(
                 "Failed to persist metadata after retries for relationship deletion '{$key}': ".$error->getMessage(),
                 previous: $error
             );
+            $unshrink($failure);
+
+            throw $failure;
         }
 
         $this->purgeCommittedCollection($collection->getId());

@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Trait;
 
+use Closure;
 use Exception;
 use Throwable;
 use Utopia\Console;
@@ -459,11 +460,12 @@ trait Indexes
 
     /**
      * @param  list<Shrink>  $shrinks
-     * @return list<callable(): mixed> The steps that put back what was applied
+     * @return Closure(?Throwable): void Puts back what was applied
      *
+     * @throws DatabaseException When an index the failure left changed cannot be restored
      * @throws Throwable
      */
-    private function shrinkIndexes(array $shrinks): array
+    private function shrinkIndexes(array $shrinks, string $operation): Closure
     {
         /** @var array<string, list<Shrink>> $grouped */
         $grouped = [];
@@ -501,37 +503,79 @@ trait Indexes
                 $this->storeIndexList($definition, self::shrunkIndexes($original, $group));
             }
         } catch (Throwable $error) {
-            self::bestEffort($this->indexRestores($dropped, $rebuilt, $indexes, $attributes));
+            $this->restoreIndexes($operation, $shrinks, $dropped, $rebuilt, $indexes, $attributes, $error);
 
             throw $error;
         }
 
-        return $this->indexRestores($dropped, $rebuilt, $indexes, $attributes);
+        return fn (?Throwable $cause) => $this->restoreIndexes($operation, $shrinks, $dropped, $rebuilt, $indexes, $attributes, $cause);
     }
 
     /**
+     * @param  list<Shrink>  $shrinks
      * @param  list<Shrink>  $dropped
      * @param  list<Shrink>  $rebuilt
      * @param  array<string, list<Index>>  $indexes
      * @param  array<string, list<Attribute>>  $attributes
-     * @return list<callable(): mixed>
+     *
+     * @throws DatabaseException When an index cannot be restored, with $cause as its previous error
      */
-    private function indexRestores(array $dropped, array $rebuilt, array $indexes, array $attributes): array
+    private function restoreIndexes(string $operation, array $shrinks, array $dropped, array $rebuilt, array $indexes, array $attributes, ?Throwable $cause): void
     {
-        $restores = [];
+        /** @var array<string, array<string, true>> $failed */
+        $failed = [];
+        $failure = null;
+
         foreach ($rebuilt as $shrink) {
-            $restores[] = fn () => $this->deleteIndexFromSchema($shrink->collection, $shrink->index->key);
+            try {
+                $this->deleteIndexFromSchema($shrink->collection, $shrink->index->key);
+            } catch (Throwable $error) {
+                $failed[$shrink->collection][$shrink->index->key] = true;
+                $failure ??= $error;
+            }
         }
 
         foreach ($dropped as $shrink) {
-            $restores[] = fn () => $this->createIndexInSchema($shrink->collection, $shrink->index, $attributes[$shrink->collection] ?? []);
+            if (isset($failed[$shrink->collection][$shrink->index->key])) {
+                continue;
+            }
+
+            try {
+                $this->createIndexInSchema($shrink->collection, $shrink->index, $attributes[$shrink->collection] ?? []);
+            } catch (Throwable $error) {
+                $failed[$shrink->collection][$shrink->index->key] = true;
+                $failure ??= $error;
+            }
         }
 
         foreach ($indexes as $collection => $original) {
-            $restores[] = fn () => $this->storeIndexList($this->silent(fn () => $this->getCollection($collection)), $original);
+            try {
+                $this->storeIndexList($this->silent(fn () => $this->getCollection($collection)), $original);
+            } catch (Throwable $error) {
+                foreach ($shrinks as $shrink) {
+                    if ($shrink->collection === $collection) {
+                        $failed[$collection][$shrink->index->key] = true;
+                    }
+                }
+                $failure ??= $error;
+            }
         }
 
-        return $restores;
+        if ($failure === null) {
+            return;
+        }
+
+        $names = [];
+        foreach ($failed as $collection => $keys) {
+            foreach (\array_keys($keys) as $key) {
+                $names[] = "'{$key}' on '{$collection}'";
+            }
+        }
+
+        $message = 'Failed to restore index '.\implode(', ', $names)." after {$operation} (rollback incomplete): ".$failure->getMessage();
+        Console::error($message);
+
+        throw new DatabaseException($message, previous: $cause ?? $failure);
     }
 
     /**

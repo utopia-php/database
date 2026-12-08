@@ -347,12 +347,15 @@ trait Collections
             }
         }
 
-        $restores = $removals !== [] && $this->adapterHasFeature(Feature\Relationships::class)
-            ? $this->shrinkIndexes($this->indexChanges(
-                \array_map(static fn (array $keys): array => \array_values(\array_unique($keys)), $removals),
-                $definition->getId(),
-            ))
-            : [];
+        $unshrink = $this->shrinkIndexes(
+            $removals !== [] && $this->adapterHasFeature(Feature\Relationships::class)
+                ? $this->indexChanges(
+                    \array_map(static fn (array $keys): array => \array_values(\array_unique($keys)), $removals),
+                    $definition->getId(),
+                )
+                : [],
+            "collection deletion '{$definition->getId()}'",
+        );
 
         $dropped = $orphaned;
         $started = false;
@@ -366,7 +369,7 @@ trait Collections
                 $this->dropRelationship($collection, $attribute->key);
             } catch (Throwable $error) {
                 if (! $started) {
-                    self::bestEffort($restores);
+                    $unshrink($error);
                 }
 
                 throw $error;

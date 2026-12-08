@@ -381,7 +381,8 @@ trait Attributes
             }
         }
 
-        $restores = $this->shrinkIndexes($this->indexChanges([$definition->getId() => [$key]]));
+        $shrinks = $this->indexChanges([$definition->getId() => [$key]]);
+        $unshrink = $this->shrinkIndexes($shrinks, "attribute deletion '{$key}'");
 
         $definition = $this->silent(fn () => $this->getCollection($definition->getId()));
         $this->writeAttributes($definition, \array_values(\array_filter(
@@ -392,18 +393,18 @@ trait Attributes
         try {
             $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
         } catch (Throwable $error) {
-            self::bestEffort($restores);
+            $unshrink($error);
 
             throw $error;
         }
 
         $this->updateMetadata(
             collection: $definition,
-            rollbackOperation: fn () => self::bestEffort([
-                ...($deletedInSchema ? [fn () => $this->adapter->createAttribute($definition->getId(), $attribute)] : []),
-                ...$restores,
-            ]),
-            shouldRollback: $deletedInSchema || $restores !== [],
+            rollbackOperation: function () use ($definition, $attribute, $deletedInSchema, $unshrink): void {
+                self::bestEffort($deletedInSchema ? [fn () => $this->adapter->createAttribute($definition->getId(), $attribute)] : []);
+                $unshrink(null);
+            },
+            shouldRollback: $deletedInSchema || $shrinks !== [],
             operationDescription: "attribute deletion '{$key}'",
             silentRollback: true
         );

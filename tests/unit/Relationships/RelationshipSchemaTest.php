@@ -776,7 +776,7 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertContains('writers', $this->attributeKeys($database, 'books'));
     }
 
-    public function testAFailedDefinitionWriteOnDeleteKeepsItsErrorWhenTheIndexesCannotBeRestored(): void
+    public function testAFailedDefinitionWriteOnDeleteReportsTheIndexesItCannotRestore(): void
     {
         $failure = new RuntimeException('the definitions could not be written');
         /** @var bool $armed */
@@ -802,8 +802,11 @@ final class RelationshipSchemaTest extends TestCase
             $database->deleteRelationship('books', 'author');
             $this->fail('a failed definition write must fail the delete');
         } catch (DatabaseException $error) {
-            $this->assertSame("Failed to persist metadata after retries for relationship deletion 'author': the definitions could not be written", $error->getMessage());
-            $this->assertSame($failure, $error->getPrevious());
+            $this->assertSame("Failed to restore index '_index_author' on 'books' after relationship deletion 'author' (rollback incomplete): the index could not be restored", $error->getMessage());
+            $previous = $error->getPrevious();
+            $this->assertInstanceOf(DatabaseException::class, $previous, 'the failure that started the rollback is kept');
+            $this->assertSame("Failed to persist metadata after retries for relationship deletion 'author': the definitions could not be written", $previous->getMessage());
+            $this->assertSame($failure, $previous->getPrevious());
         }
 
         /** @var bool $armed */

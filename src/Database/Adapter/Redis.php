@@ -597,10 +597,28 @@ class Redis extends Adapter implements
                 $attributes[$i] = $attribute;
                 $touched = true;
             }
-            if (! $touched) {
-                return;
+            if ($touched) {
+                $client->hSet($metaKey, 'attrs', \json_encode($attributes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
             }
-            $client->hSet($metaKey, 'attrs', \json_encode($attributes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+
+            $indexes = $this->readIndexesField($client, $metaKey);
+            $renamed = false;
+            foreach ($indexes as $position => $index) {
+                $indexAttributes = $index['attributes'] ?? null;
+                if (! \is_array($indexAttributes)) {
+                    continue;
+                }
+                foreach ($indexAttributes as $offset => $indexAttribute) {
+                    if (\is_string($indexAttribute) && $this->filter($indexAttribute) === $old) {
+                        $indexAttributes[$offset] = $new;
+                        $renamed = true;
+                    }
+                }
+                $indexes[$position]['attributes'] = $indexAttributes;
+            }
+            if ($renamed) {
+                $client->hSet($metaKey, 'indexes', \json_encode($indexes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            }
         });
 
         $this->renameDocumentField($collection, $old, $new);

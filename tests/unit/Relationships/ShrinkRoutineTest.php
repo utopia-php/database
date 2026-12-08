@@ -16,6 +16,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Event;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Hook\Relationships;
@@ -41,6 +42,17 @@ final class ShrinkRoutineTest extends TestCase
     }
 
     /**
+     * @return array<string, array{Closure(string): Adapter}>
+     */
+    public static function refusingAdapters(): array
+    {
+        return [
+            'memory' => [self::refusingMemory(...)],
+            'sqlite' => [self::refusingSQLite(...)],
+        ];
+    }
+
+    /**
      * @return array<string, array{Closure(): Adapter, string, string, Update}>
      */
     public static function flips(): array
@@ -56,7 +68,7 @@ final class ShrinkRoutineTest extends TestCase
 
     public function testAnAttributeDeleteFailsWhenTheEngineHoldsTheRebuiltIndexAlready(): void
     {
-        $database = $this->database($this->refusingRebuild('title_year'));
+        $database = $this->database(self::refusingMemory('title_year'));
         $database->createAttribute('books', Attribute::integer(key: 'pages'));
         $database->createIndex('books', Index::key(key: 'pages_index', attributes: ['pages']));
         $database->createIndex('books', Index::key(key: 'title_year', attributes: ['title', 'year'], lengths: [32, null]));
@@ -78,7 +90,7 @@ final class ShrinkRoutineTest extends TestCase
 
     public function testARelationshipDeleteFailsWhenTheEngineHoldsTheRebuiltIndexAlready(): void
     {
-        $database = $this->database($this->refusingRebuild('title_author'));
+        $database = $this->database(self::refusingMemory('title_author'));
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
         $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author']));
         $indexes = $this->indexDefinitions($database, 'books');
@@ -129,14 +141,15 @@ final class ShrinkRoutineTest extends TestCase
     }
 
     /**
-     * @param  Closure(): Adapter  $adapter
+     * @param  Closure(string): Adapter  $adapter
      */
-    #[DataProvider('adapters')]
-    public function testAOneWayFlipWithARenameThatBreaksAShrunkUniqueIndexChangesNothing(Closure $adapter): void
+    #[DataProvider('refusingAdapters')]
+    public function testAOneWayFlipWithARenameWhoseShrunkIndexTheEngineRefusesChangesNothing(Closure $adapter): void
     {
-        $database = $this->database($adapter());
+        $database = $this->database($adapter('name_book'));
         $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
-        $database->createIndex('authors', Index::unique(key: 'name_book', attributes: ['name', 'book'], lengths: [32, null]));
+        $database->createIndex('authors', Index::unique(key: 'born_book', attributes: ['born', 'book']));
+        $database->createIndex('authors', Index::key(key: 'name_book', attributes: ['name', 'book'], lengths: [32, null]));
         $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes']));
         $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Letters']));
         $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada', 'book' => 'notes']));
@@ -146,9 +159,9 @@ final class ShrinkRoutineTest extends TestCase
 
         try {
             $database->updateRelationship('books', 'author', new Update(key: 'writer', twoWayKey: 'novel', twoWay: false));
-            $this->fail('a flip whose shrunk unique index the data breaks must fail');
+            $this->fail('a flip whose shrunk index the engine refuses must fail');
         } catch (Throwable $error) {
-            $this->assertInstanceOf(DuplicateException::class, $error, 'the violation is reported as a duplicate, got '.$error::class.': '.$error->getMessage());
+            $this->assertInstanceOf(DuplicateException::class, $error, 'the engine refusal fails the flip, got '.$error::class.': '.$error->getMessage());
         }
 
         $this->assertTrue($this->attribute($database, 'books', 'author')?->relationship?->twoWay, 'the parent keeps its key and stays two-way');
@@ -160,6 +173,12 @@ final class ShrinkRoutineTest extends TestCase
             $columns = \array_map(static fn (Column $column): string => $column->name, $database->getSchemaAttributes('books'));
             $this->assertContains('author', $columns, 'the engine renames the parent column back');
             $this->assertNotContains('writer', $columns);
+            $schema = [];
+            foreach ($database->getSchemaIndexes('authors') as $index) {
+                $schema[$index->name] = $index->columns;
+            }
+            $this->assertSame(['born', 'book'], $schema['born_book'] ?? null, 'the engine holds the dropped unique index again');
+            $this->assertSame(['name', 'book'], $schema['name_book'] ?? null, 'the engine holds the original index again');
         }
 
         $book = $database->getDocument('authors', 'ada')->getAttribute('book');
@@ -216,7 +235,7 @@ final class ShrinkRoutineTest extends TestCase
         $database->purgeCachedCollection($collection);
     }
 
-    private function refusingRebuild(string $key): Memory
+    private static function refusingMemory(string $key): Memory
     {
         return new class ($key) extends Memory {
             public function __construct(private readonly string $refused)
@@ -232,6 +251,26 @@ final class ShrinkRoutineTest extends TestCase
                 }
 
                 return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
+            }
+        };
+    }
+
+    private static function refusingSQLite(string $key): SQLite
+    {
+        return new class ($key) extends SQLite {
+            public function __construct(private readonly string $refused)
+            {
+                parent::__construct(new PDO('sqlite::memory:'));
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = [], Event $event = Event::IndexCreate): bool
+            {
+                if ($index->key === $this->refused && \count($index->attributes) === 1) {
+                    throw new DuplicateException('An equivalent index already exists');
+                }
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation, $event);
             }
         };
     }

@@ -19,10 +19,10 @@ use Utopia\Database\Capability;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Index as IndexException;
-use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -37,6 +37,8 @@ use Utopia\Query\Schema\IndexType;
 
 final class DeleteAttributeIndexTest extends TestCase
 {
+    public const string REFUSED = 'refused';
+
     private const string COLLECTION = 'people';
 
     /**
@@ -99,6 +101,51 @@ final class DeleteAttributeIndexTest extends TestCase
                     throw $this->failure;
                 }
             }],
+        ];
+    }
+
+    /**
+     * @return array<string, array{Closure(Throwable): Adapter, bool}>
+     */
+    public static function refusingAdapters(): array
+    {
+        $memory = static fn (Throwable $failure): Adapter => new class ($failure) extends Memory {
+            public function __construct(private readonly Throwable $failure)
+            {
+                parent::__construct();
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+            {
+                if ($index->key === DeleteAttributeIndexTest::REFUSED && $index->attributes === ['b']) {
+                    throw $this->failure;
+                }
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
+            }
+        };
+        $sqlite = static fn (Throwable $failure): Adapter => new class ($failure) extends SQLite {
+            public function __construct(private readonly Throwable $failure)
+            {
+                parent::__construct(new PDO('sqlite::memory:'));
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = [], Event $event = Event::IndexCreate): bool
+            {
+                if ($index->key === DeleteAttributeIndexTest::REFUSED && $index->attributes === ['b']) {
+                    throw $this->failure;
+                }
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation, $event);
+            }
+        };
+
+        return [
+            'memory' => [$memory, false],
+            'sqlite' => [$sqlite, false],
+            'sqlite shared tables' => [$sqlite, true],
         ];
     }
 
@@ -250,7 +297,7 @@ final class DeleteAttributeIndexTest extends TestCase
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('adapters')]
-    public function testAShrunkUniqueIndexTheDataViolatesFailsTheDeleteAndChangesNothing(Closure $adapter, bool $shared): void
+    public function testAUniqueIndexThatLosesAnAttributeIsDroppedOverDuplicateData(Closure $adapter, bool $shared): void
     {
         $database = $this->database($adapter(), $shared, [
             Attribute::string(key: 'a', size: 64),
@@ -258,20 +305,52 @@ final class DeleteAttributeIndexTest extends TestCase
         ], [
             Index::key(key: 'first', attributes: ['b'], orders: [OrderDirection::Desc]),
             Index::unique(key: 'pair', attributes: ['a', 'b']),
-            Index::key(key: 'last', attributes: ['a'], orders: [OrderDirection::Desc]),
+            Index::key(key: 'last', attributes: ['a', 'b']),
+        ]);
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'ada', 'a' => 'one', 'b' => 'same']));
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'grace', 'a' => 'two', 'b' => 'same']));
+
+        $database->deleteAttribute(self::COLLECTION, 'a');
+
+        $this->assertSame(['b'], $this->attributeKeys($database), 'The attribute must be deleted although the remaining values repeat');
+        $this->assertSame(['first', 'last'], $this->indexKeys($database), 'A unique index that loses an attribute must be dropped, never shrunk');
+        $this->assertSame(['b'], $this->index($database, 'last')->attributes, 'A key index that loses an attribute must still be shrunk');
+        $this->assertNotContains('pair', $this->schemaIndexNames($database), 'The dropped unique index must leave the schema');
+        $this->assertSchemaColumns($database, 'first', ['b']);
+        $this->assertSchemaColumns($database, 'last', ['b']);
+        $this->assertSame('same', $database->getDocument(self::COLLECTION, 'ada')->getAttribute('b'), 'The remaining values must be kept');
+        $this->assertSame('same', $database->getDocument(self::COLLECTION, 'grace')->getAttribute('b'));
+
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'linus', 'b' => 'same']));
+        $this->assertSame(3, $database->count(self::COLLECTION), 'No unique index may be left on the remaining attribute');
+    }
+
+    /**
+     * @param  Closure(Throwable): Adapter  $adapter
+     */
+    #[DataProvider('refusingAdapters')]
+    public function testAFailedRebuildRestoresEveryIndexInOrderAndKeepsTheAttribute(Closure $adapter, bool $shared): void
+    {
+        $failure = new RuntimeException('the shrunk index could not be created');
+        $database = $this->database($adapter($failure), $shared, [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], [
+            Index::key(key: 'first', attributes: ['b'], orders: [OrderDirection::Desc]),
+            Index::unique(key: 'pair', attributes: ['a', 'b']),
+            Index::key(key: self::REFUSED, attributes: ['a', 'b']),
         ]);
         $database->createDocument(self::COLLECTION, new Document([Document::ID => 'ada', 'a' => 'one', 'b' => 'same']));
         $database->createDocument(self::COLLECTION, new Document([Document::ID => 'grace', 'a' => 'two', 'b' => 'same']));
         $definitions = $this->definitions($database);
 
-        $error = null;
         try {
             $database->deleteAttribute(self::COLLECTION, 'a');
-        } catch (Throwable $caught) {
-            $error = $caught;
+            $this->fail('a shrunk index the engine refuses must fail the delete');
+        } catch (Throwable $error) {
+            $this->assertSame($failure, $error, 'The adapter failure must reach the caller unchanged');
         }
 
-        $this->assertInstanceOf(DuplicateException::class, $error, 'A shrunk unique index the stored documents violate must fail the delete');
         $this->assertSame(['a', 'b'], $this->attributeKeys($database), 'The attribute must be kept');
         $this->assertSame($definitions, $this->definitions($database), 'Every index must be restored in its original order');
         $this->assertSame('one', $database->getDocument(self::COLLECTION, 'ada')->getAttribute('a'), 'The values of the attribute must be kept');
@@ -281,7 +360,7 @@ final class DeleteAttributeIndexTest extends TestCase
         }
         $this->assertSchemaColumns($database, 'first', ['b']);
         $this->assertSchemaColumns($database, 'pair', ['a', 'b']);
-        $this->assertSchemaColumns($database, 'last', ['a']);
+        $this->assertSchemaColumns($database, self::REFUSED, ['a', 'b']);
 
         $refusal = null;
         try {
@@ -289,7 +368,7 @@ final class DeleteAttributeIndexTest extends TestCase
         } catch (Throwable $caught) {
             $refusal = $caught;
         }
-        $this->assertInstanceOf(DuplicateException::class, $refusal, 'The original unique index must still refuse a duplicate');
+        $this->assertInstanceOf(DuplicateException::class, $refusal, 'The restored unique index must still refuse a duplicate');
     }
 
     public function testDeletingAnObjectAttributeRemovesThePathsUnderItFromItsIndexes(): void
@@ -379,7 +458,7 @@ final class DeleteAttributeIndexTest extends TestCase
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('adapters')]
-    public function testAUniqueIndexShrunkBesideAKeyIndexOnTheSameAttributesStaysUnique(Closure $adapter, bool $shared): void
+    public function testAUniqueIndexThatLosesAnAttributeIsDroppedBesideAKeyIndexOnTheRest(Closure $adapter, bool $shared): void
     {
         $database = $this->database($adapter(), $shared, [
             Attribute::string(key: 'a', size: 64),
@@ -392,20 +471,14 @@ final class DeleteAttributeIndexTest extends TestCase
 
         $database->deleteAttribute(self::COLLECTION, 'x');
 
-        $this->assertSame(['pair', 'single'], $this->indexKeys($database));
-        $this->assertSame(IndexType::Unique, $this->index($database, 'pair')->type);
-        $this->assertSame(['a'], $this->index($database, 'pair')->attributes);
+        $this->assertSame(['single'], $this->indexKeys($database), 'A unique index that loses an attribute must be dropped, not shrunk into a stricter one');
         $this->assertSame(IndexType::Key, $this->index($database, 'single')->type);
-        $this->assertSchemaColumns($database, 'pair', ['a']);
+        $this->assertSame(['a'], $this->index($database, 'single')->attributes);
+        $this->assertNotContains('pair', $this->schemaIndexNames($database), 'The dropped unique index must leave the schema');
         $this->assertSchemaColumns($database, 'single', ['a']);
 
-        $refusal = null;
-        try {
-            $database->createDocument(self::COLLECTION, new Document([Document::ID => 'grace', 'a' => 'one']));
-        } catch (Throwable $caught) {
-            $refusal = $caught;
-        }
-        $this->assertInstanceOf(UniqueException::class, $refusal, 'The shrunk unique index must refuse a duplicate of its remaining attribute');
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'grace', 'a' => 'one']));
+        $this->assertSame(2, $database->count(self::COLLECTION), 'A duplicate of the remaining attribute must be accepted');
     }
 
     public function testUpdatingAnAttributeRevalidatesOnlyTheIndexesThatNameIt(): void

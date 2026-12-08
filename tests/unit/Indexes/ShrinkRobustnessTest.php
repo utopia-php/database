@@ -21,7 +21,6 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
-use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -53,7 +52,7 @@ final class ShrinkRobustnessTest extends TestCase
         $database = $this->database($adapter, false, [
             Attribute::string(key: 'a', size: 64),
             Attribute::string(key: 'x', size: 64),
-        ], [Index::unique(key: 'pair', attributes: ['a', 'x'])]);
+        ], [Index::key(key: 'pair', attributes: ['a', 'x'])]);
         $adapter->armed = true;
 
         try {
@@ -64,7 +63,7 @@ final class ShrinkRobustnessTest extends TestCase
             $this->assertStringContainsString("attribute deletion 'x'", $error->getMessage());
             $this->assertStringContainsString("'pair' on '".self::COLLECTION."'", $error->getMessage());
             $this->assertStringContainsString('rollback incomplete', $error->getMessage());
-            $this->assertInstanceOf(UniqueException::class, $error->getPrevious(), 'the failure that started the rollback is kept');
+            $this->assertSame(RefusingMemory::MESSAGE, $error->getPrevious()?->getMessage(), 'the failure that started the rollback is kept');
         }
     }
 
@@ -74,7 +73,7 @@ final class ShrinkRobustnessTest extends TestCase
         $database = $this->database($adapter, false, [Attribute::string(key: 'title', size: 64)], []);
         $database->createCollection(Collection::create(id: 'authors', attributes: [Attribute::string(key: 'name', size: 64)], permissions: self::permissions()));
         $database->createRelationship(self::COLLECTION, Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
-        $database->createIndex(self::COLLECTION, Index::unique(key: 'title_author', attributes: ['title', 'author']));
+        $database->createIndex(self::COLLECTION, Index::key(key: 'title_author', attributes: ['title', 'author']));
         $adapter->armed = true;
 
         try {
@@ -85,7 +84,7 @@ final class ShrinkRobustnessTest extends TestCase
             $this->assertStringContainsString("relationship deletion 'author'", $error->getMessage());
             $this->assertStringContainsString("'title_author' on '".self::COLLECTION."'", $error->getMessage());
             $this->assertStringContainsString('rollback incomplete', $error->getMessage());
-            $this->assertInstanceOf(UniqueException::class, $error->getPrevious());
+            $this->assertSame(RefusingMemory::MESSAGE, $error->getPrevious()?->getMessage(), 'the failure that started the rollback is kept');
         }
     }
 

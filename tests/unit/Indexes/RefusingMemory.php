@@ -2,12 +2,14 @@
 
 namespace Tests\Unit\Indexes;
 
+use RuntimeException;
 use Utopia\Database\Adapter\Memory;
-use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
 
 final class RefusingMemory extends Memory
 {
+    public const string MESSAGE = 'the engine refused the index';
+
     public bool $armed = false;
 
     public function __construct(private readonly string $refused, private readonly int $size = 1)
@@ -19,7 +21,7 @@ final class RefusingMemory extends Memory
     public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
     {
         if ($this->armed && $index->key === $this->refused && \count($index->attributes) >= $this->size) {
-            throw new UniqueException(UniqueException::MESSAGE);
+            throw new RuntimeException(self::MESSAGE);
         }
 
         return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);

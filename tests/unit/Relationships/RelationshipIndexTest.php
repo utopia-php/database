@@ -6,6 +6,7 @@ use Closure;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use Throwable;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
@@ -17,6 +18,7 @@ use Utopia\Database\Attribute\Update as AttributeUpdate;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Event;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Hook\Relationships;
@@ -33,6 +35,8 @@ use Utopia\Query\Schema\IndexType;
 
 final class RelationshipIndexTest extends TestCase
 {
+    public const string REFUSED = 'book_name';
+
     private const string JUNCTION = 'Cannot index relationship "%s": its value is stored in a junction collection.';
 
     private const string RELATED = 'Cannot index relationship "%s": its value is stored on the related collection.';
@@ -55,6 +59,55 @@ final class RelationshipIndexTest extends TestCase
     {
         $sides = [];
         foreach (self::adapters() as $name => [$adapter]) {
+            $sides["{$name} from the parent"] = [$adapter, 'books', 'author'];
+            $sides["{$name} from the child"] = [$adapter, 'authors', 'book'];
+        }
+
+        return $sides;
+    }
+
+    /**
+     * @return array<string, array{Closure(Throwable): Adapter, string, string}>
+     */
+    public static function refusingFlipSides(): array
+    {
+        $adapters = [
+            'memory' => static fn (Throwable $failure): Adapter => new class ($failure) extends Memory {
+                public function __construct(private readonly Throwable $failure)
+                {
+                    parent::__construct();
+                }
+
+                #[\Override]
+                public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+                {
+                    if ($index->key === RelationshipIndexTest::REFUSED && $index->attributes === ['name']) {
+                        throw $this->failure;
+                    }
+
+                    return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
+                }
+            },
+            'sqlite' => static fn (Throwable $failure): Adapter => new class ($failure) extends SQLite {
+                public function __construct(private readonly Throwable $failure)
+                {
+                    parent::__construct(new PDO('sqlite::memory:'));
+                }
+
+                #[\Override]
+                public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = [], Event $event = Event::IndexCreate): bool
+                {
+                    if ($index->key === RelationshipIndexTest::REFUSED && $index->attributes === ['name']) {
+                        throw $this->failure;
+                    }
+
+                    return parent::createIndex($collection, $index, $indexAttributeTypes, $collation, $event);
+                }
+            },
+        ];
+
+        $sides = [];
+        foreach ($adapters as $name => $adapter) {
             $sides["{$name} from the parent"] = [$adapter, 'books', 'author'];
             $sides["{$name} from the child"] = [$adapter, 'authors', 'book'];
         }
@@ -151,7 +204,8 @@ final class RelationshipIndexTest extends TestCase
         $database = $this->database($adapter());
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
         $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::unique(key: 'year_author', attributes: ['year', 'author']));
         $original = $this->index($database, 'books', 'title_author');
         $this->assertNotNull($original);
 
@@ -160,9 +214,11 @@ final class RelationshipIndexTest extends TestCase
         $this->assertNotContains('author', $this->attributeKeys($database, 'books'));
         $this->assertNull($this->index($database, 'books', 'by_author'), 'an index left with no attributes is deleted');
         $this->assertNull($this->index($database, 'books', '_index_author'));
+        $this->assertNull($this->index($database, 'books', 'year_author'), 'a unique index that loses the relationship is deleted, not rebuilt');
+        $this->assertSame(['title_author'], $this->indexKeys($database, 'books'));
 
         $rebuilt = $this->index($database, 'books', 'title_author');
-        $this->assertNotNull($rebuilt, 'a composite index is rebuilt under its key');
+        $this->assertNotNull($rebuilt, 'a composite key index is rebuilt under its key');
         $this->assertSame($original->type, $rebuilt->type);
         $this->assertSame(['title'], $rebuilt->attributes);
         $this->assertSame([$original->lengths[0] ?? null], $rebuilt->lengths, 'the length of the removed attribute is pruned');
@@ -171,6 +227,7 @@ final class RelationshipIndexTest extends TestCase
         if ($this->isPhysical($database)) {
             $this->assertSame(['title'], $this->schemaIndex($database, 'books', 'title_author')?->columns);
             $this->assertNull($this->schemaIndex($database, 'books', 'by_author'));
+            $this->assertNull($this->schemaIndex($database, 'books', 'year_author'));
         }
 
         $database->createIndex('books', Index::key(key: 'by_author', attributes: ['year']));
@@ -212,7 +269,7 @@ final class RelationshipIndexTest extends TestCase
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('adapters')]
-    public function testAPrunedUniqueIndexTheDataViolatesFailsTheDelete(Closure $adapter): void
+    public function testAUniqueIndexThatLosesTheRelationshipIsDroppedOverDuplicateData(Closure $adapter): void
     {
         $database = $this->database($adapter());
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books'));
@@ -220,23 +277,16 @@ final class RelationshipIndexTest extends TestCase
         $this->seedAuthors($database);
         $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
         $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Notes', 'author' => 'grace']));
-        $schemaIndexes = $this->schemaIndexIds($database, 'books');
 
-        try {
-            $database->deleteRelationship('books', 'author');
-            $this->fail('a pruned unique index the data violates must fail the delete');
-        } catch (Throwable $error) {
-            $this->assertInstanceOf(DuplicateException::class, $error, 'the violation is reported as a duplicate, got '.$error::class.': '.$error->getMessage());
-        }
+        $database->deleteRelationship('books', 'author');
 
-        $this->assertContains('author', $this->attributeKeys($database, 'books'));
-        $this->assertContains('books', $this->attributeKeys($database, 'authors'));
-        $this->assertSame(['title', 'author'], $this->index($database, 'books', 'title_author')?->attributes, 'the original index is restored');
-        $this->assertSame(['author'], $this->index($database, 'books', '_index_author')?->attributes);
-        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'books'));
+        $this->assertNotContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertSame([], $this->indexKeys($database, 'books'), 'the unique index is dropped although the remaining titles repeat');
+        $this->assertSame(2, $database->count('books'), 'the documents are kept');
 
         if ($this->isPhysical($database)) {
-            $this->assertSame(['title', 'author'], $this->schemaIndex($database, 'books', 'title_author')?->columns);
+            $this->assertNull($this->schemaIndex($database, 'books', 'title_author'));
+            $this->assertNotContains('title', $this->schemaIndexedColumns($database, 'books'), 'no index is left on the remaining attribute');
         }
     }
 
@@ -463,13 +513,45 @@ final class RelationshipIndexTest extends TestCase
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('twoWayOneToOneSides')]
-    public function testAOneWayFlipWhoseShrunkUniqueIndexTheDataViolatesFails(Closure $adapter, string $collection, string $key): void
+    public function testAOneWayFlipDropsAChildUniqueIndexOnTheChildKeyOverDuplicateData(Closure $adapter, string $collection, string $key): void
     {
         $database = $this->database($adapter());
         $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
         $database->createIndex('authors', Index::key(key: 'by_name', attributes: ['name'], orders: [OrderDirection::Desc]));
         $database->createIndex('authors', Index::unique(key: 'name_book', attributes: ['name', 'book']));
+        $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada']));
+        $database->createDocument('authors', new Document([Document::ID => 'lovelace', 'name' => 'Ada']));
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Letters', 'author' => 'lovelace']));
+
+        $database->updateRelationship($collection, $key, new Update(twoWay: false));
+
+        $this->assertFalse($this->relationship($database, 'books', 'author')?->twoWay);
+        $this->assertFalse($this->relationship($database, 'authors', 'book')?->twoWay);
+        $this->assertSame(['by_name'], $this->indexKeys($database, 'authors'), 'the unique index is dropped although the remaining names repeat');
+        $this->assertSame(['_index_author'], $this->indexKeys($database, 'books'));
+        $this->assertSame(2, $database->count('authors'), 'the documents are kept');
+
+        if ($this->isPhysical($database)) {
+            $this->assertNull($this->schemaIndex($database, 'authors', 'name_book'));
+            $this->assertNull($this->schemaIndex($database, 'authors', '_index_book'));
+            $this->assertSame(['name'], $this->schemaIndex($database, 'authors', 'by_name')?->columns);
+        }
+    }
+
+    /**
+     * @param  Closure(Throwable): Adapter  $adapter
+     */
+    #[DataProvider('refusingFlipSides')]
+    public function testAOneWayFlipWhoseShrunkIndexTheEngineRefusesChangesNothing(Closure $adapter, string $collection, string $key): void
+    {
+        $failure = new RuntimeException('the shrunk index could not be created');
+        $database = $this->database($adapter($failure));
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
+        $database->createIndex('authors', Index::key(key: 'by_name', attributes: ['name'], orders: [OrderDirection::Desc]));
+        $database->createIndex('authors', Index::unique(key: 'name_book', attributes: ['name', 'book']));
         $database->createIndex('authors', Index::key(key: 'by_book', attributes: ['book'], orders: [OrderDirection::Desc]));
+        $database->createIndex('authors', Index::key(key: self::REFUSED, attributes: ['book', 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
         $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada']));
         $database->createDocument('authors', new Document([Document::ID => 'lovelace', 'name' => 'Ada']));
         $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
@@ -486,9 +568,9 @@ final class RelationshipIndexTest extends TestCase
 
         try {
             $database->updateRelationship($collection, $key, new Update(twoWay: false));
-            $this->fail('a shrunk unique index the data violates must fail the flip');
+            $this->fail('a shrunk index the engine refuses must fail the flip');
         } catch (Throwable $error) {
-            $this->assertInstanceOf(DuplicateException::class, $error, 'the violation is reported as a duplicate, got '.$error::class.': '.$error->getMessage());
+            $this->assertSame($failure, $error, 'the adapter failure reaches the caller unchanged, got '.$error::class.': '.$error->getMessage());
         }
 
         $this->assertTrue($this->relationship($database, 'books', 'author')?->twoWay, 'the parent stays two-way');
@@ -499,7 +581,9 @@ final class RelationshipIndexTest extends TestCase
         $this->assertSame($booksSchema, $this->schemaIndexIds($database, 'books'));
 
         if ($this->isPhysical($database)) {
-            $this->assertSame(['name', 'book'], $this->schemaIndex($database, 'authors', 'name_book')?->columns);
+            $this->assertSame(['name', 'book'], $this->schemaIndex($database, 'authors', 'name_book')?->columns, 'the dropped unique index is restored');
+            $this->assertSame(['book'], $this->schemaIndex($database, 'authors', 'by_book')?->columns);
+            $this->assertSame(['book', 'name'], $this->schemaIndex($database, 'authors', self::REFUSED)?->columns);
             $this->assertSame(['book'], $this->schemaIndex($database, 'authors', '_index_book')?->columns);
         }
     }

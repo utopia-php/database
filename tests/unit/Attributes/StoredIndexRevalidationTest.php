@@ -42,8 +42,8 @@ final class StoredIndexRevalidationTest extends TestCase
 
         $this->assertSame(
             [
-                ['pair', 'unique', ['a']],
-                ['single', 'key', ['a']],
+                ['pair', 'key', ['a']],
+                ['single', 'unique', ['a']],
                 ['abc', 'key', ['a', 'b']],
                 ['ba', 'key', ['b', 'a']],
             ],
@@ -51,7 +51,7 @@ final class StoredIndexRevalidationTest extends TestCase
                 static fn (Index $index): array => [$index->key, $index->type->value, $index->attributes],
                 $database->getCollection('people')->indexes(),
             ),
-            'the shrink must leave a unique/key twin on [a] and a reordered twin on [a, b]',
+            'the shrink must leave a key/unique twin on [a] and a reordered twin on [a, b]',
         );
 
         $this->assertSame(128, $database->updateAttribute('people', 'a', new Update(size: 128))->size);
@@ -95,8 +95,8 @@ final class StoredIndexRevalidationTest extends TestCase
                 Attribute::string(key: 'c', size: 64),
             ],
             indexes: [
-                Index::unique(key: 'pair', attributes: ['a', 'x']),
-                Index::key(key: 'single', attributes: ['a']),
+                Index::key(key: 'pair', attributes: ['a', 'x']),
+                Index::unique(key: 'single', attributes: ['a']),
                 Index::key(key: 'abc', attributes: ['a', 'b', 'c']),
                 Index::key(key: 'ba', attributes: ['b', 'a']),
             ],

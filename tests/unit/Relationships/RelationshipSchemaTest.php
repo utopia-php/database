@@ -601,7 +601,7 @@ final class RelationshipSchemaTest extends TestCase
         $database = $this->database($this->droppingRelationships($adapter(), $drop));
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
         $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
         $indexes = $this->indexDefinitions($database, 'books');
         $schemaIndexes = $this->schemaIndexIds($database, 'books');
 
@@ -636,7 +636,7 @@ final class RelationshipSchemaTest extends TestCase
         ]));
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
         $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
         $indexes = $this->indexDefinitions($database, 'books');
         $armed = true;
 

@@ -388,34 +388,6 @@ trait Indexes
     }
 
     /**
-     * @param  list<string>  $keys
-     *
-     * @throws DatabaseException
-     */
-    private function orderIndexes(string $collection, array $keys): void
-    {
-        $definition = $this->silent(fn () => $this->getCollection($collection));
-        $indexes = $definition->indexes();
-        $positions = \array_flip($keys);
-
-        $ordered = $indexes;
-        \usort($ordered, static fn (Index $left, Index $right): int => ($positions[$left->key] ?? \PHP_INT_MAX) <=> ($positions[$right->key] ?? \PHP_INT_MAX));
-        if ($ordered === $indexes) {
-            return;
-        }
-
-        $this->writeIndexList($definition, $ordered);
-        $this->updateMetadata(
-            collection: $definition,
-            rollbackOperation: null,
-            shouldRollback: false,
-            operationDescription: "index order of '{$definition->getId()}'"
-        );
-
-        $this->purgeCommittedCollection($definition->getId());
-    }
-
-    /**
      * @param  list<Index>  $indexes
      */
     private function writeIndexList(Collection $definition, array $indexes): void
@@ -465,6 +437,9 @@ trait Indexes
                 }
 
                 $pruned = self::withoutPositions($index, $removed);
+                if ($pruned !== null) {
+                    $pruned = $this->fitIndexToAttributes($pruned, $definition->attributes());
+                }
                 $rebuilt = $id === $deleting || $pruned === null || self::hasIdenticalIndex($current, $pruned)
                     ? null
                     : $pruned;
@@ -490,70 +465,115 @@ trait Indexes
      */
     private function shrinkIndexes(array $shrinks): array
     {
-        /** @var array<string, list<string>> $order */
-        $order = [];
-        /** @var list<Shrink> $deleted */
-        $deleted = [];
+        /** @var array<string, list<Shrink>> $grouped */
+        $grouped = [];
+        foreach ($shrinks as $shrink) {
+            $grouped[$shrink->collection][] = $shrink;
+        }
+
+        /** @var list<Shrink> $dropped */
+        $dropped = [];
         /** @var list<Shrink> $rebuilt */
         $rebuilt = [];
+        /** @var array<string, list<Index>> $indexes */
+        $indexes = [];
+        /** @var array<string, list<Attribute>> $attributes */
+        $attributes = [];
 
         try {
-            foreach ($shrinks as $shrink) {
-                $order[$shrink->collection] ??= self::indexKeys($this->silent(fn () => $this->getCollection($shrink->collection))->indexes());
+            foreach ($grouped as $collection => $group) {
+                $definition = $this->silent(fn () => $this->getCollection($collection));
+                $attributes[$collection] = $definition->attributes();
+                $original = $definition->indexes();
 
-                $this->silent(fn () => $this->deleteIndex($shrink->collection, $shrink->index->key));
-                $deleted[] = $shrink;
+                foreach ($group as $shrink) {
+                    if ($this->deleteIndexFromSchema($collection, $shrink->index->key)) {
+                        $dropped[] = $shrink;
+                    }
 
-                $index = $shrink->rebuilt;
-                if ($index !== null) {
-                    $this->silent(fn () => $this->skipValidation(fn () => $this->storeIndexes($shrink->collection, [$index], adopt: false)));
-                    $rebuilt[] = $shrink;
+                    if ($shrink->rebuilt !== null) {
+                        $this->createIndexInSchema($collection, $shrink->rebuilt, $attributes[$collection], adopt: false);
+                        $rebuilt[] = $shrink;
+                    }
                 }
-            }
 
-            foreach (self::changedCollections($rebuilt) as $collection) {
-                $this->silent(fn () => $this->orderIndexes($collection, $order[$collection] ?? []));
+                $indexes[$collection] = $original;
+                $this->storeIndexList($definition, self::shrunkIndexes($original, $group));
             }
         } catch (Throwable $error) {
-            self::bestEffort($this->indexRestores($deleted, $rebuilt, $order));
+            self::bestEffort($this->indexRestores($dropped, $rebuilt, $indexes, $attributes));
 
             throw $error;
         }
 
-        return $this->indexRestores($deleted, $rebuilt, $order);
+        return $this->indexRestores($dropped, $rebuilt, $indexes, $attributes);
     }
 
     /**
-     * @param  list<Shrink>  $deleted
+     * @param  list<Shrink>  $dropped
      * @param  list<Shrink>  $rebuilt
-     * @param  array<string, list<string>>  $order
+     * @param  array<string, list<Index>>  $indexes
+     * @param  array<string, list<Attribute>>  $attributes
      * @return list<callable(): mixed>
      */
-    private function indexRestores(array $deleted, array $rebuilt, array $order): array
+    private function indexRestores(array $dropped, array $rebuilt, array $indexes, array $attributes): array
     {
         $restores = [];
         foreach ($rebuilt as $shrink) {
-            $restores[] = fn () => $this->silent(fn () => $this->deleteIndex($shrink->collection, $shrink->index->key));
+            $restores[] = fn () => $this->deleteIndexFromSchema($shrink->collection, $shrink->index->key);
         }
 
-        foreach ($deleted as $shrink) {
-            $restores[] = fn () => $this->silent(fn () => $this->skipValidation(fn () => $this->createIndex($shrink->collection, $shrink->index)));
+        foreach ($dropped as $shrink) {
+            $restores[] = fn () => $this->createIndexInSchema($shrink->collection, $shrink->index, $attributes[$shrink->collection] ?? []);
         }
 
-        foreach (self::changedCollections($deleted) as $collection) {
-            $restores[] = fn () => $this->silent(fn () => $this->orderIndexes($collection, $order[$collection] ?? []));
+        foreach ($indexes as $collection => $original) {
+            $restores[] = fn () => $this->storeIndexList($this->silent(fn () => $this->getCollection($collection)), $original);
         }
 
         return $restores;
     }
 
     /**
-     * @param  list<Shrink>  $shrinks
-     * @return list<string>
+     * @param  list<Index>  $indexes
+     *
+     * @throws DatabaseException
      */
-    private static function changedCollections(array $shrinks): array
+    private function storeIndexList(Collection $definition, array $indexes): void
     {
-        return \array_values(\array_unique(\array_map(static fn (Shrink $shrink): string => $shrink->collection, $shrinks)));
+        $this->writeIndexList($definition, $indexes);
+        $this->updateMetadata(
+            collection: $definition,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "index list of '{$definition->getId()}'"
+        );
+
+        $this->purgeCommittedCollection($definition->getId());
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     * @param  list<Shrink>  $shrinks
+     * @return list<Index>
+     */
+    private static function shrunkIndexes(array $indexes, array $shrinks): array
+    {
+        $rebuilt = [];
+        foreach ($shrinks as $shrink) {
+            $rebuilt[$shrink->index->key] = $shrink->rebuilt;
+        }
+
+        $shrunk = [];
+        foreach ($indexes as $index) {
+            if (! \array_key_exists($index->key, $rebuilt)) {
+                $shrunk[] = $index;
+            } elseif ($rebuilt[$index->key] !== null) {
+                $shrunk[] = $rebuilt[$index->key];
+            }
+        }
+
+        return $shrunk;
     }
 
     /**
@@ -640,15 +660,6 @@ trait Indexes
             static fn (int $position): OrderDirection => $index->orders[$position] ?? OrderDirection::Asc,
             \array_keys($index->attributes),
         );
-    }
-
-    /**
-     * @param  list<Index>  $indexes
-     * @return list<string>
-     */
-    private static function indexKeys(array $indexes): array
-    {
-        return \array_map(static fn (Index $index): string => $index->key, $indexes);
     }
 
     /**

@@ -86,15 +86,29 @@ class IndexDefinition extends Validator
     }
 
     /**
-     * An index document is checked for a known type and a TTL before it is hydrated, since
-     * Index::fromDocument() reads an unknown stored type as a key index.
-     *
-     * @param  mixed  $value
-     *
      * @throws DatabaseException
      */
     #[\Override]
     public function isValid(mixed $value): bool
+    {
+        return $this->validate($value, identical: true);
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function isValidStored(mixed $value): bool
+    {
+        return $this->validate($value, identical: false);
+    }
+
+    /**
+     * An index document is checked for a known type and a TTL before it is hydrated, since
+     * Index::fromDocument() reads an unknown stored type as a key index.
+     *
+     * @throws DatabaseException
+     */
+    private function validate(mixed $value, bool $identical): bool
     {
         if ($value instanceof Document) {
             if (! $this->checkStoredDefinition($value)) {
@@ -150,7 +164,7 @@ class IndexDefinition extends Validator
         if (! $this->checkVectorIndexes($index)) {
             return false;
         }
-        if (! $this->checkIdenticalIndexes($index)) {
+        if ($identical && ! $this->checkIdenticalIndexes($index)) {
             return false;
         }
         if (! $this->checkObjectIndexes($index)) {

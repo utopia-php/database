@@ -491,7 +491,7 @@ trait Relationships
      * @throws RefusedException
      * @throws StructureException
      */
-    private function dropRelationship(string $collection, string $key): void
+    private function dropRelationship(string $collection, string $key, ?string $deleting = null): void
     {
         if (! $this->adapterHasFeature(Feature\Relationships::class)) {
             throw new DatabaseException('Adapter does not support relationships');
@@ -519,7 +519,7 @@ trait Relationships
             ? [$collection->getId() => [$key, $twoWayKey]]
             : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
 
-        $unshrink = $this->shrinkIndexes($this->indexChanges($removals), "relationship deletion '{$key}'");
+        $unshrink = $this->shrinkIndexes($this->indexChanges($removals, $deleting), "relationship deletion '{$key}'");
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];

@@ -193,6 +193,27 @@ final class ShrinkRobustnessTest extends TestCase
         $database->updateAttribute(self::COLLECTION, 'a', new Update(size: 128));
     }
 
+    public function testAnIndexWithAnUndeclaredAttributeOnADeletedCollectionIsNotRebuilt(): void
+    {
+        $adapter = new RefusingMemory('pair');
+        $database = $this->database($adapter, false, [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'ghost', size: 64),
+        ], [Index::unique(key: 'pair', attributes: ['a', 'ghost'])]);
+        $database->createCollection(Collection::create(id: 'authors', attributes: [Attribute::string(key: 'name', size: 64)], permissions: self::permissions()));
+        $database->createRelationship(self::COLLECTION, Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
+        $this->forgetAttribute($database, 'ghost');
+        $adapter->armed = true;
+
+        $database->deleteCollection(self::COLLECTION);
+
+        $this->assertNull($database->findCollection(self::COLLECTION), 'the collection is deleted without rebuilding its indexes');
+        $this->assertSame(['name'], \array_map(
+            static fn (Attribute $attribute): string => $attribute->key,
+            $database->getCollection('authors')->attributes(),
+        ), 'the relationship leaves the related collection');
+    }
+
     public function testADottedPathIntoADeclaredObjectAttributeStaysThroughTheShrink(): void
     {
         $database = $this->database(new Memory(), false, [

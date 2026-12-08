@@ -1340,10 +1340,8 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
             try {
                 $this->deleteIndex($collection, $index->key);
-            } catch (MongoException $error) {
-                if ($error->getCode() !== self::INDEX_NOT_FOUND) {
-                    throw $error;
-                }
+            } catch (NotFoundException) {
+                // Already absent from the schema; it is still created on the new field.
             }
 
             $this->createIndex($collection, $index->withAttributes($attributes), $indexAttributeTypes);
@@ -1671,6 +1669,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
+     * @throws NotFoundException When the collection holds no index under the key
      * @throws Exception
      */
     #[\Override]
@@ -1678,7 +1677,16 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     {
         $name = $this->getNamespace().'_'.$this->filter($collection);
         $id = $this->filter($key);
-        $this->getClient()->dropIndexes($name, [$id]);
+
+        try {
+            $this->getClient()->dropIndexes($name, [$id]);
+        } catch (MongoException $error) {
+            if ($error->getCode() === self::INDEX_NOT_FOUND) {
+                throw new NotFoundException('Index not found', $error->getCode(), $error);
+            }
+
+            throw $error;
+        }
 
         return true;
     }

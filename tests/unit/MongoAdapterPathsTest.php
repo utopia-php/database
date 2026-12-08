@@ -13,6 +13,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Type as TypeException;
 use Utopia\Database\Index;
@@ -119,16 +120,45 @@ final class MongoAdapterPathsTest extends TestCase
         $this->assertSame([], $this->argumentsOf('createIndexes'));
     }
 
-    public function testRenamingAnIndexTheSchemaDoesNotHaveFailsWithTheDriverError(): void
+    public function testDeletingAnIndexTheSchemaDoesNotHaveIsNotFound(): void
+    {
+        $driverError = new MongoException('index not found with name [by_title]', self::INDEX_NOT_FOUND);
+        $this->replies['dropIndexes'] = static fn (): never => throw $driverError;
+
+        try {
+            $this->adapter()->deleteIndex('books', 'by_title');
+            $this->fail('Deleting an index the schema does not have must report it as not found');
+        } catch (NotFoundException $exception) {
+            $this->assertSame('Index not found', $exception->getMessage());
+            $this->assertSame($driverError, $exception->getPrevious(), 'the driver error is kept');
+        }
+
+        $this->assertSame([[self::NAMESPACE.'_books', ['by_title'], []]], $this->argumentsOf('dropIndexes'));
+    }
+
+    public function testDeletingAnIndexFailingForAnotherReasonKeepsTheDriverError(): void
+    {
+        $driverError = new MongoException('not authorized', 13);
+        $this->replies['dropIndexes'] = static fn (): never => throw $driverError;
+
+        try {
+            $this->adapter()->deleteIndex('books', 'by_title');
+            $this->fail('A failed index drop must fail the delete');
+        } catch (MongoException $exception) {
+            $this->assertSame($driverError, $exception);
+        }
+    }
+
+    public function testRenamingAnIndexTheSchemaDoesNotHaveIsNotFound(): void
     {
         $this->replyWithIndexMetadata();
-        $this->replies['dropIndexes'] = static fn (): never => throw new MongoException('index not found with name [by_title]', 27);
+        $this->replies['dropIndexes'] = static fn (): never => throw new MongoException('index not found with name [by_title]', self::INDEX_NOT_FOUND);
 
         try {
             $this->adapter()->renameIndex('books', 'by_title', 'by_name');
             $this->fail('Renaming an index the schema does not have must fail');
-        } catch (MongoException $exception) {
-            $this->assertSame(27, $exception->getCode());
+        } catch (NotFoundException $exception) {
+            $this->assertSame(self::INDEX_NOT_FOUND, $exception->getCode());
         }
 
         $this->assertSame([], $this->argumentsOf('createIndexes'));

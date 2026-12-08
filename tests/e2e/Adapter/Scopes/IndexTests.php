@@ -1428,7 +1428,7 @@ trait IndexTests
         ));
 
         try {
-            $database->createDocument($collection, new Document(['$id' => 'first', 'handle' => 'chester']));
+            $database->createDocument($collection, new Document([Document::ID => 'first', 'handle' => 'chester']));
 
             $database->renameAttribute($collection, 'handle', 'alias');
             $this->assertSame(['alias'], $database->getCollection($collection)->indexes()[0]->attributes);
@@ -1438,7 +1438,7 @@ trait IndexTests
             $this->assertSame(['nickname'], $database->getCollection($collection)->indexes()[0]->attributes);
             $this->assertUniqueIndexRefusesADuplicate($database, $collection, 'nickname', 'third');
 
-            $database->createDocument($collection, new Document(['$id' => 'fourth', 'nickname' => 'oscar']));
+            $database->createDocument($collection, new Document([Document::ID => 'fourth', 'nickname' => 'oscar']));
             $this->assertSame('oscar', $database->getDocument($collection, 'fourth')->getAttribute('nickname'));
         } finally {
             $database->deleteCollection($collection);
@@ -1449,7 +1449,7 @@ trait IndexTests
     {
         $error = null;
         try {
-            $database->createDocument($collection, new Document(['$id' => $id, $attribute => 'chester']));
+            $database->createDocument($collection, new Document([Document::ID => $id, $attribute => 'chester']));
         } catch (Throwable $caught) {
             $error = $caught;
         }

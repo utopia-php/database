@@ -33,6 +33,7 @@ use Utopia\Database\RelationshipSide;
 use Utopia\Database\Role;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Validator\Authorization;
+use Utopia\Query\OrderDirection;
 
 final class RelationshipSchemaTest extends TestCase
 {
@@ -589,6 +590,153 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertEqualsCanonicalizing(['writers', 'works'], $this->attributeKeys($database, $junction));
     }
 
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  Closure(): bool  $drop
+     * @param  class-string<\Throwable>  $expected
+     */
+    #[DataProvider('failedRelationshipDrops')]
+    public function testADropTheAdapterDoesNotMakeKeepsTheUserIndexes(Closure $adapter, Closure $drop, string $expected): void
+    {
+        $database = $this->database($this->droppingRelationships($adapter(), $drop));
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $indexes = $this->indexDefinitions($database, 'books');
+        $schemaIndexes = $this->schemaIndexIds($database, 'books');
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a drop the adapter does not make must fail the delete');
+        } catch (\Throwable $error) {
+            $this->assertInstanceOf($expected, $error);
+        }
+
+        $this->assertContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every pruned index is back as it was');
+        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'books'));
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame(['title', 'author'], $this->schemaColumns($database, 'books', 'title_author'), 'the rebuilt index is replaced by the original');
+            $this->assertSame(['author'], $this->schemaColumns($database, 'books', 'by_author'));
+        }
+    }
+
+    public function testAFailedRebuildOfAPrunedIndexLeavesEveryIndexAsItWas(): void
+    {
+        /** @var bool $armed */
+        $armed = false;
+        $database = $this->database($this->memory([
+            'createIndex' => static function (string $collection, Index $index) use (&$armed): ?bool {
+                if ($armed && $index->key === 'title_author' && $index->attributes === ['title']) {
+                    throw new RuntimeException('the pruned index could not be rebuilt');
+                }
+
+                return null;
+            },
+        ]));
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $indexes = $this->indexDefinitions($database, 'books');
+        $armed = true;
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a pruned index that cannot be rebuilt must fail the delete');
+        } catch (\Throwable $error) {
+            $this->assertStringContainsString('the pruned index could not be rebuilt', $error->getMessage());
+        }
+
+        $armed = false;
+        $this->assertContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertContains('books', $this->attributeKeys($database, 'authors'));
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was');
+    }
+
+    public function testAFailedDeleteOfTheSecondPrunedIndexRestoresTheFirst(): void
+    {
+        /** @var bool $armed */
+        $armed = false;
+        $database = $this->database($this->memory([
+            'deleteIndex' => static function (string $collection, string $id) use (&$armed): ?bool {
+                if ($armed && $id === 'title_author') {
+                    throw new RuntimeException('the second pruned index could not be dropped');
+                }
+
+                return null;
+            },
+        ]));
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author']));
+        $indexes = $this->indexDefinitions($database, 'books');
+        $armed = true;
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a pruned index that cannot be dropped must fail the delete');
+        } catch (\Throwable $error) {
+            $this->assertStringContainsString('the second pruned index could not be dropped', $error->getMessage());
+        }
+
+        $armed = false;
+        $this->assertContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertSame(['author'], $this->indexAttributes($database, 'books', 'by_author'), 'the first pruned index is restored');
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was');
+    }
+
+    public function testAFailedJunctionDeleteRestoresTheLegacyIndexesOnAManyToMany(): void
+    {
+        $database = new class (new Memory(), new Cache(new None())) extends Database {
+            public bool $armed = false;
+
+            public int $junctionRestores = 0;
+
+            #[\Override]
+            public function deleteDocument(string $collection, string $id): bool
+            {
+                if ($this->armed && $collection === self::METADATA && \str_starts_with($id, '_')) {
+                    throw new RuntimeException('the junction definition could not be deleted');
+                }
+
+                return parent::deleteDocument($collection, $id);
+            }
+
+            #[\Override]
+            public function createDocument(string $collection, Document $document): Document
+            {
+                if ($this->armed && $collection === self::METADATA && \str_starts_with($document->getId(), '_')) {
+                    $this->junctionRestores++;
+                }
+
+                return parent::createDocument($collection, $document);
+            }
+        };
+        $this->prepare($database);
+        $database->createRelationship('books', Relationship::manyToMany(relatedCollection: 'authors', twoWay: true, key: 'writers', twoWayKey: 'works'));
+        $junction = $this->junction($database);
+        $database->skipValidation(fn (): Index => $database->createIndex('books', Index::key(key: 'by_writers', attributes: ['writers'])));
+        $database->skipValidation(fn (): Index => $database->createIndex('authors', Index::key(key: 'name_works', attributes: ['name', 'works'])));
+        $books = $this->indexDefinitions($database, 'books');
+        $authors = $this->indexDefinitions($database, 'authors');
+        $database->armed = true;
+
+        try {
+            $database->deleteRelationship('books', 'writers');
+            $this->fail('a junction definition that cannot be deleted must fail the delete');
+        } catch (\Throwable $error) {
+            $this->assertStringContainsString('the junction definition could not be deleted', $error->getMessage());
+        }
+
+        $database->armed = false;
+        $this->assertSame(0, $database->junctionRestores, 'a junction definition that was never deleted is not recreated');
+        $this->assertEqualsCanonicalizing(['writers', 'works'], $this->attributeKeys($database, $junction));
+        $this->assertContains('writers', $this->attributeKeys($database, 'books'));
+        $this->assertContains('works', $this->attributeKeys($database, 'authors'));
+        $this->assertSame($books, $this->indexDefinitions($database, 'books'), 'the legacy index on the parent is restored although a new one would be refused');
+        $this->assertSame($authors, $this->indexDefinitions($database, 'authors'), 'the legacy composite on the child is restored, not left rebuilt');
+    }
+
     public function testAFailedDefinitionWriteOnDeleteKeepsItsErrorWhenTheRollbackFails(): void
     {
         $failure = new RuntimeException('the definitions could not be written');
@@ -800,6 +948,34 @@ final class RelationshipSchemaTest extends TestCase
         \sort($ids);
 
         return $ids;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private function schemaColumns(Database $database, string $collection, string $key): ?array
+    {
+        foreach ($database->getSchemaIndexes($collection) as $index) {
+            if ($index->name === $key) {
+                return $index->columns;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function indexDefinitions(Database $database, string $collection): array
+    {
+        $definitions = [];
+        foreach ($database->getCollection($collection)->indexes() as $index) {
+            $definitions[$index->key] = $index->toDocument()->getArrayCopy();
+        }
+        \ksort($definitions);
+
+        return $definitions;
     }
 
     /**

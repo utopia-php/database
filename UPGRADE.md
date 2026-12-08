@@ -4,13 +4,15 @@
 when the relationship is renamed or deleted. Code that indexes no relationship attribute needs no change. A caller that
 validates a new index with `IndexDefinition::isValid()` before creating it also calls the new
 `checkRelationshipIndexes()`, and a caller of `deleteRelationship()` or `deleteCollection()` can now see
-`Exception\Duplicate` from a unique index the delete shrinks. [CHANGELOG.md](CHANGELOG.md#1050) lists every change.
+`Exception\Duplicate` from a unique index the delete shrinks. A relationship of a collection to itself now needs a
+`key` and `twoWayKey` that differ. [CHANGELOG.md](CHANGELOG.md#1050) lists every change.
 
 - [Relationship attributes in indexes](#relationship-attributes-in-indexes)
 - [Validating a new index](#validating-a-new-index)
 - [Deleting a relationship](#deleting-a-relationship)
 - [Deleting a collection](#deleting-a-collection)
 - [Renaming a relationship or attribute](#renaming-a-relationship-or-attribute)
+- [Relationships of a collection to itself](#relationships-of-a-collection-to-itself)
 
 ## Relationship attributes in indexes
 
@@ -72,11 +74,6 @@ Remove the repeated values, or delete that index, and delete the relationship ag
 those index definitions: on SQLite and MariaDB the column drop then failed, and on the other adapters the definitions
 named an attribute that no longer existed.
 
-`createRelationship()`, `updateRelationship()` and `deleteRelationship()` on a relationship of a collection to itself
-write the collection's definition once with both sides. 10.4.1 wrote it twice, so the second write lost the first
-side's change: a two-way one-to-many lost one of its attributes, a two-way many-to-one failed with
-`Invalid index attribute "{key}" not found`, and `deleteRelationship()` left the key in the definition.
-
 ## Deleting a collection
 
 `deleteCollection()` deletes its relationships as `deleteRelationship()` does, except that an index of the collection
@@ -89,6 +86,11 @@ when its table drop fails (see [Errors](#errors)); remove the repeated values an
 `deleteRelationship()` is not invoked when a collection is deleted. Run what the override adds before calling
 `deleteCollection()`, or override `deleteCollection()` as well.
 
+Deleting the related collection of a relationship, one-way included, deletes the relationship from the collection that
+remains: its attribute goes, with its column and `_index_` index where it has them, and its key leaves that collection's
+user indexes, which are pruned as above. A unique `['name', 'publisher']` on `titles` becomes a unique `['name']` when
+the `publishers` collection is deleted.
+
 ## Renaming a relationship or attribute
 
 `updateRelationship()` with a new `key` or `twoWayKey` renames the key in the attributes of every index that names it,
@@ -97,10 +99,34 @@ MongoDB, Memory and Redis kept indexing the old field, so a unique index over th
 repeated value.
 
 On MongoDB and Redis, `renameAttribute()` and `updateAttribute()` with a new `key` move the attribute's indexes to the
-new name; on MongoDB the indexes are rebuilt with the rename, also inside a transaction. 10.4.1 left them on the old
-field, so a unique index over the attribute no longer refused a repeated value. The SQL adapters and Memory already
-carried them. Every rename also rewrites an index attribute that is a path into the renamed attribute, so `old.sub`
-becomes `new.sub` on an index over an object attribute.
+new name. 10.4.1 left them on the old field, so a unique index over the attribute no longer refused a repeated value.
+The SQL adapters and Memory already carried them. Every rename also rewrites an index attribute that is a path into the
+renamed attribute, so `old.sub` becomes `new.sub` on an index over an object attribute.
+
+On MongoDB, rebuilding an index waits for the collection lock that a transaction which renamed one of its fields holds
+until it ends. Outside a transaction the indexes are rebuilt right after the rename. Inside one, the field is renamed in
+the transaction and its indexes are rebuilt once, after the outermost transaction commits; a rolled back transaction
+rebuilds nothing. A rebuild that fails then makes `commitTransaction()` throw `Exception\Index` although the transaction
+has committed, so do not retry the transaction's writes; the message names the collection whose indexes on the renamed
+fields still need rebuilding. `updateRelationship()` renames the relationship's fields outside any open transaction and
+rebuilds their indexes straight away, both keys of a relationship of a collection to itself in one rebuild.
+
+## Relationships of a collection to itself
+
+`createRelationship()` and `deleteRelationship()` on a relationship of a collection to itself write the collection's
+definition once with both sides. 10.4.1 wrote it twice, so the second write lost the first side's change: a two-way
+one-to-many lost one of its attributes, a two-way many-to-one failed with `Invalid index attribute "{key}" not found`,
+and `deleteRelationship()` left the key in the definition. `updateRelationship()` reads the definition again for each
+side and was not affected. `deleteCollection()` on such a collection deletes the relationship once; 10.4.1 tried again
+from its other attribute and failed with `Exception\NotFound` (`Relationship not found`).
+
+`createRelationship()` and `updateRelationship()` refuse a relationship of a collection to itself whose `key` and
+`twoWayKey` are the same, ignoring case, with `Exception\Duplicate` (`Related attribute already exists`). Both default
+to the collection's id, so such a relationship needs at least one of them:
+
+```php
+$database->createRelationship('people', Relationship::manyToOne('people', key: 'manager', twoWayKey: 'reports'));
+```
 
 # Upgrading from 8.1.3 to 8.1.4
 

@@ -34,6 +34,11 @@ or collections, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE
   creating them again, and prunes the related collections as `deleteRelationship()` does. It no longer calls the
   public `deleteRelationship()`, so an override of it in a subclass is not invoked. A `Duplicate` from a later
   relationship's related collection leaves the relationships deleted before it dropped while the collection remains.
+  Deleting the related collection of a relationship, one-way included, prunes its key from the user indexes of the
+  collection that remains as it drops the relationship there.
+- `createRelationship()` and `updateRelationship()` refuse a relationship of a collection to itself whose `key` and
+  `twoWayKey` are the same, ignoring case, with `Exception\Duplicate`. Both default to the collection's id, so one of
+  them must be given.
 
 ### Fixed
 
@@ -41,13 +46,17 @@ or collections, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE
   on every adapter. The definitions kept the old key, and MongoDB, Memory and Redis kept indexing the old field, so a
   unique index over the relationship stopped refusing repeated values.
 - `renameAttribute()` and `updateAttribute()` with a new `key` move the attribute's indexes to the new name on MongoDB
-  and Redis, which left them on the old field; on MongoDB the indexes are rebuilt with the rename, also inside a
-  transaction. Renames on every adapter also rewrite index attributes that are paths into the renamed attribute, such
-  as `old.sub`.
-- `createRelationship()`, `updateRelationship()` and `deleteRelationship()` on a relationship of a collection to itself
-  write the collection's definition once. Writing it twice lost the first side's change: a two-way one-to-many lost an
-  attribute, a two-way many-to-one failed with `Invalid index attribute "{key}" not found`, and `deleteRelationship()`
-  left the key in the definition.
+  and Redis, which left them on the old field. On MongoDB the indexes are rebuilt right after the rename, or once the
+  outermost transaction commits when the rename runs inside one, and a rebuild that fails then makes
+  `commitTransaction()` throw `Exception\Index` although the transaction committed. `updateRelationship()` renames the
+  fields outside any open transaction and rebuilds their indexes straight away, both keys of a relationship of a
+  collection to itself in one rebuild. Renames on every adapter also rewrite index attributes that are paths into the
+  renamed attribute, such as `old.sub`.
+- `createRelationship()` and `deleteRelationship()` on a relationship of a collection to itself write the collection's
+  definition once. Writing it twice lost the first side's change: a two-way one-to-many lost an attribute, a two-way
+  many-to-one failed with `Invalid index attribute "{key}" not found`, and `deleteRelationship()` left the key in the
+  definition. `deleteCollection()` on such a collection no longer fails with `Relationship not found` on the
+  relationship's other attribute.
 - `deleteRelationship()` no longer fails on SQLite and MariaDB when a user index names the relationship's column, and
   no longer leaves index definitions naming the deleted key on the other adapters.
 

@@ -7,6 +7,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Throwable;
 use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
+use Utopia\Database\Attribute\Update as AttributeUpdate;
 use Utopia\Database\Capability;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
@@ -21,31 +22,39 @@ use Utopia\Database\Relationship\Update;
 use Utopia\Database\RelationshipSide;
 use Utopia\Database\RelationshipType;
 use Utopia\Database\Role;
+use Utopia\Database\Storage;
 use Utopia\Query\OrderDirection;
 use Utopia\Query\Schema\IndexType;
 
 trait IndexingTests
 {
     /**
-     * @return array<string, array{RelationshipType, bool, RelationshipSide, bool}>
+     * @return array<string, array{RelationshipType, bool, RelationshipSide, ?string}>
      */
     public static function indexingRelationshipSides(): array
     {
         return [
-            'manyToMany parent' => [RelationshipType::ManyToMany, true, RelationshipSide::Parent, false],
-            'manyToMany child' => [RelationshipType::ManyToMany, true, RelationshipSide::Child, false],
-            'oneToMany parent' => [RelationshipType::OneToMany, true, RelationshipSide::Parent, false],
-            'oneToMany child' => [RelationshipType::OneToMany, true, RelationshipSide::Child, true],
-            'manyToOne parent' => [RelationshipType::ManyToOne, false, RelationshipSide::Parent, true],
-            'manyToOne child' => [RelationshipType::ManyToOne, true, RelationshipSide::Child, false],
-            'oneWay oneToOne parent' => [RelationshipType::OneToOne, false, RelationshipSide::Parent, true],
-            'oneWay oneToOne child' => [RelationshipType::OneToOne, false, RelationshipSide::Child, false],
-            'twoWay oneToOne child' => [RelationshipType::OneToOne, true, RelationshipSide::Child, true],
+            'manyToMany twoWay parent' => [RelationshipType::ManyToMany, true, RelationshipSide::Parent, 'Cannot index relationship "linked": its value is stored in a junction collection.'],
+            'manyToMany twoWay child' => [RelationshipType::ManyToMany, true, RelationshipSide::Child, 'Cannot index relationship "linkedBy": its value is stored in a junction collection.'],
+            'manyToMany oneWay parent' => [RelationshipType::ManyToMany, false, RelationshipSide::Parent, 'Cannot index relationship "linked": its value is stored in a junction collection.'],
+            'manyToMany oneWay child' => [RelationshipType::ManyToMany, false, RelationshipSide::Child, 'Cannot index relationship "linkedBy": its value is stored in a junction collection.'],
+            'oneToMany twoWay parent' => [RelationshipType::OneToMany, true, RelationshipSide::Parent, 'Cannot index relationship "linked": its value is stored on the related collection.'],
+            'oneToMany twoWay child' => [RelationshipType::OneToMany, true, RelationshipSide::Child, null],
+            'oneToMany oneWay parent' => [RelationshipType::OneToMany, false, RelationshipSide::Parent, 'Cannot index relationship "linked": its value is stored on the related collection.'],
+            'oneToMany oneWay child' => [RelationshipType::OneToMany, false, RelationshipSide::Child, null],
+            'manyToOne twoWay parent' => [RelationshipType::ManyToOne, true, RelationshipSide::Parent, null],
+            'manyToOne twoWay child' => [RelationshipType::ManyToOne, true, RelationshipSide::Child, 'Cannot index relationship "linkedBy": its value is stored on the related collection.'],
+            'manyToOne oneWay parent' => [RelationshipType::ManyToOne, false, RelationshipSide::Parent, null],
+            'manyToOne oneWay child' => [RelationshipType::ManyToOne, false, RelationshipSide::Child, 'Cannot index relationship "linkedBy": its value is stored on the related collection.'],
+            'oneToOne twoWay parent' => [RelationshipType::OneToOne, true, RelationshipSide::Parent, null],
+            'oneToOne twoWay child' => [RelationshipType::OneToOne, true, RelationshipSide::Child, null],
+            'oneToOne oneWay parent' => [RelationshipType::OneToOne, false, RelationshipSide::Parent, null],
+            'oneToOne oneWay child' => [RelationshipType::OneToOne, false, RelationshipSide::Child, 'Cannot index relationship "linkedBy": its value is stored on the related collection.'],
         ];
     }
 
     #[DataProvider('indexingRelationshipSides')]
-    public function testIndexOnARelationshipSideNeedsAStoredValue(RelationshipType $type, bool $twoWay, RelationshipSide $side, bool $stores): void
+    public function testIndexOnARelationshipSideNeedsAStoredValue(RelationshipType $type, bool $twoWay, RelationshipSide $side, ?string $message): void
     {
         $database = $this->getDatabase();
         if (! $database->getAdapter()->hasFeature(Feature\Relationships::class)) {
@@ -58,19 +67,14 @@ trait IndexingTests
         $children = $this->createIndexingCollection($database, 'ixItems_');
 
         try {
-            $database->createRelationship($parents, match ($type) {
-                RelationshipType::OneToOne => Relationship::oneToOne($children, key: 'linked', twoWay: $twoWay, twoWayKey: 'linkedBy'),
-                RelationshipType::OneToMany => Relationship::oneToMany($children, key: 'linked', twoWay: $twoWay, twoWayKey: 'linkedBy'),
-                RelationshipType::ManyToOne => Relationship::manyToOne($children, key: 'linked', twoWay: $twoWay, twoWayKey: 'linkedBy'),
-                RelationshipType::ManyToMany => Relationship::manyToMany($children, key: 'linked', twoWay: $twoWay, twoWayKey: 'linkedBy'),
-            });
+            $database->createRelationship($parents, $this->indexingRelationship($type, $children, 'linked', 'linkedBy', $twoWay));
 
             [$collection, $key] = $side === RelationshipSide::Parent ? [$parents, 'linked'] : [$children, 'linkedBy'];
             $index = Index::key(key: 'by_link', attributes: [$key, 'name']);
 
-            if ($stores) {
+            if ($message === null || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
                 $database->createIndex($collection, $index);
-                $this->assertSame([$key, 'name'], $this->findIndexingIndex($database, $collection, 'by_link')?->attributes, 'An index on a relationship side that stores a value must be created');
+                $this->assertSame([$key, 'name'], $this->findIndexingIndex($database, $collection, 'by_link')?->attributes, 'An index on a relationship side that stores a value, or on an adapter without defined attributes, must be created');
 
                 return;
             }
@@ -78,7 +82,7 @@ trait IndexingTests
             $error = $this->captureIndexingError(static fn () => $database->createIndex($collection, $index));
 
             $this->assertInstanceOf(IndexException::class, $error, 'An index on a relationship side that stores no value must be refused as an Index error');
-            $this->assertSame('Index attribute "'.$key.'" is a relationship that stores no value on this collection', $error->getMessage());
+            $this->assertSame($message, $error->getMessage());
             $this->assertNull($this->findIndexingIndex($database, $collection, 'by_link'), 'A refused index must leave no metadata behind');
         } finally {
             $this->dropIndexingCollections($database, $parents, $children);
@@ -712,6 +716,452 @@ trait IndexingTests
         }
     }
 
+    /**
+     * @return array<string, array{RelationshipType, list<OrderDirection>}>
+     */
+    public static function indexingRelationshipIndexTwins(): array
+    {
+        return [
+            'manyToOne key without orders' => [RelationshipType::ManyToOne, []],
+            'manyToOne key with ascending orders' => [RelationshipType::ManyToOne, [OrderDirection::Asc, OrderDirection::Asc]],
+            'oneToOne unique without orders' => [RelationshipType::OneToOne, []],
+            'oneToOne unique with ascending orders' => [RelationshipType::OneToOne, [OrderDirection::Asc, OrderDirection::Asc]],
+        ];
+    }
+
+    /**
+     * @param  list<OrderDirection>  $orders
+     */
+    #[DataProvider('indexingRelationshipIndexTwins')]
+    public function testAPrunedIndexIdenticalToARelationshipIndexIsDeleted(RelationshipType $type, array $orders): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $books = $this->createIndexingCollection($database, 'ixBooks_');
+        $authors = $this->createIndexingCollection($database, 'ixAuthors_');
+        $shelves = $this->createIndexingCollection($database, 'ixShelves_');
+
+        try {
+            $database->createRelationship($books, $this->indexingRelationship($type, $authors, 'author', 'books'));
+            $database->createRelationship($books, Relationship::manyToOne($shelves, key: 'shelf', twoWayKey: 'shelved'));
+
+            $indexType = $type === RelationshipType::OneToOne ? IndexType::Unique : IndexType::Key;
+            $database->createIndex($books, $indexType === IndexType::Unique
+                ? Index::unique(key: 'author_shelf', attributes: ['author', 'shelf'], orders: $orders)
+                : Index::key(key: 'author_shelf', attributes: ['author', 'shelf'], orders: $orders));
+
+            $database->deleteRelationship($books, 'shelf');
+
+            $this->assertNotContains('shelf', $this->indexingAttributeKeys($database, $books));
+            $this->assertSame(['_index_author'], $this->indexingIndexOrder($database, $books), 'A pruned index of the same type, attributes and orders as the index of a relationship, unset orders read as ascending, must be deleted as a duplicate');
+
+            $relationshipIndex = $this->findIndexingIndex($database, $books, '_index_author');
+            $this->assertNotNull($relationshipIndex);
+            $this->assertSame($indexType, $relationshipIndex->type);
+            $this->assertSame(['author'], $relationshipIndex->attributes);
+            $this->assertIndexingSchemaMatches($database, $books, 'shelf');
+
+            $database->createIndex($books, Index::key(key: 'author_shelf', attributes: ['name']));
+            $this->assertSame(['_index_author', 'author_shelf'], $this->indexingIndexOrder($database, $books), 'The key of an index deleted as a duplicate of a relationship index must be reusable');
+        } finally {
+            $this->dropIndexingCollections($database, $books, $authors, $shelves);
+        }
+    }
+
+    /**
+     * @return array<string, array{list<OrderDirection>}>
+     */
+    public static function indexingRelationshipIndexOrders(): array
+    {
+        return [
+            'without orders' => [[]],
+            'with ascending orders' => [[OrderDirection::Asc, OrderDirection::Asc]],
+        ];
+    }
+
+    /**
+     * @param  list<OrderDirection>  $orders
+     */
+    #[DataProvider('indexingRelationshipIndexOrders')]
+    public function testAPrunedKeyBesideAUniqueRelationshipIndexIsRebuiltOrRefusedWhole(array $orders): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $books = $this->createIndexingCollection($database, 'ixBooks_');
+        $authors = $this->createIndexingCollection($database, 'ixAuthors_');
+        $shelves = $this->createIndexingCollection($database, 'ixShelves_');
+
+        try {
+            $database->createRelationship($books, Relationship::oneToOne($authors, key: 'author', twoWayKey: 'book'));
+            $database->createRelationship($books, Relationship::manyToOne($shelves, key: 'shelf', twoWayKey: 'shelved'));
+            $database->createIndex($books, Index::key(key: 'author_shelf', attributes: ['author', 'shelf'], orders: $orders));
+
+            foreach (['a1', 'a2'] as $id) {
+                $database->createDocument($authors, new Document([Document::ID => $id, 'name' => $id]));
+            }
+            $database->createDocument($shelves, new Document([Document::ID => 's1', 'name' => 's1']));
+            $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'author' => 'a1', 'shelf' => 's1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'author' => 'a2', 'shelf' => 's1']));
+
+            $original = ['_index_author', '_index_shelf', 'author_shelf'];
+            $this->assertSame($original, $this->indexingIndexOrder($database, $books));
+
+            $error = $this->captureIndexingError(static fn () => $database->deleteRelationship($books, 'shelf'));
+
+            if ($error !== null) {
+                $this->assertInstanceOf(DuplicateException::class, $error, 'An engine refusing a rebuilt key beside an equivalent unique index must refuse the delete as a Duplicate');
+                $this->assertFalse($database->getAdapter()->supports(Capability::IndexIdentical), 'An adapter that holds identical indexes must rebuild the pruned key beside the unique relationship index');
+                $this->assertContains('shelf', $this->indexingAttributeKeys($database, $books), 'A refused delete must keep the relationship');
+                $this->assertContains('shelved', $this->indexingAttributeKeys($database, $shelves), 'A refused delete must keep the inverse of the relationship');
+                $this->assertSame($original, $this->indexingIndexOrder($database, $books), 'A refused delete must restore every index in its original order');
+
+                $restored = $this->findIndexingIndex($database, $books, 'author_shelf');
+                $this->assertNotNull($restored);
+                $this->assertSame(IndexType::Key, $restored->type);
+                $this->assertSame(['author', 'shelf'], $restored->attributes);
+                $this->assertSame($orders, $restored->orders);
+                $this->assertIndexingSchemaMatches($database, $books);
+                $this->assertSame('s1', $this->indexingRelatedId($database->getDocument($books, 'b1')->getAttribute('shelf')));
+
+                return;
+            }
+
+            $this->assertNotContains('shelf', $this->indexingAttributeKeys($database, $books));
+            $this->assertSame(['_index_author', 'author_shelf'], $this->indexingIndexOrder($database, $books), 'A pruned key beside a unique relationship index on the same attributes must be rebuilt in place, not deleted');
+
+            $rebuilt = $this->findIndexingIndex($database, $books, 'author_shelf');
+            $this->assertNotNull($rebuilt);
+            $this->assertSame(IndexType::Key, $rebuilt->type);
+            $this->assertSame(['author'], $rebuilt->attributes);
+            $this->assertSame(\array_slice($orders, 0, 1), $rebuilt->orders);
+
+            $relationshipIndex = $this->findIndexingIndex($database, $books, '_index_author');
+            $this->assertNotNull($relationshipIndex);
+            $this->assertSame(IndexType::Unique, $relationshipIndex->type);
+            $this->assertIndexingSchemaMatches($database, $books, 'shelf');
+        } finally {
+            $this->dropIndexingCollections($database, $books, $authors, $shelves);
+        }
+    }
+
+    /**
+     * @return array<string, array{bool, ?string}>
+     */
+    public static function indexingOneWayFlips(): array
+    {
+        return [
+            'from the parent' => [false, null],
+            'from the child' => [true, null],
+            'from the parent renaming the child key' => [false, 'holder'],
+            'from the child renaming the child key' => [true, 'holder'],
+        ];
+    }
+
+    #[DataProvider('indexingOneWayFlips')]
+    public function testMakingAOneToOneOneWayShrinksEveryChildIndex(bool $fromChild, ?string $rename): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        [$owners, $partners] = $this->createIndexingPartnership($database);
+        $childKey = $rename ?? 'owner';
+
+        try {
+            $database->createAttribute($partners, Attribute::string(key: 'tag', size: 64));
+            $database->createIndex($partners, Index::key(key: 'owner_tag', attributes: ['owner', 'tag'], orders: [OrderDirection::Desc, OrderDirection::Desc]));
+            $database->createIndex($partners, Index::key(key: 'alpha_tag', attributes: ['tag']));
+            $this->assertSame(['_index_owner', 'owner_name', 'owner_tag', 'alpha_tag'], $this->indexingIndexOrder($database, $partners));
+
+            $database->updateRelationship(
+                $fromChild ? $partners : $owners,
+                $fromChild ? 'owner' : 'partner',
+                $fromChild ? new Update(key: $rename, twoWay: false) : new Update(twoWayKey: $rename, twoWay: false),
+            );
+
+            $this->assertFalse($this->indexingRelationshipOf($database, $owners, 'partner')->twoWay, 'The parent side must be one-way after the flip');
+            $this->assertFalse($this->indexingRelationshipOf($database, $partners, $childKey)->twoWay, 'The child side must be one-way after the flip');
+            if ($rename !== null) {
+                $this->assertNotContains('owner', $this->indexingAttributeKeys($database, $partners), 'A flip combined with a rename must rename the child key');
+            }
+
+            $this->assertSame(['owner_name', 'owner_tag', 'alpha_tag'], $this->indexingIndexOrder($database, $partners), 'Making a one-to-one one-way must shrink every child index naming the child key, its own index included, keeping the positions of the rest');
+
+            $shrunk = $this->findIndexingIndex($database, $partners, 'owner_name');
+            $this->assertNotNull($shrunk);
+            $this->assertSame(IndexType::Unique, $shrunk->type);
+            $this->assertSame(['name'], $shrunk->attributes);
+
+            $pruned = $this->findIndexingIndex($database, $partners, 'owner_tag');
+            $this->assertNotNull($pruned);
+            $this->assertSame(['tag'], $pruned->attributes);
+            $this->assertSame([OrderDirection::Desc], $pruned->orders);
+
+            $this->assertSame(['_index_partner', 'partner_name'], $this->indexingIndexOrder($database, $owners), 'Making a one-to-one one-way must leave the parent indexes alone');
+            $this->assertSame(['partner', 'name'], $this->findIndexingIndex($database, $owners, 'partner_name')?->attributes);
+
+            $this->assertIndexingSchemaMatches($database, $partners, 'owner', $childKey);
+            $this->assertIndexingSchemaMatches($database, $owners);
+
+            $this->assertSame(128, $database->updateAttribute($partners, 'name', new AttributeUpdate(size: 128))->size, 'An attribute that shared an index with the child key must stay updatable after the flip');
+
+            $error = $this->captureIndexingError(static fn () => $database->createIndex($partners, Index::key(key: 'by_child', attributes: [$childKey])));
+
+            if ($database->getAdapter()->supports(Capability::DefinedAttributes)) {
+                $this->assertInstanceOf(IndexException::class, $error, 'An index on the child key of a one-way one-to-one must be refused');
+                $this->assertSame('Cannot index relationship "'.$childKey.'": its value is stored on the related collection.', $error->getMessage());
+                $this->assertNull($this->findIndexingIndex($database, $partners, 'by_child'), 'A refused index must leave no metadata behind');
+            } else {
+                $this->assertNull($error, 'An adapter without defined attributes must accept an index on the child key');
+                $this->assertSame([$childKey], $this->findIndexingIndex($database, $partners, 'by_child')?->attributes);
+            }
+
+            $this->assertSame('c1', $this->indexingRelatedId($database->getDocument($owners, 'o1')->getAttribute('partner')), 'The parent must keep its value after the flip');
+        } finally {
+            $this->dropIndexingCollections($database, $partners, $owners);
+        }
+    }
+
+    public function testAOneWayFlipRefusedByAShrunkUniqueIndexKeepsEverything(): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        [$owners, $partners] = $this->createIndexingPartnership($database);
+
+        try {
+            $database->createDocument($partners, new Document([Document::ID => 'c2', 'name' => 'alpha']));
+
+            $original = ['_index_owner', 'owner_name'];
+            $this->assertSame($original, $this->indexingIndexOrder($database, $partners));
+
+            $this->assertInstanceOf(
+                DuplicateException::class,
+                $this->captureIndexingError(static fn () => $database->updateRelationship($owners, 'partner', new Update(twoWay: false))),
+                'Making a one-to-one one-way whose shrunk child unique index the data violates must be refused as a Duplicate',
+            );
+
+            $this->assertTrue($this->indexingRelationshipOf($database, $owners, 'partner')->twoWay, 'A refused flip must keep the parent side two-way');
+            $this->assertTrue($this->indexingRelationshipOf($database, $partners, 'owner')->twoWay, 'A refused flip must keep the child side two-way');
+            $this->assertSame($original, $this->indexingIndexOrder($database, $partners), 'A refused flip must restore every child index in its original order');
+            $this->assertSame(['owner'], $this->findIndexingIndex($database, $partners, '_index_owner')?->attributes);
+            $this->assertSame(['owner', 'name'], $this->findIndexingIndex($database, $partners, 'owner_name')?->attributes, 'A refused flip must leave the original index metadata');
+            $this->assertIndexingSchemaMatches($database, $partners);
+
+            $this->assertSame('o1', $this->indexingRelatedId($database->getDocument($partners, 'c1')->getAttribute('owner')), 'A refused flip must keep the child value');
+            $database->createDocument($partners, new Document([Document::ID => 'c3', 'name' => 'beta']));
+        } finally {
+            $this->dropIndexingCollections($database, $partners, $owners);
+        }
+    }
+
+    /**
+     * @return array<string, array{RelationshipType, bool, RelationshipSide}>
+     */
+    public static function indexingCollectionCascades(): array
+    {
+        $cases = [];
+        foreach (RelationshipType::cases() as $type) {
+            foreach ([true, false] as $twoWay) {
+                foreach (RelationshipSide::cases() as $deleted) {
+                    $cases[$type->value.' '.($twoWay ? 'twoWay' : 'oneWay').' deleting the '.$deleted->value] = [$type, $twoWay, $deleted];
+                }
+            }
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('indexingCollectionCascades')]
+    public function testDeletingACollectionShrinksTheIndexesOfItsRelatedCollection(RelationshipType $type, bool $twoWay, RelationshipSide $deleted): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $parents = $this->createIndexingCollection($database, 'ixOwners_');
+        $children = $this->createIndexingCollection($database, 'ixItems_');
+        $relationship = $this->indexingRelationship($type, $children, 'linked', 'linkedBy', $twoWay);
+        $survivorSide = $deleted === RelationshipSide::Parent ? RelationshipSide::Child : RelationshipSide::Parent;
+        [$doomed, $doomedKey] = $deleted === RelationshipSide::Parent ? [$parents, 'linked'] : [$children, 'linkedBy'];
+        [$survivor, $survivorKey] = $deleted === RelationshipSide::Parent ? [$children, 'linkedBy'] : [$parents, 'linked'];
+        $stored = $relationship->hasColumn($survivorSide);
+
+        try {
+            $database->createRelationship($parents, $relationship);
+
+            if ($relationship->hasColumn($deleted)) {
+                $database->createIndex($doomed, Index::key(key: 'by_link', attributes: [$doomedKey, 'name']));
+            }
+
+            $database->createIndex($survivor, Index::key(key: 'zeta_name', attributes: ['name'], orders: [OrderDirection::Desc]));
+            if ($stored) {
+                $database->createIndex($survivor, Index::unique(key: 'by_link', attributes: [$survivorKey, 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+            }
+
+            $database->createDocument($survivor, new Document([Document::ID => 'v1', 'name' => 'alpha']));
+            $database->createDocument($survivor, new Document([Document::ID => 'v2', 'name' => 'beta']));
+
+            $database->deleteCollection($doomed);
+
+            $this->assertNull($database->findCollection($doomed));
+            $this->assertSame(['name'], $this->indexingAttributeKeys($database, $survivor), 'Deleting a collection must remove its relationship from the related collection');
+            $this->assertSame($stored ? ['zeta_name', 'by_link'] : ['zeta_name'], $this->indexingIndexOrder($database, $survivor), 'Deleting a collection must delete the relationship index of the related collection and shrink its other indexes in place');
+
+            if ($stored) {
+                $rebuilt = $this->findIndexingIndex($database, $survivor, 'by_link');
+                $this->assertNotNull($rebuilt);
+                $this->assertSame(IndexType::Unique, $rebuilt->type);
+                $this->assertSame(['name'], $rebuilt->attributes);
+                $this->assertSame([OrderDirection::Asc], $rebuilt->orders);
+            }
+
+            $this->assertIndexingSchemaForgets($database, $survivor, $survivorKey);
+            $this->assertIndexingSchemaMatches($database, $survivor, $survivorKey);
+
+            if ($stored) {
+                $this->assertInstanceOf(
+                    DuplicateException::class,
+                    $this->captureIndexingError(static fn () => $database->createDocument($survivor, new Document([Document::ID => 'v3', 'name' => 'alpha']))),
+                    'The related collection unique rebuilt without the relationship must still be unique',
+                );
+            }
+            $database->createDocument($survivor, new Document([Document::ID => 'v4', 'name' => 'gamma']));
+        } finally {
+            $this->dropIndexingCollections($database, $parents, $children);
+        }
+    }
+
+    public function testDeletingACollectionShrinksAnIndexOverSeveralOfItsRelationships(): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $authors = $this->createIndexingCollection($database, 'ixAuthors_');
+        $books = $this->createIndexingCollection($database, 'ixBooks_');
+
+        try {
+            $database->createRelationship($authors, Relationship::oneToMany($books, key: 'written', twoWay: true, twoWayKey: 'writer'));
+            $database->createRelationship($authors, Relationship::oneToMany($books, key: 'edited', twoWay: true, twoWayKey: 'editor'));
+            $database->createIndex($books, Index::unique(key: 'credits', attributes: ['writer', 'editor', 'name'], orders: [OrderDirection::Desc, OrderDirection::Desc, OrderDirection::Asc]));
+            $this->assertSame(['_index_writer', '_index_editor', 'credits'], $this->indexingIndexOrder($database, $books));
+
+            foreach (['a1', 'a2'] as $id) {
+                $database->createDocument($authors, new Document([Document::ID => $id, 'name' => $id]));
+            }
+            $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'writer' => 'a1', 'editor' => 'a2']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Emma', 'writer' => 'a2', 'editor' => 'a1']));
+
+            $database->deleteCollection($authors);
+
+            $this->assertNull($database->findCollection($authors));
+            $this->assertSame(['name'], $this->indexingAttributeKeys($database, $books), 'Deleting a collection must remove every one of its relationships from the related collection');
+            $this->assertSame(['credits'], $this->indexingIndexOrder($database, $books), 'Deleting a collection must shrink an index over several of its relationships and delete their own indexes');
+
+            $credits = $this->findIndexingIndex($database, $books, 'credits');
+            $this->assertNotNull($credits);
+            $this->assertSame(IndexType::Unique, $credits->type);
+            $this->assertSame(['name'], $credits->attributes);
+            $this->assertSame([OrderDirection::Asc], $credits->orders);
+
+            $this->assertIndexingSchemaForgets($database, $books, 'writer', 'editor');
+            $this->assertIndexingSchemaMatches($database, $books, 'writer', 'editor');
+
+            $this->assertInstanceOf(
+                DuplicateException::class,
+                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune']))),
+                'An index shrunk of several relationships must still be unique',
+            );
+        } finally {
+            $this->dropIndexingCollections($database, $books, $authors);
+        }
+    }
+
+    public function testACollectionDeleteRefusedByAShrunkUniqueIndexKeepsEveryRelationship(): void
+    {
+        $database = $this->getDatabase();
+        if (! $this->supportsIndexingRelationships($database)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $authors = $this->createIndexingCollection($database, 'ixAuthors_');
+        $shelves = $this->createIndexingCollection($database, 'ixShelves_');
+        $books = $this->createIndexingCollection($database, 'ixBooks_');
+
+        try {
+            $database->createRelationship($authors, Relationship::oneToMany($shelves, key: 'shelves', twoWay: true, twoWayKey: 'keeper'));
+            $database->createRelationship($authors, Relationship::oneToMany($books, key: 'written', twoWay: true, twoWayKey: 'writer'));
+            $database->createIndex($shelves, Index::unique(key: 'keeper_name', attributes: ['keeper', 'name']));
+            $database->createIndex($shelves, Index::key(key: 'by_name', attributes: ['name'], orders: [OrderDirection::Desc]));
+            $database->createIndex($books, Index::unique(key: 'writer_name', attributes: ['writer', 'name']));
+
+            foreach (['a1', 'a2'] as $id) {
+                $database->createDocument($authors, new Document([Document::ID => $id, 'name' => $id]));
+            }
+            $database->createDocument($shelves, new Document([Document::ID => 's1', 'name' => 'top', 'keeper' => 'a1']));
+            $database->createDocument($books, new Document([Document::ID => 'b1', 'name' => 'Dune', 'writer' => 'a1']));
+            $database->createDocument($books, new Document([Document::ID => 'b2', 'name' => 'Dune', 'writer' => 'a2']));
+
+            $shelfIndexes = ['_index_keeper', 'keeper_name', 'by_name'];
+            $bookIndexes = ['_index_writer', 'writer_name'];
+            $this->assertSame($shelfIndexes, $this->indexingIndexOrder($database, $shelves));
+            $this->assertSame($bookIndexes, $this->indexingIndexOrder($database, $books));
+
+            $this->assertInstanceOf(
+                DuplicateException::class,
+                $this->captureIndexingError(static fn () => $database->deleteCollection($authors)),
+                'Deleting a collection whose related collection unique index the data violates once shrunk must be refused as a Duplicate',
+            );
+
+            $this->assertNotNull($database->findCollection($authors), 'A refused collection delete must keep the collection');
+            $this->assertSame(['name', 'shelves', 'written'], $this->indexingAttributeKeys($database, $authors), 'A refused collection delete must keep every relationship');
+            $this->assertContains('keeper', $this->indexingAttributeKeys($database, $shelves));
+            $this->assertContains('writer', $this->indexingAttributeKeys($database, $books));
+            $this->assertSame($shelfIndexes, $this->indexingIndexOrder($database, $shelves), 'A refused collection delete must restore the indexes it already shrank on another related collection, in order');
+            $this->assertSame($bookIndexes, $this->indexingIndexOrder($database, $books), 'A refused collection delete must restore the indexes of the violated collection, in order');
+            $this->assertSame(['keeper', 'name'], $this->findIndexingIndex($database, $shelves, 'keeper_name')?->attributes);
+            $this->assertSame(['writer', 'name'], $this->findIndexingIndex($database, $books, 'writer_name')?->attributes);
+            $this->assertIndexingSchemaMatches($database, $shelves);
+            $this->assertIndexingSchemaMatches($database, $books);
+
+            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($shelves, 's1')->getAttribute('keeper')));
+            $this->assertSame('a1', $this->indexingRelatedId($database->getDocument($books, 'b1')->getAttribute('writer')));
+            $this->assertInstanceOf(
+                DuplicateException::class,
+                $this->captureIndexingError(static fn () => $database->createDocument($books, new Document([Document::ID => 'b3', 'name' => 'Dune', 'writer' => 'a1']))),
+                'A refused collection delete must leave the original unique index enforced',
+            );
+        } finally {
+            $this->dropIndexingCollections($database, $books, $shelves, $authors);
+        }
+    }
+
     private function supportsIndexingRelationships(Database $database): bool
     {
         return $database->getAdapter()->hasFeature(Feature\Relationships::class)
@@ -819,9 +1269,65 @@ trait IndexingTests
             $this->assertNotContains(\strtolower($column->name), $forgotten, 'The engine must no longer hold the column '.$column->name);
         }
 
+        $this->assertIndexingSchemaUnindexed($database, $collection, ...$keys);
+    }
+
+    private function assertIndexingSchemaUnindexed(Database $database, string $collection, string ...$keys): void
+    {
+        $forgotten = \array_map(\strtolower(...), $keys);
+
         foreach ($database->getSchemaIndexes($collection) as $index) {
             $this->assertSame([], \array_values(\array_intersect(\array_map(\strtolower(...), $index->columns), $forgotten)), 'The engine index '.$index->name.' must no longer cover a forgotten column');
         }
+    }
+
+    private function assertIndexingSchemaMatches(Database $database, string $collection, string ...$removed): void
+    {
+        if (! $database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+            return;
+        }
+
+        $physical = [];
+        foreach ($database->getSchemaIndexes($collection) as $index) {
+            $columns = \array_values(\array_filter(
+                \array_map(\strtolower(...), $index->columns),
+                static fn (string $column): bool => $column !== Storage::TENANT,
+            ));
+            $physical[] = \implode(',', $columns);
+        }
+
+        $expected = [];
+        foreach ($database->getCollection($collection)->indexes() as $index) {
+            $columns = \implode(',', \array_map(\strtolower(...), $index->attributes));
+            $expected[$columns] = ($expected[$columns] ?? 0) + 1;
+        }
+
+        foreach ($expected as $columns => $count) {
+            $this->assertSame($count, \count(\array_keys($physical, (string) $columns, true)), 'The engine must hold one index on ('.$columns.') for each index on them in the metadata');
+        }
+
+        $this->assertIndexingSchemaUnindexed($database, $collection, ...$removed);
+    }
+
+    private function indexingRelationship(RelationshipType $type, string $related, string $key, string $twoWayKey, bool $twoWay = false): Relationship
+    {
+        return match ($type) {
+            RelationshipType::OneToOne => Relationship::oneToOne($related, key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::OneToMany => Relationship::oneToMany($related, key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::ManyToOne => Relationship::manyToOne($related, key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::ManyToMany => Relationship::manyToMany($related, key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+        };
+    }
+
+    private function indexingRelationshipOf(Database $database, string $collection, string $key): Relationship
+    {
+        foreach ($database->getCollection($collection)->attributes() as $attribute) {
+            if ($attribute->key === $key && $attribute->relationship !== null) {
+                return $attribute->relationship;
+            }
+        }
+
+        $this->fail('The relationship '.$key.' was not found on '.$collection);
     }
 
     /**

@@ -1405,6 +1405,59 @@ trait IndexTests
         }
     }
 
+    public function testRenamedAttributeKeepsItsUniqueIndex(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::IndexUnique)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'renamedUniqueIndex';
+        $database->createCollection(Collection::create(
+            id: $collection,
+            attributes: [Attribute::string(key: 'handle', size: 64)],
+            indexes: [Index::unique(key: 'unique_handle', attributes: ['handle'])],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any()),
+            ],
+            documentSecurity: false,
+        ));
+
+        try {
+            $database->createDocument($collection, new Document(['$id' => 'first', 'handle' => 'chester']));
+
+            $database->renameAttribute($collection, 'handle', 'alias');
+            $this->assertSame(['alias'], $database->getCollection($collection)->indexes()[0]->attributes);
+            $this->assertUniqueIndexRefusesADuplicate($database, $collection, 'alias', 'second');
+
+            $database->updateAttribute($collection, 'alias', new Update(key: 'nickname'));
+            $this->assertSame(['nickname'], $database->getCollection($collection)->indexes()[0]->attributes);
+            $this->assertUniqueIndexRefusesADuplicate($database, $collection, 'nickname', 'third');
+
+            $database->createDocument($collection, new Document(['$id' => 'fourth', 'nickname' => 'oscar']));
+            $this->assertSame('oscar', $database->getDocument($collection, 'fourth')->getAttribute('nickname'));
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    private function assertUniqueIndexRefusesADuplicate(Database $database, string $collection, string $attribute, string $id): void
+    {
+        $error = null;
+        try {
+            $database->createDocument($collection, new Document(['$id' => $id, $attribute => 'chester']));
+        } catch (Throwable $caught) {
+            $error = $caught;
+        }
+
+        $this->assertInstanceOf(DuplicateException::class, $error, 'A unique index must still refuse a duplicate after its attribute is renamed to '.$attribute);
+        $this->assertTrue($database->getDocument($collection, $id)->isEmpty(), 'A refused duplicate must not be stored');
+    }
+
     /**
      * @return list<string>|null The index's columns without the tenant column, or null when the schema does not list it
      */

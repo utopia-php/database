@@ -7,6 +7,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Swoole\Coroutine;
 use Swoole\Runtime;
 use Tests\E2E\Adapter\Scopes\Relationships\ChildSideTests;
+use Tests\E2E\Adapter\Scopes\Relationships\IndexingTests;
 use Tests\E2E\Adapter\Scopes\Relationships\ManyToManyTests;
 use Tests\E2E\Adapter\Scopes\Relationships\ManyToOneTests;
 use Tests\E2E\Adapter\Scopes\Relationships\NestedPreparationTests;
@@ -42,6 +43,7 @@ use function Swoole\Coroutine\run;
 trait RelationshipTests
 {
     use ChildSideTests;
+    use IndexingTests;
     use ManyToManyTests;
     use ManyToOneTests;
     use NestedPreparationTests;

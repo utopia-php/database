@@ -415,14 +415,10 @@ trait Indexes
             $id = $definition->getId();
 
             $removed = \array_fill_keys(\array_map(\strtolower(...), $keys), true);
+            $dangling = $id !== $deleting && $this->adapter->supports(Capability::DefinedAttributes);
             $declared = [];
-            $objects = [];
-            foreach ($definition->attributes() as $attribute) {
-                $name = \strtolower($attribute->key);
-                $declared[$name] = true;
-                if ($attribute->type === ColumnType::Object && isset($removed[$name])) {
-                    $objects[] = $name;
-                }
+            foreach ([...self::internalAttributesFor(true), ...$definition->attributes()] as $attribute) {
+                $declared[\strtolower($attribute->key)] = $attribute->type;
             }
 
             $indexes = $definition->indexes();
@@ -430,7 +426,7 @@ trait Indexes
             foreach ($indexes as $position => $index) {
                 $positions = [];
                 foreach ($index->attributes as $offset => $indexed) {
-                    if (self::isRemoved(\strtolower($indexed), $removed, $objects, $declared)) {
+                    if (self::isRemoved(\strtolower($indexed), $removed, $declared, $dangling)) {
                         $positions[] = $offset;
                     }
                 }
@@ -624,10 +620,9 @@ trait Indexes
 
     /**
      * @param  array<string, true>  $removed
-     * @param  list<string>  $objects
-     * @param  array<string, true>  $declared
+     * @param  array<string, ColumnType>  $declared
      */
-    private static function isRemoved(string $indexed, array $removed, array $objects, array $declared): bool
+    private static function isRemoved(string $indexed, array $removed, array $declared, bool $dangling): bool
     {
         if (isset($removed[$indexed])) {
             return true;
@@ -637,13 +632,12 @@ trait Indexes
             return false;
         }
 
-        foreach ($objects as $object) {
-            if (\str_starts_with($indexed, $object.'.')) {
-                return true;
-            }
+        $base = \explode('.', $indexed, 2)[0];
+        if ($base !== $indexed && ($declared[$base] ?? null) === ColumnType::Object) {
+            return isset($removed[$base]);
         }
 
-        return false;
+        return $dangling;
     }
 
     /**

@@ -160,6 +160,288 @@ trait IndexTests
         $database->deleteCollection('indexLengths');
     }
 
+    public function testDeleteAttributeShrinksAnIndexInPlace(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'shrinkInPlace';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+            Attribute::string(key: 'c', size: 64),
+        ], indexes: [
+            Index::key(key: 'first', attributes: ['c'], orders: [OrderDirection::Desc]),
+            Index::key(key: 'triple', attributes: ['a', 'b', 'c'], lengths: [16, 32, 8], orders: [OrderDirection::Asc, OrderDirection::Desc, OrderDirection::Asc]),
+            Index::key(key: 'last', attributes: ['a'], orders: [OrderDirection::Desc]),
+        ]));
+
+        try {
+            $database->deleteAttribute($collection, 'b');
+
+            $this->assertSame(['first', 'triple', 'last'], $this->getIndexKeys($database, $collection), 'The shrunk index must keep its stored position');
+            $triple = $this->getShrinkIndex($database, $collection, 'triple');
+            $this->assertSame(IndexType::Key, $triple->type);
+            $this->assertSame(['a', 'c'], $triple->attributes);
+            $this->assertSame([16, 8], $triple->lengths, 'The length of each remaining attribute must stay at its position');
+            $this->assertSame([OrderDirection::Asc, OrderDirection::Asc], $triple->orders, 'The order of each remaining attribute must stay at its position');
+
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertSame(['a', 'c'], $this->getSchemaIndexColumns($database, $collection, 'triple'), 'The engine must hold the shrunk index on the remaining columns');
+                $this->assertSame(['c'], $this->getSchemaIndexColumns($database, $collection, 'first'));
+                $this->assertSame(['a'], $this->getSchemaIndexColumns($database, $collection, 'last'));
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeDropsAnIndexLeftWithNoAttribute(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'shrinkToNothing';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], indexes: [
+            Index::key(key: 'solo', attributes: ['b']),
+        ]));
+
+        try {
+            $database->deleteAttribute($collection, 'b');
+
+            $this->assertSame([], $this->getIndexKeys($database, $collection), 'An index whose only attribute is deleted must be dropped');
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertNull($this->getSchemaIndexColumns($database, $collection, 'solo'), 'No index may be left in the schema, on the tenant column alone or otherwise');
+            }
+
+            $database->createIndex($collection, Index::key(key: 'solo', attributes: ['a']));
+
+            $this->assertSame(['a'], $this->getShrinkIndex($database, $collection, 'solo')->attributes, 'The key of the dropped index must be free for another index');
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertSame(['a'], $this->getSchemaIndexColumns($database, $collection, 'solo'));
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeDropsAShrunkIndexIdenticalToAnother(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'shrinkToDuplicate';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], indexes: [
+            Index::key(key: 'pair', attributes: ['a', 'b'], orders: [OrderDirection::Asc, OrderDirection::Desc]),
+            Index::key(key: 'single', attributes: ['b'], orders: [OrderDirection::Desc]),
+        ]));
+
+        try {
+            $database->deleteAttribute($collection, 'a');
+
+            $this->assertSame(['single'], $this->getIndexKeys($database, $collection), 'A shrunk index with the type, attributes and orders of another must be dropped');
+            $this->assertSame([OrderDirection::Desc], $this->getShrinkIndex($database, $collection, 'single')->orders);
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertNull($this->getSchemaIndexColumns($database, $collection, 'pair'));
+                $this->assertSame(['b'], $this->getSchemaIndexColumns($database, $collection, 'single'));
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeComparesAMissingOrderAsAscending(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'shrinkToDefaultOrder';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], indexes: [
+            Index::key(key: 'pair', attributes: ['a', 'b']),
+            Index::key(key: 'single', attributes: ['b'], orders: [OrderDirection::Asc]),
+        ]));
+
+        try {
+            $database->deleteAttribute($collection, 'a');
+
+            $this->assertSame(['single'], $this->getIndexKeys($database, $collection), 'A shrunk index with no orders must be a duplicate of one ordered ascending');
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertNull($this->getSchemaIndexColumns($database, $collection, 'pair'));
+                $this->assertSame(['b'], $this->getSchemaIndexColumns($database, $collection, 'single'));
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeKeepsAShrunkUniqueIndexBesideAKeyIndexUnique(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::IndexUnique)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'shrinkUniqueBesideKey';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'x', size: 64),
+        ], indexes: [
+            Index::unique(key: 'pair', attributes: ['a', 'x']),
+            Index::key(key: 'single', attributes: ['a'], orders: [OrderDirection::Desc]),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createDocument($collection, new Document([Document::ID => 'ada', 'a' => 'one', 'x' => 'first']));
+
+            $database->deleteAttribute($collection, 'x');
+
+            $this->assertSame(['pair', 'single'], $this->getIndexKeys($database, $collection));
+            $this->assertSame(IndexType::Unique, $this->getShrinkIndex($database, $collection, 'pair')->type, 'A unique index is no duplicate of a key index on the same attributes');
+            $this->assertSame(['a'], $this->getShrinkIndex($database, $collection, 'pair')->attributes);
+            $this->assertSame(IndexType::Key, $this->getShrinkIndex($database, $collection, 'single')->type);
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertSame(['a'], $this->getSchemaIndexColumns($database, $collection, 'pair'));
+                $this->assertSame(['a'], $this->getSchemaIndexColumns($database, $collection, 'single'));
+            }
+
+            $error = null;
+            try {
+                $database->createDocument($collection, new Document([Document::ID => 'grace', 'a' => 'one']));
+            } catch (Throwable $caught) {
+                $error = $caught;
+            }
+            $this->assertInstanceOf(DuplicateException::class, $error, 'The shrunk unique index must refuse a duplicate of its remaining attribute');
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeRefusedByAShrunkUniqueIndexChangesNothing(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::IndexUnique)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'shrinkUniqueViolated';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], indexes: [
+            Index::key(key: 'first', attributes: ['b'], orders: [OrderDirection::Desc]),
+            Index::unique(key: 'pair', attributes: ['a', 'b']),
+            Index::key(key: 'last', attributes: ['a'], orders: [OrderDirection::Desc]),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createDocument($collection, new Document([Document::ID => 'ada', 'a' => 'one', 'b' => 'same']));
+            $database->createDocument($collection, new Document([Document::ID => 'grace', 'a' => 'two', 'b' => 'same']));
+            $definitions = $this->getShrinkIndexDefinitions($database, $collection);
+
+            $error = null;
+            try {
+                $database->deleteAttribute($collection, 'a');
+            } catch (Throwable $caught) {
+                $error = $caught;
+            }
+
+            $this->assertInstanceOf(DuplicateException::class, $error, 'A shrunk unique index the stored documents violate must fail the delete');
+            $this->assertSame(['a', 'b'], \array_map(
+                static fn (Attribute $attribute): string => $attribute->key,
+                $database->getCollection($collection)->attributes(),
+            ), 'The attribute must be kept');
+            $this->assertSame($definitions, $this->getShrinkIndexDefinitions($database, $collection), 'Every index must be restored in its original order');
+            $this->assertSame('one', $database->getDocument($collection, 'ada')->getAttribute('a'), 'The values of the attribute must be kept');
+            $this->assertSame('two', $database->getDocument($collection, 'grace')->getAttribute('a'));
+            if ($database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+                $this->assertSame(['b'], $this->getSchemaIndexColumns($database, $collection, 'first'));
+                $this->assertSame(['a', 'b'], $this->getSchemaIndexColumns($database, $collection, 'pair'), 'The engine must hold the original unique index');
+                $this->assertSame(['a'], $this->getSchemaIndexColumns($database, $collection, 'last'));
+            }
+
+            $refusal = null;
+            try {
+                $database->createDocument($collection, new Document([Document::ID => 'linus', 'a' => 'one', 'b' => 'same']));
+            } catch (Throwable $caught) {
+                $refusal = $caught;
+            }
+            $this->assertInstanceOf(DuplicateException::class, $refusal, 'The original unique index must still refuse a duplicate');
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteObjectAttributeRemovesThePathsUnderItFromItsIndexes(): void
+    {
+        $database = $this->getDatabase();
+        $adapter = $database->getAdapter();
+
+        if (! $adapter->supports(Capability::Objects) || ! $adapter->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'shrinkObjectPaths';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'name', size: 64),
+            Attribute::object(key: 'profile'),
+        ], indexes: [
+            Index::key(key: 'by_city', attributes: ['profile.city', 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]),
+            Index::key(key: 'by_country', attributes: ['profile.country']),
+        ]));
+
+        try {
+            $database->deleteAttribute($collection, 'profile');
+
+            $this->assertSame(['by_city'], $this->getIndexKeys($database, $collection), 'An index on paths under the object alone must be dropped');
+            $index = $this->getShrinkIndex($database, $collection, 'by_city');
+            $this->assertSame(['name'], $index->attributes, 'A path under the deleted object must leave the index');
+            $this->assertSame([OrderDirection::Asc], $index->orders);
+            if ($adapter->supports(Capability::SchemaIntrospection)) {
+                $this->assertSame(['name'], $this->getSchemaIndexColumns($database, $collection, 'by_city'));
+                $this->assertNull($this->getSchemaIndexColumns($database, $collection, 'by_country'));
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    private function getShrinkIndex(Database $database, string $collection, string $key): Index
+    {
+        foreach ($database->getCollection($collection)->indexes() as $index) {
+            if ($index->key === $key) {
+                return $index;
+            }
+        }
+
+        $this->fail("{$collection} has no index {$key}");
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function getShrinkIndexDefinitions(Database $database, string $collection): array
+    {
+        return \array_map(
+            static fn (Index $index): array => $index->toDocument()->getArrayCopy(),
+            $database->getCollection($collection)->indexes(),
+        );
+    }
+
     public function testCreateUniqueIndexOverDuplicates(): void
     {
         $database = $this->getDatabase();

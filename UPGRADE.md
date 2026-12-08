@@ -1,33 +1,47 @@
 # Upgrading from 10.4.1 to 10.5.0
 
-10.5.0 lets key and unique indexes name relationship attributes, and keeps the indexes that name a relationship in step
-when the relationship is renamed or deleted. Code that indexes no relationship attribute needs no change. A caller that
-validates a new index with `IndexDefinition::isValid()` before creating it also calls the new
-`checkRelationshipIndexes()`, and a caller of `deleteRelationship()` or `deleteCollection()` can now see
-`Exception\Duplicate` from a unique index the delete shrinks. A relationship of a collection to itself now needs a
-`key` and `twoWayKey` that differ. [CHANGELOG.md](CHANGELOG.md#1050) lists every change.
+10.5.0 lets key and unique indexes name relationship attributes, refuses an index on a relationship side that stores no
+value, and makes the library the only place that changes an index when a column leaves it. `deleteAttribute()`,
+`deleteRelationship()`, `deleteCollection()` and `updateRelationship()` making a two-way one-to-one one-way all shrink
+the indexes that name the removed key by the same rule, on every adapter, before any column is dropped. Each of them can
+now throw `Exception\Duplicate` from a unique index it shrinks, and is then rolled back. `IndexDefinition::isValid()`
+runs the relationship check itself, so a caller that validates an index first needs no other call. A relationship of a
+collection to itself now needs a `key` and `twoWayKey` that differ. [CHANGELOG.md](CHANGELOG.md#1050) lists every
+change.
 
 - [Relationship attributes in indexes](#relationship-attributes-in-indexes)
 - [Validating a new index](#validating-a-new-index)
+- [Deleting an attribute](#deleting-an-attribute)
 - [Deleting a relationship](#deleting-a-relationship)
 - [Deleting a collection](#deleting-a-collection)
+- [Making a one-to-one one-way](#making-a-one-to-one-one-way)
 - [Renaming a relationship or attribute](#renaming-a-relationship-or-attribute)
 - [Relationships of a collection to itself](#relationships-of-a-collection-to-itself)
 
 ## Relationship attributes in indexes
 
-A key or unique index can name relationship attributes on the side that stores the related document's id: a
-one-to-one parent, a two-way one-to-one child, a one-to-many child and a many-to-one parent. A unique index over two
-many-to-one relationships, or over a relationship and another attribute, refuses a second document with the same
-combination with `Exception\Unique`.
+A key or unique index can name relationship attributes on the side that stores the related document's id: a one-to-one
+parent, a two-way one-to-one child, a one-to-many child and a many-to-one parent. A unique index over two many-to-one
+relationships, or over a relationship and another attribute, refuses a second document with the same combination with
+`Exception\Unique`.
 
 `createIndex()`, `createIndexes()` and `createCollection()` refuse a new index that names a relationship attribute on a
-side that stores no value (either side of a many-to-many, a one-to-many parent, a one-way one-to-one child and a
-many-to-one child) with `Exception\Index` and the message
-`Index attribute "{name}" is a relationship that stores no value on this collection`; 10.4.1 did not check this. Only
-new definitions are refused: an index already stored on such a side, such as one left after `updateRelationship()`
-made a two-way one-to-one one-way, stays, and `updateAttribute()` on its collection still succeeds. Under
-`skipValidation()` nothing is refused.
+side that stores no value with `Exception\Index` and one of these messages:
+
+- `Cannot index relationship "{key}": its value is stored in a junction collection.` for either side of a many-to-many.
+- `Cannot index relationship "{key}": its value is stored on the related collection.` for a one-to-many parent, a
+  many-to-one child and a one-way one-to-one child.
+- `Cannot index relationship "{key}": its relationship definition is missing.` for a relationship attribute whose stored
+  definition has no relationship options or no side.
+
+10.4.1 did not check this. Only adapters that define their attributes refuse: MongoDB in schemaless mode, whose profile
+lacks `Capability::DefinedAttributes`, accepts such an index. Under `skipValidation()` nothing is refused.
+
+`updateAttribute()` that changes the attribute's column re-validates only the indexes that name the attribute, or a path
+into it such as `{key}.sub`, ignoring case. 10.4.1 re-validated every index of the collection. With the relationship
+check now in `isValid()`, an index stored before 10.5.0 on a relationship side that stores no value makes such an update
+of an attribute it names fail with `Exception\Index` and one of the messages above until that index is deleted. Updates
+of the attributes it does not name succeed.
 
 A relationship attribute counts toward the maximum index length at the width of the 255-character column it is stored
 in. 10.4.1 counted it as 1, so a composite index of a relationship and a long string passed validation and then failed
@@ -35,61 +49,115 @@ in the engine, such as on MariaDB; it is now refused with `Exception\Index` befo
 
 ## Validating a new index
 
-`IndexDefinition::checkRelationshipIndexes(Index $index): bool` refuses an index that names a relationship attribute on
-a side that stores no value, with `Index attribute "{name}" is a relationship that stores no value on this collection`
-in `getDescription()`. `isValid()` does not run it, so the indexes already stored on a collection still pass
-`isValid()`; `createIndex()`, `createIndexes()` and `createCollection()` run both. A caller that checks a new index with
-`isValid()` before it creates the index, such as Appwrite before it queues the creation, calls
-`checkRelationshipIndexes()` as well, or the refusal comes only from the later `createIndex()`:
+`IndexDefinition::isValid()` runs the relationship check itself, as `createIndex()`, `createIndexes()` and
+`createCollection()` do, and puts the reason for a refusal in `getDescription()`. A caller that checks a new index
+before it creates the index, such as Appwrite before it queues the creation, needs no other call:
 
 ```php
 $validator = new IndexDefinition($attributes, $indexes, $database->profile());
 
-if (!$validator->isValid($index) || !$validator->checkRelationshipIndexes($index)) {
+if (!$validator->isValid($index)) {
     throw new Exception\Index($validator->getDescription());
 }
 ```
 
-## Deleting a relationship
+## Deleting an attribute
 
-`deleteRelationship()` removes the relationship's keys from the user indexes that name them, on both collections:
-`key` on the collection it is deleted from and `twoWayKey` on the related collection, or both on a relationship of a
-collection to itself. This runs before the columns are dropped. The indexes of each collection are taken in their
-stored order:
+When a column leaves a collection, the library removes its key from every index of that collection that names it, before
+the column is dropped, through `deleteIndex()` and `createIndex()` on the adapter, so the engine's indexes match the
+definition on every adapter. One rule serves `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and
+`updateRelationship()` making a one-to-one one-way. The indexes of each collection are taken in their stored order:
 
-- One that names other attributes too is deleted and created again under the same key with the remaining attributes,
-  lengths and orders, and keeps its position in the collection's list of indexes.
-- One left with no attributes is deleted.
-- One whose type, attributes and orders then equal those of another index of the collection, counting the indexes
-  before it as already pruned, is deleted. The relationships' own `_index_` indexes are not compared, so a unique
-  `['author', 'shelf']` shrunk to `['author']` stays a unique index beside `_index_author`, and a key index is not
-  deleted for matching a fulltext or unique index over the same attributes.
+- One that names other attributes too is shrunk in place: it is deleted and created again under the same key with the
+  remaining attributes and the lengths and orders that went with them, and keeps its position in the collection's list
+  of indexes.
+- One left with no attributes is deleted, under shared tables too, so its key can be used again.
+- One whose type, attributes and orders then equal those of another index of the collection is deleted as a duplicate.
+  An order that is missing or null counts as ascending, and lengths are not compared. Every other index is compared, the
+  relationships' own `_index_` indexes included, as the list stands at that point, with the indexes before it already
+  shrunk or deleted.
+
+An index attribute that is a path into a deleted object attribute, such as `profile.city` when `profile` goes, leaves
+the index with it, unless the collection declares an attribute with that exact key.
+
+| Operation | Index still names other attributes | Index names nothing else | Rest equals another index |
+|---|---|---|---|
+| `deleteAttribute()` | shrunk in place | deleted | deleted as a duplicate |
+| `deleteRelationship()`, both collections | shrunk in place | deleted | deleted as a duplicate |
+| `deleteCollection()`, the collection deleted | deleted | deleted | deleted |
+| `deleteCollection()`, each related collection | shrunk in place | deleted | deleted as a duplicate |
+| `updateRelationship()` making a one-to-one one-way, the child collection | shrunk in place | deleted, `_index_` included | deleted as a duplicate |
 
 A unique index whose stored values repeat once it is shrunk, such as a unique `['title', 'author']` once `author` goes,
-makes the delete throw `Exception\Duplicate` or its subclass `Unique`, as `deleteAttribute()` does on SQLite when it
-shrinks a unique index that way. The delete is then rolled back: the shrunk indexes are deleted, the original indexes
-are created again in their original order, and the relationship and its junction collection stay as they were. The
-same rollback runs when the adapter refuses the column drop or raises an error, and the failure is rethrown unchanged.
-Remove the repeated values, or delete that index, and delete the relationship again. 10.4.1 kept the deleted key in
-those index definitions: on SQLite and MariaDB the column drop then failed, and on the other adapters the definitions
-named an attribute that no longer existed.
+makes the call throw `Exception\Duplicate` or its subclass `Exception\Unique`, and so does an index the engine refuses
+as a duplicate of one it already holds under another key. The call is then rolled back: the shrunk indexes are deleted,
+the original indexes are created again in their original order, and the attribute and its column stay as they were. The
+same rollback runs when the adapter refuses the column drop or the definition cannot be written, and the failure is
+rethrown unchanged. Remove the repeated values, or delete that index, and delete the attribute again.
+
+The indexes are deleted and created without `Event::IndexDelete` or `Event::IndexCreate`, so a caller that keeps its own
+copy of a collection's indexes reads `getCollection()->indexes()` again after the delete.
+
+10.4.1 removed the key from the index definitions and left the physical index to the engine. PostgreSQL dropped the
+whole index, so a unique index stopped refusing repeats on the attributes left in its definition; MariaDB and MySQL
+shrank it in the engine, or failed with error 1072; SQLite rebuilt it itself; MongoDB and Redis kept indexing the
+removed field. 10.4.1 also kept an index whose rest equalled another index, and left a path into a deleted object
+attribute in the index. `deleteAttribute()` threw `Exception\Duplicate` only where the engine rebuilt the index; it can
+now throw it on every adapter.
+
+## Deleting a relationship
+
+`deleteRelationship()` removes the relationship's keys from the indexes that name them, on both collections, by the rule
+in [Deleting an attribute](#deleting-an-attribute): `key` on the collection it is deleted from and `twoWayKey` on the
+related collection, or both on a relationship of a collection to itself. This runs before the columns are dropped and
+the junction collection of a many-to-many is deleted. The relationships' own `_index_` indexes are compared like any
+other. On a collection with many-to-one relationships `author` and `shelf`, deleting `shelf` deletes a key index
+`['author', 'shelf']` as a duplicate of the key index `_index_author`, while a unique `['author', 'shelf']` beside it
+becomes a unique `['author']`.
+
+A `Duplicate` from a shrunk index, or a failure of the column drop, the junction delete or the definition write, rolls
+the delete back: the indexes of both collections are restored in their original order, and the relationship and its
+junction collection stay as they were. 10.4.1 kept the deleted key in those index definitions: on SQLite and MariaDB the
+column drop then failed, and on the other adapters the definitions named an attribute that no longer existed.
 
 ## Deleting a collection
 
-`deleteCollection()` deletes its relationships as `deleteRelationship()` does, except that an index of the collection
-being deleted that names a relationship key is deleted without being created again, so it never fails the delete. The
-related collections are pruned as above, so a shrunk unique index whose values repeat there fails `deleteCollection()`
-with `Exception\Duplicate`. The relationships deleted before that one stay deleted while the collection remains, as
-when its table drop fails (see [Errors](#errors)); remove the repeated values and run `deleteCollection()` again.
+`deleteCollection()` shrinks the indexes of every collection its relationships touch before it drops anything. On the
+collection being deleted, every index that names one of its relationship keys is deleted without being created again.
+Each related collection loses the relationship's `twoWayKey` by the rule in [Deleting an
+attribute](#deleting-an-attribute), a relationship of the collection to itself both keys at once. A `Duplicate` from any
+related collection rolls back every shrink on every collection, and leaves the collection and all its relationships as
+they were; remove the repeated values and run `deleteCollection()` again.
 
-`deleteCollection()` no longer calls the public `deleteRelationship()`, so a subclass of `Database` that overrides
+The relationships are then dropped one at a time, and the collection after them. A failure from then on, such as an
+adapter that refuses a drop or a definition write that fails, leaves the relationships dropped before it dropped, and
+the indexes shrunk as the finished delete would leave them; nothing is rolled back. Run `deleteCollection()` again to
+complete the delete.
+
+`deleteCollection()` does not call the public `deleteRelationship()`, so a subclass of `Database` that overrides
 `deleteRelationship()` is not invoked when a collection is deleted. Run what the override adds before calling
 `deleteCollection()`, or override `deleteCollection()` as well.
 
 Deleting the related collection of a relationship, one-way included, deletes the relationship from the collection that
 remains: its attribute goes, with its column and `_index_` index where it has them, and its key leaves that collection's
-user indexes, which are pruned as above. A unique `['name', 'publisher']` on `titles` becomes a unique `['name']` when
-the `publishers` collection is deleted.
+indexes. A unique `['name', 'publisher']` on `titles` becomes a unique `['name']` when the `publishers` collection is
+deleted.
+
+## Making a one-to-one one-way
+
+`updateRelationship()` with a `Relationship\Update` whose `twoWay` is `false` on a two-way one-to-one stops storing a
+value on the child side, the related collection's `twoWayKey` attribute. Every index of the child collection that names
+the child's key is then shrunk by the rule in [Deleting an attribute](#deleting-an-attribute), its `_index_` index
+included, so no stored index names an attribute that `isValid()` refuses. A new `key` or `twoWayKey` in the same update
+is applied first, and the indexes are shrunk under the new names.
+
+A `Duplicate` from a shrunk index rolls the whole update back: the relationship stays two-way on both collections, a
+rename in the same update is reverted, the indexes are restored in their original order, and the exception is rethrown
+unchanged.
+
+The child's column stays in its table with the values it held, which are no longer written. Making the relationship
+two-way again creates no index and restores none of the indexes the shrink changed. 10.4.1 kept the indexes that named
+the child's key.
 
 ## Renaming a relationship or attribute
 

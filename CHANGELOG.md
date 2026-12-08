@@ -34,21 +34,35 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
   attributes left. One left empty is deleted. One whose type, attributes and orders, a missing order counting as
   ascending, then equal another index of the collection as the list stands, the relationships' `_index_` indexes
   included, is deleted as a duplicate. A path into a deleted object attribute, such as `profile.city`, leaves the index
-  too. No `Event::IndexDelete` or `Event::IndexCreate` is dispatched for these changes.
+  too. Index attributes are matched to the departing key ignoring case, and an attribute the collection does not
+  declare, which is not internal and not a path into a declared object attribute, is removed by the same rule. An index
+  already missing from the engine is created again instead of failing the call. Each collection's list of indexes is
+  written once per shrink. No `Event::IndexDelete` or `Event::IndexCreate` is dispatched for these changes, so a caller
+  that keeps its own copy of the indexes, such as Appwrite, reads `indexes()` again from every collection the call
+  changed: the attribute's collection for `deleteAttribute()`, both collections for `deleteRelationship()`, every
+  related collection for `deleteCollection()`, and the related collection for the one-way update.
 - A unique index whose values repeat once shrunk, or a rebuilt index the engine refuses as a duplicate, makes any of
   those calls throw `Exception\Duplicate` or `Exception\Unique`, and the call is rolled back with the original indexes
   in their original order. `deleteAttribute()` can now throw it on every adapter; 10.4.1 threw it only on MariaDB, MySQL
   and SQLite, which rebuilt the index.
+- A rollback of any of those calls that cannot restore an index throws `Utopia\Database\Exception`, whose message names
+  the operation and the keys of the indexes not restored and says the rollback is incomplete, with the failure that
+  started the rollback as its previous exception.
+- A definition write that fails after `deleteAttribute()` or `deleteRelationship()` has dropped a column restores the
+  indexes and creates the column again, empty: its values are lost, and on MongoDB the field was already unset.
 - `updateAttribute()` that changes the column re-validates only the indexes that name the attribute or a path into it,
   instead of every index of the collection. An index stored before 10.5.0 on a relationship side that stores no value
-  now refuses updates to the attributes it names until it is deleted.
+  now refuses updates to the attributes it names until it is deleted. The re-validation skips the check for identical
+  indexes, so a key and a unique index over the same attributes, or two indexes over the same attributes in another
+  order, as a shrink can leave them, no longer refuse an update on a profile without `Capability::IndexIdentical`.
 - `deleteCollection()` shrinks the indexes of the collection being deleted and of every related collection before it
   drops anything, deleting the indexes of the collection being deleted that name a relationship key without creating
   them again. A `Duplicate` on any related collection leaves the collection, its relationships and every index as they
-  were, and so does a failure of the first drop. A later failure, such as a refused drop, leaves the relationships
-  dropped before it dropped, and is completed by calling `deleteCollection()` again. It no longer calls the public `deleteRelationship()`, so an override of it in a
-  subclass is not invoked. Deleting the related collection of a relationship, one-way included, removes its key from the
-  indexes of the collection that remains as it drops the relationship there.
+  were, and so does a failure of the first drop. A later failure, such as a refused drop, leaves every relationship
+  dropped before the failure gone, and is completed by calling `deleteCollection()` again. It no longer calls the public
+  `deleteRelationship()`, so an override of it in a subclass is not invoked. Deleting the related collection of a
+  relationship, one-way included, removes its key from the indexes of the collection that remains as it drops the
+  relationship there.
 - `updateRelationship()` with a `Relationship\Update` whose `twoWay` is `false` on a two-way one-to-one shrinks every
   index of the child collection that names the child's key, its `_index_` index included, and rolls the whole update
   back on a `Duplicate`. The shrink runs on the child's key as it was before the update, so a rename in the same update
@@ -62,8 +76,8 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
 
 - `deleteAttribute()` leaves the engine's indexes matching the definition on every adapter. 10.4.1 left the physical
   index to the engine: PostgreSQL dropped the whole index, so a unique index stopped refusing repeats, MariaDB and MySQL
-  shrank it in the engine, SQLite rebuilt it itself, and MongoDB and Redis kept indexing the
-  removed field. It also kept an index whose rest equalled another index, and a path into a deleted object attribute.
+  shrank it in the engine, SQLite rebuilt it itself, and MongoDB and Redis kept indexing the removed field. It also kept
+  an index whose rest equalled another index, and a path into a deleted object attribute.
 - `updateRelationship()` with a new `key` or `twoWayKey` renames the key in the attributes of the indexes that name it,
   on every adapter. The definitions kept the old key, and MongoDB, Memory and Redis kept indexing the old field, so a
   unique index over the relationship stopped refusing repeated values.
@@ -84,6 +98,13 @@ index, may need a change; see [Upgrading from 10.4.1 to 10.5.0](UPGRADE.md#upgra
 - `deleteCollection()` deletes a collection whose one-to-one, one-to-many or many-to-one relationship points at a
   collection that has no definition left, instead of failing with `Exception\NotFound` every time. A many-to-many one
   still throws `Exception\NotFound`, now before anything changes.
+
+### Known limitations
+
+- On MongoDB, the indexes that `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and the one-way
+  `updateRelationship()` shrink are deleted and created outside the session of a `withTransaction()` they run in, so
+  they can wait for the lock on the collection that the transaction holds and are not undone if it rolls back. Run
+  those calls outside a transaction on MongoDB.
 
 ## 8.1.4
 

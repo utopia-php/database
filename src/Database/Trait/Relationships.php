@@ -923,7 +923,7 @@ trait Relationships
         $found = false;
         foreach ($indexes as $position => $index) {
             if ($index->key === $indexKey) {
-                $indexes[$position] = Index::fromDocument($index->toDocument()->setAttribute(self::INDEX_ATTRIBUTES, [$newKey]));
+                $indexes[$position] = $index->withAttributes([$newKey]);
                 $found = true;
                 break;
             }
@@ -933,7 +933,7 @@ trait Relationships
             throw new NotFoundException('Index not found');
         }
 
-        $definition->setAttribute(self::COLLECTION_INDEXES, \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes));
+        $this->writeIndexes($definition, $indexes);
         $this->updateMetadata(
             collection: $definition,
             rollbackOperation: null,

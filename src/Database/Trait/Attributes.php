@@ -895,7 +895,7 @@ trait Attributes
         $renamed = [];
         foreach ($indexes as $index) {
             $renamed[] = \in_array($old, $index->attributes, true)
-                ? self::withIndexedAttributes($index, \array_map(
+                ? $index->withAttributes(\array_map(
                     static fn (string $attribute): string => $attribute === $old ? $new : $attribute,
                     $index->attributes,
                 ))
@@ -942,16 +942,6 @@ trait Attributes
         }
 
         return $remaining;
-    }
-
-    /**
-     * @param  list<string>  $attributes
-     *
-     * @throws IndexException
-     */
-    private static function withIndexedAttributes(Index $index, array $attributes): Index
-    {
-        return Index::fromDocument($index->toDocument()->setAttribute(self::INDEX_ATTRIBUTES, $attributes));
     }
 
     /**

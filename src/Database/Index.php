@@ -244,6 +244,16 @@ final readonly class Index
     }
 
     /**
+     * @param  list<string>  $attributes
+     *
+     * @throws IndexException
+     */
+    public function withAttributes(array $attributes): self
+    {
+        return clone($this, ['attributes' => self::attributes($attributes)]);
+    }
+
+    /**
      * @param  list<?int>  $lengths
      *
      * @throws IndexException

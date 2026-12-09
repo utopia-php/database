@@ -76,6 +76,36 @@ trait PostgresIdCollationTests
         $database->deleteCollection('idIndexPlan');
     }
 
+    public function testIdHasAnIndexForPlainColumnJoins(): void
+    {
+        $database = $this->getDatabase();
+        $pdo = self::$pdo;
+        $this->assertNotNull($pdo);
+
+        $database->createCollection(Collection::create(id: 'plainJoinTarget', permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ]));
+        $database->createDocuments('plainJoinTarget', \array_map(
+            static fn (int $i): Document => new Document(['$id' => 'doc'.$i]),
+            \range(1, 1000),
+        ));
+
+        $table = '"'.$database->getDatabase().'"."'.$database->getNamespace().'_plainJoinTarget"';
+        $pdo->exec('ANALYZE '.$table);
+        $pdo->exec('SET enable_seqscan = off');
+
+        try {
+            $plan = $pdo->query('EXPLAIN SELECT 1 FROM '.$table.' WHERE "_uid" = \'doc500\'')->fetchAll(\PDO::FETCH_COLUMN);
+        } finally {
+            $pdo->exec('RESET enable_seqscan');
+        }
+
+        $this->assertStringContainsString('_uid_default', \implode("\n", $plan), 'A comparison in the default collation, as from a plain fk column, must use an index on _uid');
+
+        $database->deleteCollection('plainJoinTarget');
+    }
+
     public function testCaseVariantWritesKeepPermissionsConsistent(): void
     {
         $database = $this->getDatabase();

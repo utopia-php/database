@@ -255,6 +255,8 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             $tenantIdIndex = $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::INDEX_TENANT_ID);
             $permissionsIndex = $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::PERMISSIONS);
             $indexStatements[] = $schema->createIndex($tableRaw, $uidIndex, [Storage::UID, Storage::TENANT], unique: true, collations: [Storage::UID => 'utf8_ci_ai'])->query;
+            // Default-collation index: joins from a plain column (fk = target._uid) can't use the utf8_ci_ai one.
+            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::UID.'_default'), [Storage::UID, Storage::TENANT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $createdIndex, [Storage::TENANT, Storage::CREATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $updatedIndex, [Storage::TENANT, Storage::UPDATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $tenantIdIndex, [Storage::TENANT, Storage::SEQUENCE])->query;
@@ -265,6 +267,8 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             $updatedIndex = $this->getShortKey("{$namespace}_{$id}_updated");
             $permissionsIndex = $this->getShortKey("{$namespace}_{$id}".Storage::PERMISSIONS);
             $indexStatements[] = $schema->createIndex($tableRaw, $uidIndex, [Storage::UID], unique: true, collations: [Storage::UID => 'utf8_ci_ai'])->query;
+            // Default-collation index: joins from a plain column (fk = target._uid) can't use the utf8_ci_ai one.
+            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$id}".Storage::UID.'_default'), [Storage::UID])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $createdIndex, [Storage::CREATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $updatedIndex, [Storage::UPDATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $permissionsIndex, [Storage::PERMISSIONS], method: 'gin')->query;

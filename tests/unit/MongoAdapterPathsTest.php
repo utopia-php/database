@@ -442,6 +442,15 @@ final class MongoAdapterPathsTest extends TestCase
             [Index::key(key: '_index_author', attributes: ['author']), Index::unique(key: 'unique_author_colour', attributes: ['author', 'meta.colour'])],
             $writes('books', ['author' => 'writer'], 'unique_author_colour', ['writer', 'meta.colour']),
         ];
+
+        yield 'user index whose key has the relationship prefix' => [
+            'books',
+            $author,
+            new Update(key: 'writer'),
+            [Attribute::string(key: 'title', size: 64), Attribute::relationship('author', $author, RelationshipSide::Parent)],
+            [Index::key(key: '_index_author', attributes: ['author']), Index::unique(key: '_index_custom', attributes: ['author', 'title'])],
+            $writes('books', ['author' => 'writer'], '_index_custom', ['writer', 'title']),
+        ];
     }
 
     /**

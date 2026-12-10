@@ -1331,11 +1331,17 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             $types[$renames[$attribute->key] ?? $attribute->key] = $attribute->type->value;
         }
 
+        $generated = [];
+        foreach ($renames as $from => $to) {
+            $generated[] = Index::RELATIONSHIP_PREFIX.$from;
+            $generated[] = Index::RELATIONSHIP_PREFIX.$to;
+        }
+
         foreach (self::collectionIndexes($metadata) as $index) {
             $attributes = \array_map(static fn (string $attribute): string => $renames[$attribute] ?? $attribute, $index->attributes);
 
             if (
-                \str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)
+                \in_array($index->key, $generated, true)
                 || ($attributes === $index->attributes && \array_intersect($attributes, $renames) === [])
             ) {
                 continue;

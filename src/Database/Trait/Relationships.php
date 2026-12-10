@@ -778,7 +778,7 @@ trait Relationships
         $definition->setAttribute(self::COLLECTION_ATTRIBUTES, \array_map(static fn (Attribute $stored): Document => $stored->toDocument(), $attributes));
         if ($attribute->key !== $key) {
             $this->writeIndexList($definition, \array_map(
-                static fn (Index $index): Index => \str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)
+                static fn (Index $index): Index => $index->key === Index::RELATIONSHIP_PREFIX.$key
                     ? $index
                     : self::renameIndexedAttribute([$index], $key, $attribute->key)[0],
                 $definition->indexes(),

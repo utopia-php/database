@@ -1785,4 +1785,23 @@ final class RelationshipSchemaTest extends TestCase
             RelationshipType::ManyToMany => Relationship::manyToMany(relatedCollection: 'authors', key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
         };
     }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testAUserIndexWithTheRelationshipPrefixFollowsARename(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::key(key: '_index_custom', attributes: ['author', 'title']));
+
+        $database->updateRelationship('books', 'author', new Update(key: 'writer'));
+
+        $this->assertSame(['writer', 'title'], $this->indexAttributes($database, 'books', '_index_custom'));
+        $this->assertSame(['writer'], $this->indexAttributes($database, 'books', '_index_writer'));
+
+        $database->deleteRelationship('books', 'writer');
+        $this->assertNotContains('writer', $this->attributeKeys($database, 'books'));
+    }
 }

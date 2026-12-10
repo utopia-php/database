@@ -1022,7 +1022,7 @@ class Memory extends Adapter implements Feature\Relationships
             }
             $changed = false;
             foreach ($attributes as $position => $attribute) {
-                if (\is_string($attribute) && ! \str_contains($attribute, '.') && $this->filter($attribute) === $from) {
+                if (\is_string($attribute) && $this->filter($attribute) === $from && ! $this->isObjectPath($key, $attribute)) {
                     $attributes[$position] = $to;
                     $changed = true;
                 }
@@ -1034,6 +1034,17 @@ class Memory extends Adapter implements Feature\Relationships
         }
 
         return $touched;
+    }
+
+    private function isObjectPath(string $key, string $attribute): bool
+    {
+        if (! \str_contains($attribute, '.')) {
+            return false;
+        }
+
+        $head = $this->filter(\explode('.', $attribute, 2)[0]);
+
+        return isset($this->data[$key]['attributes'][$head]);
     }
 
     protected function dropDocumentField(string $collection, string $field): void

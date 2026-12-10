@@ -41,22 +41,22 @@ final class RenamePathsTest extends TestCase
     }
 
     /**
-     * @return array<string, array{Closure(Database): void}>
+     * @return array<string, array{Closure(Database, string, string, string): void}>
      */
     public static function renames(): array
     {
         return [
-            'renameAttribute' => [static function (Database $database): void {
-                $database->renameAttribute('items', 'name', 'title');
+            'renameAttribute' => [static function (Database $database, string $collection, string $old, string $new): void {
+                $database->renameAttribute($collection, $old, $new);
             }],
-            'updateAttribute' => [static function (Database $database): void {
-                $database->updateAttribute('items', 'name', new Update(key: 'title'));
+            'updateAttribute' => [static function (Database $database, string $collection, string $old, string $new): void {
+                $database->updateAttribute($collection, $old, new Update(key: $new));
             }],
         ];
     }
 
     /**
-     * @param  Closure(Database): void  $rename
+     * @param  Closure(Database, string, string, string): void  $rename
      */
     #[DataProvider('renames')]
     public function testARenameFollowsAnIndexNamingTheAttributeInAnotherCase(Closure $rename): void
@@ -64,11 +64,61 @@ final class RenamePathsTest extends TestCase
         $database = $this->database();
         $database->createIndex('items', Index::key('code_name', ['code', 'Name']));
 
-        $rename($database);
+        $rename($database, 'items', 'name', 'title');
 
         $indexes = $database->getCollection('items')->indexes();
         $this->assertSame(['title', 'code'], $indexes[0]->attributes);
         $this->assertSame(['code', 'title'], $indexes[1]->attributes, 'the index follows the rename whatever the case it names the attribute in');
+    }
+
+    /**
+     * @param  Closure(Database, string, string, string): void  $rename
+     */
+    #[DataProvider('renames')]
+    public function testARenameKeepsTheUniqueIndexOfADeclaredDottedAttribute(Closure $rename): void
+    {
+        $database = $this->database();
+        $database->createCollection(Collection::create(
+            'dotted',
+            attributes: [Attribute::string('a.b', 64)],
+            indexes: [Index::unique('unique_ab', ['a.b'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+
+        $rename($database, 'dotted', 'a.b', 'title');
+
+        $this->assertSame(['title'], $database->getCollection('dotted')->indexes()[0]->attributes);
+
+        $database->createDocument('dotted', new Document(['$id' => 'first', 'title' => 'same']));
+
+        $this->expectException(DuplicateException::class);
+
+        $database->createDocument('dotted', new Document(['$id' => 'second', 'title' => 'same']));
+    }
+
+    /**
+     * @param  Closure(Database, string, string, string): void  $rename
+     */
+    #[DataProvider('renames')]
+    public function testARenameLeavesAnIndexOnAnObjectPathThatFiltersTheSame(Closure $rename): void
+    {
+        $database = $this->database();
+        $database->createCollection(Collection::create(
+            'notes',
+            attributes: [Attribute::object('meta'), Attribute::string('metacolour', 64)],
+            indexes: [Index::unique('unique_colour', ['meta.colour'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+
+        $rename($database, 'notes', 'metacolour', 'tint');
+
+        $this->assertSame(['meta.colour'], $database->getCollection('notes')->indexes()[0]->attributes);
+
+        $database->createDocument('notes', new Document(['$id' => 'first', 'meta' => ['colour' => 'red'], 'tint' => 'blue']));
+
+        $this->expectException(DuplicateException::class);
+
+        $database->createDocument('notes', new Document(['$id' => 'second', 'meta' => ['colour' => 'red'], 'tint' => 'green']));
     }
 
     public function testRenameAttributeRefusesAKeyInUse(): void

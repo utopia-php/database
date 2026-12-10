@@ -97,6 +97,75 @@ final class RenamePathsTest extends TestCase
     }
 
     /**
+     * @return array<string, array{Closure(Database, string, string, string): void, Attribute}>
+     */
+    public static function renamesBesideAHead(): array
+    {
+        $heads = [
+            'a string head' => Attribute::string('a', 64),
+            'an object head' => Attribute::object('a'),
+        ];
+
+        $cases = [];
+        foreach (self::renames() as $path => [$rename]) {
+            foreach ($heads as $name => $head) {
+                $cases[$path.' beside '.$name] = [$rename, $head];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @param  Closure(Database, string, string, string): void  $rename
+     */
+    #[DataProvider('renamesBesideAHead')]
+    public function testARenameKeepsTheUniqueIndexOfADeclaredDottedAttributeBesideItsHead(Closure $rename, Attribute $head): void
+    {
+        $database = $this->database();
+        $database->createCollection(Collection::create(
+            'dotted',
+            attributes: [$head, Attribute::string('a.b', 64)],
+            indexes: [Index::unique('unique_ab', ['a.b'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+
+        $rename($database, 'dotted', 'a.b', 'title');
+
+        $this->assertSame(['title'], $database->getCollection('dotted')->indexes()[0]->attributes);
+
+        $database->createDocument('dotted', new Document(['$id' => 'first', 'title' => 'same']));
+
+        $this->expectException(DuplicateException::class);
+
+        $database->createDocument('dotted', new Document(['$id' => 'second', 'title' => 'same']));
+    }
+
+    public function testARolledBackRenameRestoresTheIndexedAttributeAsDeclared(): void
+    {
+        $adapter = new class () extends Memory {
+            public function indexedAttributes(string $collection, string $index): mixed
+            {
+                return $this->data[$this->key($collection)]['indexes'][$index]['attributes'] ?? null;
+            }
+        };
+        $database = $this->database($adapter);
+        $database->createCollection(Collection::create(
+            'dotted',
+            attributes: [Attribute::string('a.b', 64)],
+            indexes: [Index::unique('unique_ab', ['a.b'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+
+        $adapter->startTransaction();
+        $adapter->renameAttribute('dotted', 'a.b', 'title');
+        $this->assertSame(['title'], $adapter->indexedAttributes('dotted', 'unique_ab'));
+        $adapter->rollbackTransaction();
+
+        $this->assertSame(['a.b'], $adapter->indexedAttributes('dotted', 'unique_ab'), 'the rollback restores the attribute as the index declared it');
+    }
+
+    /**
      * @param  Closure(Database, string, string, string): void  $rename
      */
     #[DataProvider('renames')]
@@ -161,9 +230,9 @@ final class RenamePathsTest extends TestCase
         $this->assertFalse($document->offsetExists('name'));
     }
 
-    private function database(): Database
+    private function database(Memory $adapter = new Memory()): Database
     {
-        $database = new Database(new Memory(), new Cache(new None()));
+        $database = new Database($adapter, new Cache(new None()));
         $database
             ->setAuthorization(new Authorization())
             ->setDatabase('rename_paths')

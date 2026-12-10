@@ -6856,7 +6856,7 @@ trait RelationshipTests
             return;
         }
 
-        [$parents, $children] = $this->createIndexedCollections($database, 'ixOwners_', 'ixItems_');
+        [$parents, $children] = $this->createIndexedCollections($database, 'ixOwn_', 'ixItm_');
 
         try {
             $database->createRelationship($parents, $this->linkOfType($type, $children, $twoWay));
@@ -6882,7 +6882,7 @@ trait RelationshipTests
             return;
         }
 
-        [$books, $authors] = $this->createIndexedCollections($database, 'ixBooks_', 'ixAuthors_');
+        [$books, $authors] = $this->createIndexedCollections($database, 'ixBk_', 'ixAu_');
 
         try {
             $database->createRelationship($books, Relationship::manyToOne($authors, key: 'author', twoWayKey: 'books'));
@@ -6922,7 +6922,7 @@ trait RelationshipTests
             return;
         }
 
-        [$authors, $books] = $this->createIndexedCollections($database, 'ixWriters_', 'ixNovels_');
+        [$authors, $books] = $this->createIndexedCollections($database, 'ixWr_', 'ixNv_');
 
         try {
             $database->createRelationship($authors, Relationship::oneToMany($books, key: 'written', twoWay: true, twoWayKey: 'writer'));
@@ -6974,7 +6974,7 @@ trait RelationshipTests
             return;
         }
 
-        [$people] = $this->createIndexedCollections($database, 'ixPeople_');
+        [$people] = $this->createIndexedCollections($database, 'ixPpl_');
         $renames = ['linked' => 'link', 'linkedBy' => 'linkFrom'];
         $orders = [OrderDirection::Asc, OrderDirection::Desc];
 
@@ -7035,7 +7035,7 @@ trait RelationshipTests
             return;
         }
 
-        [$parents, $children] = $this->createIndexedCollections($database, 'ixHolders_', 'ixPartners_');
+        [$parents, $children] = $this->createIndexedCollections($database, 'ixHd_', 'ixPt_');
         [$operated, $key] = $side === RelationshipSide::Parent ? [$parents, 'partner'] : [$children, 'owner'];
         [$collection, $other] = $flip === null && $side === RelationshipSide::Child ? [$parents, $children] : [$children, $parents];
         $kept = ($side === RelationshipSide::Parent ? $flip?->twoWayKey : $flip?->key) ?? 'owner';
@@ -7107,7 +7107,7 @@ trait RelationshipTests
     private function createIndexedCollections(Database $database, string ...$prefixes): array
     {
         return \array_map(fn (string $prefix): string => $database->createCollection(Collection::create(
-            id: $prefix.Id::unique(),
+            id: $prefix.Id::unique(padding: 0),
             attributes: [Attribute::string(key: 'name', size: 64), Attribute::string(key: 'tag', size: 64)],
             permissions: $this->relationshipCoveragePermissions(),
             documentSecurity: false,

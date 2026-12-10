@@ -147,6 +147,31 @@ final class MongoAdapterPathsTest extends TestCase
         }, $this->argumentsOf('createIndexes')));
     }
 
+    public function testSharedIndexesAreTheKeysOtherTenantsDefinitionsListAcrossBatches(): void
+    {
+        $this->replies['find'] = static fn (): stdClass => (object) ['cursor' => (object) [
+            'firstBatch' => [(object) ['indexes' => \json_encode([['$id' => 'By_Title'], ['$id' => 'unique_isbn']])]],
+            'id' => 7,
+        ]];
+        $this->replies['getMore'] = static fn (): stdClass => (object) ['cursor' => (object) [
+            'nextBatch' => [(object) ['indexes' => \json_encode([['$id' => 'by_year']])], (object) []],
+            'id' => 0,
+        ]];
+        $adapter = $this->adapter();
+
+        $this->assertSame([], $adapter->getSharedIndexes('books'), 'Without shared tables no other tenant shares an index');
+        $this->assertSame([], $this->argumentsOf('find'));
+
+        $adapter->setSharedTables(true)->setTenant(1);
+
+        $this->assertSame(['by_title', 'unique_isbn', 'by_year'], $adapter->getSharedIndexes('books'));
+        $this->assertSame([[self::NAMESPACE.'__metadata', [Storage::UID => 'books', Storage::TENANT => ['$ne' => 1]]]], \array_map(
+            static fn (array $arguments): array => [$arguments[0] ?? null, $arguments[1] ?? null],
+            $this->argumentsOf('find'),
+        ));
+        $this->assertSame([7], \array_map(static fn (array $arguments): mixed => $arguments[0] ?? null, $this->argumentsOf('getMore')));
+    }
+
     public function testANonNumericPowerExponentIsRefused(): void
     {
         try {

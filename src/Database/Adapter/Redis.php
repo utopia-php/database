@@ -10,6 +10,7 @@ use Utopia\Database\Adapter\Redis\Write;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -867,6 +868,39 @@ class Redis extends Adapter implements
         });
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection): array
+    {
+        if (! $this->hasSharedTables()) {
+            return [];
+        }
+
+        $metadata = $this->filter(Database::METADATA);
+        $id = \strtolower($collection);
+        $current = $this->bucketFor(null);
+        $definitions = [];
+        foreach ($this->tenantBuckets($this->client, $this->ns(), 'doc', $this->key($metadata, $id)) as $bucket) {
+            if ($bucket !== $current) {
+                $definitions[] = $this->docKey($metadata, $id, $bucket);
+            }
+        }
+
+        /** @var array<int, mixed> $payloads */
+        $payloads = $definitions === [] ? [] : $this->client->mGet($definitions);
+
+        $keys = [];
+        foreach ($payloads as $payload) {
+            if (\is_string($payload) && $payload !== '') {
+                \array_push($keys, ...self::indexKeys($this->decode($payload)->getAttribute(Collection::INDEXES)));
+            }
+        }
+
+        return $keys;
     }
 
     #[\Override]

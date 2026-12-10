@@ -7,14 +7,16 @@
 
 ### Fixed
 
-- On Memory, renaming a declared attribute whose key contains a dot, such as `a.b`, keeps its indexes enforcing.
+- On Memory, the indexes of a declared attribute whose key contains a dot, such as `a.b`, follow a rename of it, also
+  when an attribute named `a` is declared beside it.
 - On MongoDB, renaming a relationship rebuilds a compound index over an object path, such as `meta.colour`, with the
   path intact instead of a flattened field.
 - A user index whose key starts with `_index_` follows a relationship rename like any other index; only the index
   generated for the relationship is treated as generated.
-- Renaming an object attribute is refused while an index still names a path under it, as before 10.5.0.
-- On the SQL adapters, `deleteAttribute()` keeps a full-column index beside a prefix-length index on the same column
-  instead of deleting one as a duplicate.
+- `updateAttribute()` refuses renaming an object attribute while an index still names a path under it, as before
+  10.5.0.
+- When deleting an attribute or relationship shrinks an index on MariaDB or MySQL, a full-column index is kept beside
+  a prefix-length index on the same column instead of being merged into it.
 - When reading the collection back fails after `deleteRelationship()` shrank its indexes, those indexes are restored.
 
 ## 10.5.0

@@ -256,7 +256,8 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             $permissionsIndex = $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::PERMISSIONS);
             $indexStatements[] = $schema->createIndex($tableRaw, $uidIndex, [Storage::UID, Storage::TENANT], unique: true, collations: [Storage::UID => 'utf8_ci_ai'])->query;
             // Default-collation index: joins from a plain column (fk = target._uid) can't use the utf8_ci_ai one.
-            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::UID.'_default'), [Storage::UID, Storage::TENANT])->query;
+            // Its name holds a '.', which ids never contain after filtering, so it can't equal a table or user index name.
+            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$this->currentTenant()}_{$id}".Storage::UID.'.default'), [Storage::UID, Storage::TENANT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $createdIndex, [Storage::TENANT, Storage::CREATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $updatedIndex, [Storage::TENANT, Storage::UPDATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $tenantIdIndex, [Storage::TENANT, Storage::SEQUENCE])->query;
@@ -268,7 +269,8 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             $permissionsIndex = $this->getShortKey("{$namespace}_{$id}".Storage::PERMISSIONS);
             $indexStatements[] = $schema->createIndex($tableRaw, $uidIndex, [Storage::UID], unique: true, collations: [Storage::UID => 'utf8_ci_ai'])->query;
             // Default-collation index: joins from a plain column (fk = target._uid) can't use the utf8_ci_ai one.
-            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$id}".Storage::UID.'_default'), [Storage::UID])->query;
+            // Its name holds a '.', which ids never contain after filtering, so it can't equal a table or user index name.
+            $indexStatements[] = $schema->createIndex($tableRaw, $this->getShortKey("{$namespace}_{$id}".Storage::UID.'.default'), [Storage::UID])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $createdIndex, [Storage::CREATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $updatedIndex, [Storage::UPDATED_AT])->query;
             $indexStatements[] = $schema->createIndex($tableRaw, $permissionsIndex, [Storage::PERMISSIONS], method: 'gin')->query;

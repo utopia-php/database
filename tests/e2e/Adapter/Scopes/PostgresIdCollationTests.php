@@ -101,7 +101,7 @@ trait PostgresIdCollationTests
             $pdo->exec('RESET enable_seqscan');
         }
 
-        $this->assertStringContainsString('_uid_default', \implode("\n", $plan), 'A comparison in the default collation, as from a plain fk column, must use an index on _uid');
+        $this->assertStringContainsString('_uid.default', \implode("\n", $plan), 'A comparison in the default collation, as from a plain fk column, must use an index on _uid');
 
         $database->deleteCollection('plainJoinTarget');
     }

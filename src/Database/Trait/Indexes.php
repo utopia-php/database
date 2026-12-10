@@ -571,13 +571,13 @@ trait Indexes
     /**
      * @param  array<int, Index>  $indexes
      */
-    private static function hasIdenticalIndex(array $indexes, Index $index, bool $lengths): bool
+    private static function hasIdenticalIndex(array $indexes, Index $index, bool $comparesLengths): bool
     {
         $orders = static fn (Index $index): array => \array_map(
             static fn (int $position): OrderDirection => $index->orders[$position] ?? OrderDirection::Asc,
             \array_keys($index->attributes),
         );
-        $prefixes = static fn (Index $index): array => $lengths ? \array_map(
+        $prefixes = static fn (Index $index): array => $comparesLengths ? \array_map(
             static fn (int $position): ?int => empty($index->lengths[$position]) ? null : $index->lengths[$position],
             \array_keys($index->attributes),
         ) : [];

@@ -14,6 +14,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Builder\MariaDB as MariaDBBuilder;
 use Utopia\Database\Builder\Scoping;
 use Utopia\Database\Capability;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
@@ -591,6 +592,41 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
 
             throw $e;
         }
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $statement = $this->prepareStatement(
+            'SELECT '.$this->quote(Collection::INDEXES).' FROM '.$this->getTable(Database::METADATA).' WHERE '.$this->quote(Storage::UID).' = ? AND NOT ('.$this->quote(Storage::TENANT).' <=> ?)',
+            Event::IndexDelete,
+        );
+        $statement->bindValue(1, $collection);
+        $statement->bindValue(2, $this->getTenant());
+
+        try {
+            $this->execute($statement);
+            $definitions = $statement->fetchAll(PDO::FETCH_COLUMN);
+            $statement->closeCursor();
+        } catch (PDOException $e) {
+            throw $this->processException($e);
+        }
+
+        $keys = [];
+        foreach ($definitions as $indexes) {
+            \array_push($keys, ...self::indexKeys($indexes));
+        }
+
+        return $keys;
     }
 
     /**

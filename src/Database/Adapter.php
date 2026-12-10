@@ -724,6 +724,35 @@ abstract class Adapter
 
     abstract public function deleteIndex(string $collection, string $key): bool;
 
+    /**
+     * The lowercased keys of the indexes other tenants' definitions of the collection list, under shared tables on an
+     * adapter that names an index by its key alone, so the one physical index of each key serves those tenants too.
+     *
+     * @return list<string>
+     */
+    public function getSharedIndexes(string $collection): array
+    {
+        return [];
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected static function indexKeys(mixed $indexes): array
+    {
+        $decoded = \is_string($indexes) ? \json_decode($indexes, true) : $indexes;
+
+        $keys = [];
+        foreach (\is_array($decoded) ? $decoded : [] as $index) {
+            $key = \is_array($index) ? ($index[Document::ID] ?? null) : null;
+            if (\is_string($key)) {
+                $keys[] = \strtolower($key);
+            }
+        }
+
+        return $keys;
+    }
+
     abstract public function renameIndex(string $collection, string $old, string $new): bool;
 
     abstract public function createDocument(Document $collection, Document $document): Document;

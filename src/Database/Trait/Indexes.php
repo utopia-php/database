@@ -495,7 +495,8 @@ trait Indexes
 
     /**
      * Drops every index before creating any, so a dropped index never takes an engine object its replacement
-     * shares, and writes the index list once without index events.
+     * shares, and writes the index list once without index events. The engine object of a key another tenant's
+     * definition lists serves that tenant too, so it is neither dropped nor replaced; only the list changes.
      *
      * @param  array<int, Index>  $indexes  The indexes the engine holds, kept current with each change
      * @param  list<Index>  $target
@@ -508,17 +509,22 @@ trait Indexes
     private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
+        $shared = $this->adapter->getSharedIndexes($collection);
 
         foreach ($indexes as $position => $index) {
             if (! \in_array($index, $target, true)) {
-                $this->deleteIndexFromSchema($collection, $index->key);
+                if (! \in_array(\strtolower($index->key), $shared, true)) {
+                    $this->deleteIndexFromSchema($collection, $index->key);
+                }
                 unset($indexes[$position]);
             }
         }
 
         foreach ($target as $index) {
             if (! \in_array($index, $indexes, true)) {
-                $this->createIndexInSchema($collection, $index, $definition->attributes(), $adopt);
+                if (! \in_array(\strtolower($index->key), $shared, true)) {
+                    $this->createIndexInSchema($collection, $index, $definition->attributes(), $adopt);
+                }
                 $indexes[] = $index;
             }
         }

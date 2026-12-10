@@ -109,6 +109,18 @@ final class ShrinkTest extends TestCase
         }
     }
 
+    /**
+     * @return iterable<string, array{string, Closure(Database): mixed, Closure(Database): mixed}>
+     */
+    public static function sharedOperations(): iterable
+    {
+        foreach (self::operations() as $name => [$adapter, $shared, $removed, $heard, $setup, $operation]) {
+            if (\str_starts_with($name, 'memory, ')) {
+                yield \substr($name, \strlen('memory, ')) => [$removed, $setup, $operation];
+            }
+        }
+    }
+
     #[DataProvider('adapters')]
     public function testAnIndexIsShrunkInPlaceKeepingTheLengthsAndOrdersOfTheRestOrDroppedWhenEmptied(Adapter $adapter, bool $shared): void
     {
@@ -228,6 +240,59 @@ final class ShrinkTest extends TestCase
         $this->assertArrayNotHasKey('dropped', $this->indexes($database));
         $this->assertNotSame([], $recorder->received($heard), 'the listener hears the operation itself');
         $this->assertSame([], \array_values(\array_filter($recorder->getEvents(), static fn (Event $event): bool => \str_starts_with($event->name, 'Index'))));
+    }
+
+    /**
+     * @param  Closure(Database): mixed  $setup
+     * @param  Closure(Database): mixed  $operation
+     */
+    #[DataProvider('sharedOperations')]
+    public function testAShrinkLeavesTheIndexAnotherTenantListsInTheSharedTable(string $removed, Closure $setup, Closure $operation): void
+    {
+        $adapter = new class () extends Memory {
+            /**
+             * @var list<string>
+             */
+            public array $changes = [];
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+            {
+                $this->changes[] = "create {$collection}.{$index->key}";
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
+            }
+
+            #[\Override]
+            public function deleteIndex(string $collection, string $key): bool
+            {
+                $this->changes[] = "delete {$collection}.{$key}";
+
+                return parent::deleteIndex($collection, $key);
+            }
+        };
+        $attributes = [Attribute::string(key: 'title', size: 64), Attribute::string(key: 'name', size: 64), Attribute::integer(key: 'year')];
+        $database = $this->database($adapter, true, $attributes, []);
+        foreach ([2, 1] as $tenant) {
+            $database->setTenant($tenant);
+            if ($tenant === 2) {
+                $database->createCollection(Collection::create(id: self::COLLECTION, attributes: $attributes, documentSecurity: false));
+            }
+            $database->createCollection(Collection::create(id: 'authors', attributes: [Attribute::string(key: 'name', size: 64)]));
+            $setup($database);
+            $database->createIndex(self::COLLECTION, Index::unique(key: 'listed', attributes: [$removed, 'name'], lengths: [null, 32]));
+            if ($tenant === 1) {
+                $database->createIndex(self::COLLECTION, Index::key(key: 'own', attributes: ['title', $removed], lengths: [32, null]));
+            }
+        }
+        $before = \count($adapter->changes);
+
+        $operation($database);
+
+        $this->assertSame(['own' => ['title']], $this->indexes($database), 'the definition of the tenant shrinks as it does without shared tables');
+        $this->assertSame(['delete people.own', 'create people.own'], \array_values(\array_filter(\array_slice($adapter->changes, $before), static fn (string $change): bool => \str_starts_with($change, 'delete people.') || \str_starts_with($change, 'create people.'))), 'the unique index tenant 2 lists is left in the engine, the one only this tenant lists is rebuilt');
+        $database->setTenant(2);
+        $this->assertSame([$removed, 'name'], $this->index($database, 'listed')->attributes);
     }
 
     #[DataProvider('failures')]

@@ -5,6 +5,7 @@ namespace Utopia\Database\Adapter;
 use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -1178,6 +1179,24 @@ class Memory extends Adapter implements Feature\Relationships
         });
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection): array
+    {
+        $tenant = $this->getTenant();
+        $keys = [];
+        foreach ($this->sharedTables ? $this->data[$this->key(Database::METADATA)]['documents'] ?? [] : [] as $row) {
+            $uid = $row[Storage::UID] ?? null;
+            if (($row[Storage::TENANT] ?? null) !== $tenant && \is_string($uid) && \strtolower($uid) === \strtolower($collection)) {
+                \array_push($keys, ...self::indexKeys($row[Collection::INDEXES] ?? null));
+            }
+        }
+
+        return $keys;
     }
 
     #[\Override]

@@ -458,13 +458,24 @@ trait Indexes
     }
 
     /**
+     * @param  array<string, list<string>>  $removals
+     * @return Closure(?Throwable): void
+     *
+     * @throws Throwable
+     */
+    private function shrinkIndexes(array $removals, ?string $deleting = null): Closure
+    {
+        return $this->applyShrinks($this->indexChanges($removals, $deleting), 'index shrink');
+    }
+
+    /**
      * @param  list<Shrink>  $shrinks
      * @return Closure(?Throwable): void Puts back what was applied
      *
      * @throws DatabaseException When an index the failure left changed cannot be restored
      * @throws Throwable
      */
-    private function shrinkIndexes(array $shrinks, string $operation): Closure
+    private function applyShrinks(array $shrinks, string $operation): Closure
     {
         /** @var array<string, list<Shrink>> $grouped */
         $grouped = [];

@@ -382,7 +382,7 @@ trait Attributes
         }
 
         $shrinks = $this->indexChanges([$definition->getId() => [$key]]);
-        $unshrink = $this->shrinkIndexes($shrinks, "attribute deletion '{$key}'");
+        $unshrink = $this->applyShrinks($shrinks, "attribute deletion '{$key}'");
 
         $definition = $this->silent(fn () => $this->getCollection($definition->getId()));
         $this->writeAttributes($definition, \array_values(\array_filter(

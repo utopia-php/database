@@ -1,5 +1,22 @@
 # Changelog
 
+## 10.5.1
+
+10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship. It needs no code change; see
+[Upgrading from 10.5.0 to 10.5.1](UPGRADE.md#upgrading-from-1050-to-1051).
+
+### Fixed
+
+- On Memory, renaming a declared attribute whose key contains a dot, such as `a.b`, keeps its indexes enforcing.
+- On MongoDB, renaming a relationship rebuilds a compound index over an object path, such as `meta.colour`, with the
+  path intact instead of a flattened field.
+- A user index whose key starts with `_index_` follows a relationship rename like any other index; only the index
+  generated for the relationship is treated as generated.
+- Renaming an object attribute is refused while an index still names a path under it, as before 10.5.0.
+- On the SQL adapters, `deleteAttribute()` keeps a full-column index beside a prefix-length index on the same column
+  instead of deleting one as a duplicate.
+- When reading the collection back fails after `deleteRelationship()` shrank its indexes, those indexes are restored.
+
 ## 10.5.0
 
 10.5.0 lets indexes name relationship attributes; see [UPGRADE.md](UPGRADE.md#upgrading-from-1041-to-1050).

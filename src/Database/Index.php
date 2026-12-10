@@ -8,6 +8,8 @@ use Utopia\Query\Schema\IndexType;
 
 final readonly class Index
 {
+    public const string RELATIONSHIP_PREFIX = '_index_';
+
     private const string KEY = 'key';
 
     private const string TYPE = 'type';
@@ -179,7 +181,7 @@ final readonly class Index
         $key = $document->getAttribute(self::KEY, $document->getId());
         $id = $document->getId();
 
-        return \is_string($key) && $id === '_'.$key && \str_starts_with($id, '_index_') ? $id : $key;
+        return \is_string($key) && $id === '_'.$key && \str_starts_with($id, self::RELATIONSHIP_PREFIX) ? $id : $key;
     }
 
     /**

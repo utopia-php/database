@@ -600,7 +600,7 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
      * @throws DatabaseException
      */
     #[\Override]
-    public function getSharedIndexes(string $collection): array
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
     {
         if (! $this->sharedTables) {
             return [];
@@ -611,7 +611,7 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
             Event::IndexDelete,
         );
         $statement->bindValue(1, $collection);
-        $statement->bindValue(2, $this->getTenant());
+        $statement->bindValue(2, $owner);
 
         try {
             $this->execute($statement);

@@ -12,7 +12,7 @@
   `Cannot index relationship "{key}": its value is stored on the related collection.` or
   `Cannot index relationship "{key}": its relationship definition is missing.`
 - `Index::withAttributes()`, `IndexDefinition::isValidStored()`, `IndexDefinition::checkRelationshipIndexes()` and
-  `Adapter::getSharedIndexes()`, the keys of the indexes other tenants' definitions of a collection list.
+  `Adapter::getSharedIndexes($collection, $owner)`, the keys of the indexes other tenants' definitions list.
 
 ### Changed
 
@@ -20,8 +20,8 @@
 - `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and a one-way `updateRelationship()` delete each
   unique index that names the departing key and shrink every other one, deleting one left empty or a duplicate. A
   one-to-one one-way `updateRelationship()` keeps the child's generated `_index_` index, renamed or not, as before.
-- Under shared tables that shrink leaves the engine index of a key another tenant's definition still lists on
-  MariaDB, MySQL, MongoDB, Redis and Memory, which name an index by its key alone; only this tenant's list changes.
+- Under shared tables the one-way flip, which keeps the column, leaves the engine index of a key another tenant's
+  definition lists on MariaDB, MySQL, MongoDB, Redis and Memory; only this tenant's list changes.
 - `updateAttribute()` revalidates only the indexes that name the attribute, with `isValidStored()`, so a stored index
   is not refused for being identical to another.
 - `updateRelationship()` with a new `key` or `twoWayKey` renames it inside the indexes that name it, on every adapter.

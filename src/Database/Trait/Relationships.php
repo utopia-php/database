@@ -335,6 +335,7 @@ trait Relationships
             $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay ? [$childCollectionId => [$childKey]] : [],
             keep: [Index::RELATIONSHIP_PREFIX.$childKey],
             store: true,
+            retained: true,
         );
 
         $adapterUpdated = false;

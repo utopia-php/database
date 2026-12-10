@@ -405,24 +405,26 @@ trait Indexes
      * @param  list<string>  $keep  Keys of indexes left as they are
      * @param  bool  $store  Whether the index lists are stored here, for a caller whose adapter reads them before it
      *                       writes its definition
+     * @param  bool  $retained  Whether the removed columns stay in the engine, so an index another tenant's definition
+     *                          lists in a shared table still serves that tenant
      * @return array{array<string, list<Index>>, Closure(?Throwable): void} The index list of each collection, and the
      *                                                                      step that puts back what this call changed
      *
      * @throws DatabaseException When the indexes a failure left changed cannot be restored
      * @throws Throwable
      */
-    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = [], bool $store = false): array
+    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = [], bool $store = false, bool $retained = false): array
     {
         /** @var array<string, list<Index>> $shrunk */
         $shrunk = [];
         /** @var array<string, array{list<Index>, list<Index>}> $changed */
         $changed = [];
-        $restore = function (?Throwable $cause) use (&$changed, $store): void {
+        $restore = function (?Throwable $cause) use (&$changed, $store, $retained): void {
             $failed = [];
             $failure = null;
             foreach (\array_reverse($changed, true) as $collection => [$original, $applied]) {
                 try {
-                    $this->applyIndexes($collection, $applied, $original, adopt: true, store: $store);
+                    $this->applyIndexes($collection, $applied, $original, adopt: true, store: $store, retained: $retained);
                 } catch (Throwable $error) {
                     $failed[] = $collection;
                     $failure ??= $error;
@@ -447,7 +449,7 @@ trait Indexes
                 $shrunk[$id] = $this->withoutAttributes($definition, $original, $keys, $id === $deleting, $keep);
                 if ($shrunk[$id] !== $original) {
                     $changed[$id] = [$original, $original];
-                    $this->applyIndexes($id, $changed[$id][1], $shrunk[$id], store: $store);
+                    $this->applyIndexes($id, $changed[$id][1], $shrunk[$id], store: $store, retained: $retained);
                 }
             }
         } catch (Throwable $error) {
@@ -504,8 +506,8 @@ trait Indexes
 
     /**
      * Drops every index before creating any, so a dropped index never takes an engine object its replacement
-     * shares. The engine object of a key another tenant's definition lists serves that tenant too, so it is
-     * neither dropped nor replaced.
+     * shares. While the columns stay in the engine, the engine object of a key another tenant's definition lists
+     * serves that tenant too, so it is neither dropped nor replaced.
      *
      * @param  array<int, Index>  $indexes  The indexes the engine holds, kept current with each change
      * @param  list<Index>  $target
@@ -515,10 +517,10 @@ trait Indexes
      * @throws RefusedException
      * @throws UniqueException
      */
-    private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false, bool $store = false): void
+    private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false, bool $store = false, bool $retained = false): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
-        $shared = $this->adapter->getSharedIndexes($collection);
+        $shared = $retained ? $this->adapter->getSharedIndexes($collection, $definition->getTenant()) : [];
 
         foreach ($indexes as $position => $index) {
             if (! \in_array($index, $target, true)) {

@@ -725,12 +725,13 @@ abstract class Adapter
     abstract public function deleteIndex(string $collection, string $key): bool;
 
     /**
-     * The lowercased keys of the indexes other tenants' definitions of the collection list, under shared tables on an
-     * adapter that names an index by its key alone, so the one physical index of each key serves those tenants too.
+     * The lowercased keys of the indexes listed by the definitions of the collection a tenant other than the owner
+     * holds, under shared tables on an adapter that names an index by its key alone, so the one physical index of
+     * each key serves those tenants too.
      *
      * @return list<string>
      */
-    public function getSharedIndexes(string $collection): array
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
     {
         return [];
     }

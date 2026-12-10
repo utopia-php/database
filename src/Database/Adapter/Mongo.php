@@ -1583,14 +1583,14 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @throws DatabaseException
      */
     #[\Override]
-    public function getSharedIndexes(string $collection): array
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
     {
         if (! $this->sharedTables) {
             return [];
         }
 
         $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
-        $filters = [Storage::UID => $collection, Storage::TENANT => ['$ne' => $this->getTenant()]];
+        $filters = [Storage::UID => $collection, Storage::TENANT => ['$ne' => $owner]];
         $options = $this->getTransactionOptions(['projection' => [Collection::INDEXES => 1], 'batchSize' => self::DEFAULT_BATCH_SIZE]);
 
         $keys = [];

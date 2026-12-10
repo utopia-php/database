@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Adapter;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Redis;
@@ -277,29 +278,39 @@ final class RedisAdapterPathsTest extends TestCase
         $adapter->renameIndex('missing', 'by_title', 'by_name');
     }
 
-    public function testAShrinkLeavesTheIndexAnotherTenantListsInTheSharedSchema(): void
+    /**
+     * @return array<string, array{int|string|null, list<string>}>
+     */
+    public static function owners(): array
+    {
+        return [
+            'tenant 1' => [1, ['listed', 'other']],
+            'tenant 2' => [2, ['listed', 'own']],
+            'no tenant' => [null, ['other', 'own']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('owners')]
+    public function testSharedIndexesAreTheKeysListedByDefinitionsTheOwnerDoesNotOwn(int|string|null $owner, array $expected): void
     {
         $database = $this->database()->setSharedTables(true);
         $database->create();
-        foreach ([2, 1] as $tenant) {
+        foreach (['Other' => 2, 'Own' => 1, 'Listed' => null] as $key => $tenant) {
             $database->setTenant($tenant);
             $database->createCollection(Collection::create(
                 id: self::NOTES,
-                attributes: [Attribute::string(key: 'title', size: 64), Attribute::string(key: 'body', size: 64)],
-                indexes: [Index::unique(key: 'Listed', attributes: ['title', 'body'])],
+                attributes: [Attribute::string(key: 'title', size: 64)],
+                indexes: [Index::key(key: $key, attributes: ['title'])],
             ));
         }
-        $adapter = $database->getAdapter();
 
-        $this->assertSame(['listed'], $adapter->getSharedIndexes(self::NOTES));
+        $shared = $database->getAdapter()->getSharedIndexes(self::NOTES, $owner);
 
-        $database->deleteAttribute(self::NOTES, 'body');
-
-        $this->assertSame([], $database->getCollection(self::NOTES)->indexes(), 'The unique index losing a column leaves this tenant');
-        $this->assertStringContainsString('"Listed"', $this->hashes[\implode(RedisAdapter::SEP, [RedisAdapter::KEY_PREFIX, self::NAMESPACE, self::DATABASE, 'meta', self::NOTES])]['indexes'] ?? '', 'The index another tenant lists must stay');
-        $database->setTenant(2);
-        $this->assertSame([], $adapter->getSharedIndexes(self::NOTES), 'No other tenant lists the index any more');
-        $this->assertSame(['Listed'], \array_map(static fn (Index $index): string => $index->key, $database->getCollection(self::NOTES)->indexes()));
+        \sort($shared);
+        $this->assertSame($expected, $shared, 'The definition the owner holds is left out, whichever tenant is current');
     }
 
     public function testRenamingAnIndexTheCollectionDoesNotRecordWritesNothingAndReportsNothingRenamed(): void

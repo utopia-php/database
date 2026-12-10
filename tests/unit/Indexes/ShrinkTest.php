@@ -122,6 +122,18 @@ final class ShrinkTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{string, Closure(Database): mixed, Closure(Database): mixed, list<string>}>
+     */
+    public static function sharedChanges(): iterable
+    {
+        foreach (self::sharedOperations() as $name => [$removed, $setup, $operation]) {
+            yield $name => [$removed, $setup, $operation, $name === 'one-way flip'
+                ? ['delete people.own', 'create people.own']
+                : ['delete people.listed', 'delete people.own', 'create people.own']];
+        }
+    }
+
+    /**
      * @return iterable<string, array{string, Closure(Database): mixed, Closure(Database): mixed, int}>
      */
     public static function definitionWrites(): iterable
@@ -286,34 +298,14 @@ final class ShrinkTest extends TestCase
     /**
      * @param  Closure(Database): mixed  $setup
      * @param  Closure(Database): mixed  $operation
+     * @param  list<string>  $expected
      */
-    #[DataProvider('sharedOperations')]
-    public function testAShrinkLeavesTheIndexAnotherTenantListsInTheSharedTable(string $removed, Closure $setup, Closure $operation): void
+    #[DataProvider('sharedChanges')]
+    public function testOnlyAOneWayFlipLeavesTheIndexAnotherTenantListsInTheSharedTable(string $removed, Closure $setup, Closure $operation, array $expected): void
     {
-        $adapter = new class () extends Memory {
-            /**
-             * @var list<string>
-             */
-            public array $changes = [];
-
-            #[\Override]
-            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
-            {
-                $this->changes[] = "create {$collection}.{$index->key}";
-
-                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
-            }
-
-            #[\Override]
-            public function deleteIndex(string $collection, string $key): bool
-            {
-                $this->changes[] = "delete {$collection}.{$key}";
-
-                return parent::deleteIndex($collection, $key);
-            }
-        };
+        $changes = [];
         $attributes = [Attribute::string(key: 'title', size: 64), Attribute::string(key: 'name', size: 64), Attribute::integer(key: 'year')];
-        $database = $this->database($adapter, true, $attributes, []);
+        $database = $this->database($this->recording($changes), true, $attributes, []);
         foreach ([2, 1] as $tenant) {
             $database->setTenant($tenant);
             if ($tenant === 2) {
@@ -326,14 +318,32 @@ final class ShrinkTest extends TestCase
                 $database->createIndex(self::COLLECTION, Index::key(key: 'own', attributes: ['title', $removed], lengths: [32, null]));
             }
         }
-        $before = \count($adapter->changes);
+        $changes = [];
 
         $operation($database);
 
         $this->assertSame(['own' => ['title']], $this->indexes($database), 'the definition of the tenant shrinks as it does without shared tables');
-        $this->assertSame(['delete people.own', 'create people.own'], \array_values(\array_filter(\array_slice($adapter->changes, $before), static fn (string $change): bool => \str_starts_with($change, 'delete people.') || \str_starts_with($change, 'create people.'))), 'the unique index tenant 2 lists is left in the engine, the one only this tenant lists is rebuilt');
+        $this->assertSame($expected, self::userIndexChanges($changes), 'a flip keeps the column, so the index tenant 2 lists stays in the engine; a column drop removes the column for every tenant, so its indexes go as on deleteIndex');
         $database->setTenant(2);
         $this->assertSame([$removed, 'name'], $this->index($database, 'listed')->attributes);
+    }
+
+    public function testAOneWayFlipOnADefinitionWithoutATenantDropsTheEngineIndex(): void
+    {
+        $changes = [];
+        $database = new Database($this->recording($changes), new Cache(new None()));
+        $database->setSharedTables(true)->setTenant(null);
+        $database = $this->database($database, false, ['name'], []);
+        $database->createCollection(Collection::create(id: 'authors', attributes: [Attribute::string(key: 'name', size: 64)]));
+        $database->createRelationship('authors', Relationship::oneToOne(relatedCollection: self::COLLECTION, twoWay: true, key: 'person', twoWayKey: 'author'));
+        $database->createIndex(self::COLLECTION, Index::unique(key: 'listed', attributes: ['author', 'name'], lengths: [null, 32]));
+        $database->setTenant(1);
+        $changes = [];
+
+        $database->updateRelationship('authors', 'person', new RelationshipUpdate(twoWay: false));
+
+        $this->assertSame([], $this->indexes($database));
+        $this->assertSame(['delete people.listed'], self::userIndexChanges($changes), 'the definition read under tenant 1 is its own, not another tenant\'s');
     }
 
     #[DataProvider('failures')]
@@ -435,6 +445,51 @@ final class ShrinkTest extends TestCase
         $database->deleteAttribute(self::COLLECTION, 'b');
 
         $this->assertSame(['gone' => ['a']], $this->indexes($database));
+    }
+
+    /**
+     * @param  list<string>  $changes
+     */
+    private function recording(array &$changes): Memory
+    {
+        $record = static function (string $change) use (&$changes): void {
+            $changes[] = $change;
+        };
+
+        return new class ($record) extends Memory {
+            /**
+             * @param  Closure(string): void  $record
+             */
+            public function __construct(private readonly Closure $record)
+            {
+                parent::__construct();
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+            {
+                ($this->record)("create {$collection}.{$index->key}");
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
+            }
+
+            #[\Override]
+            public function deleteIndex(string $collection, string $key): bool
+            {
+                ($this->record)("delete {$collection}.{$key}");
+
+                return parent::deleteIndex($collection, $key);
+            }
+        };
+    }
+
+    /**
+     * @param  list<string>  $changes
+     * @return list<string>
+     */
+    private static function userIndexChanges(array $changes): array
+    {
+        return \array_values(\array_filter($changes, static fn (string $change): bool => \preg_match('/^(create|delete) '.self::COLLECTION.'\.[^_]/', $change) === 1));
     }
 
     /**

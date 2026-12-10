@@ -874,7 +874,7 @@ class Redis extends Adapter implements
      * @return list<string>
      */
     #[\Override]
-    public function getSharedIndexes(string $collection): array
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
     {
         if (! $this->hasSharedTables()) {
             return [];
@@ -882,10 +882,10 @@ class Redis extends Adapter implements
 
         $metadata = $this->filter(Database::METADATA);
         $id = \strtolower($collection);
-        $current = $this->bucketFor(null);
+        $owned = $owner === null ? '_' : (string) $owner;
         $definitions = [];
         foreach ($this->tenantBuckets($this->client, $this->ns(), 'doc', $this->key($metadata, $id)) as $bucket) {
-            if ($bucket !== $current) {
+            if ($bucket !== $owned) {
                 $definitions[] = $this->docKey($metadata, $id, $bucket);
             }
         }

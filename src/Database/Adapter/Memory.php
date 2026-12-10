@@ -1185,13 +1185,12 @@ class Memory extends Adapter implements Feature\Relationships
      * @return list<string>
      */
     #[\Override]
-    public function getSharedIndexes(string $collection): array
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
     {
-        $tenant = $this->getTenant();
         $keys = [];
         foreach ($this->sharedTables ? $this->data[$this->key(Database::METADATA)]['documents'] ?? [] : [] as $row) {
             $uid = $row[Storage::UID] ?? null;
-            if (($row[Storage::TENANT] ?? null) !== $tenant && \is_string($uid) && \strtolower($uid) === \strtolower($collection)) {
+            if (($row[Storage::TENANT] ?? null) !== $owner && \is_string($uid) && \strtolower($uid) === \strtolower($collection)) {
                 \array_push($keys, ...self::indexKeys($row[Collection::INDEXES] ?? null));
             }
         }

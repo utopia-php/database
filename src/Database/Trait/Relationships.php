@@ -538,14 +538,14 @@ trait Relationships
             }
         }
 
-        $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
-        $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
-        $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
-        $this->writeIndexList($collection, $shrunk[$collection->getId()]);
-        $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
-        $this->writeIndexList($relatedCollection, $shrunk[$relatedCollection->getId()]);
-
         try {
+            $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
+            $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
+            $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
+            $this->writeIndexList($collection, $shrunk[$collection->getId()]);
+            $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
+            $this->writeIndexList($relatedCollection, $shrunk[$relatedCollection->getId()]);
+
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
             self::bestEffort($restores);

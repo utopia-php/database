@@ -1804,4 +1804,63 @@ final class RelationshipSchemaTest extends TestCase
         $database->deleteRelationship('books', 'writer');
         $this->assertNotContains('writer', $this->attributeKeys($database, 'books'));
     }
+
+    public function testAFailedRereadOnDeleteRestoresTheShrunkIndexes(): void
+    {
+        $failure = new RuntimeException('the definition could not be reread');
+        /** @var bool $armed */
+        $armed = false;
+        $adapter = new VerdictMemory();
+        $database = new class ($adapter, new Cache(new None()), $failure) extends Database {
+            public bool $armed = false;
+
+            public function __construct(Adapter $adapter, Cache $cache, private readonly RuntimeException $failure)
+            {
+                parent::__construct($adapter, $cache);
+            }
+
+            #[\Override]
+            public function getCollection(string $collection): Collection
+            {
+                if ($this->armed && $collection === 'books') {
+                    $this->armed = false;
+
+                    throw $this->failure;
+                }
+
+                return parent::getCollection($collection);
+            }
+        };
+        $adapter->verdicts['deleteIndex'] = static function () use (&$armed, $database): ?bool {
+            if ($armed) {
+                $armed = false;
+                $database->armed = true;
+            }
+
+            return null;
+        };
+        $this->prepare($database);
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author']));
+        $this->seedAuthors($database);
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Notes', 'author' => 'grace']));
+        $indexes = $this->indexDefinitions($database, 'books');
+        $armed = true;
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a delete whose reread fails must fail');
+        } catch (\Throwable $error) {
+            $this->assertSame($failure, $error);
+        }
+
+        /** @var bool $armed */
+        $this->assertFalse($armed, 'an index was dropped before the reread');
+        $this->assertFalse($database->armed, 'the reread failed');
+        $this->assertContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertContains('books', $this->attributeKeys($database, 'authors'));
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'));
+        $this->assertDuplicateRefused(fn (): Document => $database->createDocument('books', new Document([Document::ID => 'copy', 'title' => 'Notes', 'author' => 'ada'])));
+    }
 }

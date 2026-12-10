@@ -15,6 +15,7 @@ use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Format;
+use Utopia\Database\Index;
 use Utopia\Database\Mirror;
 use Utopia\Database\Permission;
 use Utopia\Database\Role;
@@ -192,6 +193,30 @@ final class UpdateAttributeTest extends TestCase
 
         $this->assertSame($before, $updated->toDocument()->getArrayCopy());
         $this->assertSame($before, $this->stored($database, 'name')->toDocument()->getArrayCopy());
+    }
+
+    public function testAnAttributeUnderTwinIndexesAShrinkLeftIsUpdated(): void
+    {
+        $database = $this->database();
+        $database->createAttribute('items', Attribute::string('extra', 64));
+        $database->createIndexes('items', [
+            Index::key('pair', ['name', 'extra']),
+            Index::unique('single', ['name']),
+            Index::key('triple', ['name', 'code', 'extra']),
+            Index::key('reversed', ['code', 'name']),
+        ]);
+        $database->deleteAttribute('items', 'extra');
+
+        $this->assertSame(
+            [['pair', ['name']], ['single', ['name']], ['triple', ['name', 'code']], ['reversed', ['code', 'name']]],
+            \array_map(static fn (Index $index): array => [$index->key, $index->attributes], $database->getCollection('items')->indexes()),
+            'the shrink must leave a key and unique twin on [name] and a reordered twin on [name, code]',
+        );
+
+        $this->assertSame(128, $database->updateAttribute('items', 'name', new Update(size: 128))->size);
+        $this->assertSame(32, $database->updateAttribute('items', 'code', new Update(size: 32))->size);
+        $this->assertSame(128, $this->stored($database, 'name')->size);
+        $this->assertSame(32, $this->stored($database, 'code')->size);
     }
 
     public function testTheMirrorReplicatesAnUpdate(): void

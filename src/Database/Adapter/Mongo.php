@@ -144,13 +144,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
     private const string RELATIONSHIP_INDEX_PREFIX = '_index_';
 
-    private const int INDEX_NOT_FOUND = 27;
-
-    /**
-     * @var array<string, array<string, string>>
-     */
-    private array $pendingRenames = [];
-
     /**
      * Every BSON type the driver writes but null. The deprecated undefined, dbPointer and symbol types are never written.
      */
@@ -380,7 +373,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @throws UnconfirmedException If the commit was sent but its result could not be confirmed.
      * @throws DatabaseException If the transaction cannot be committed, with an `Exception\Transaction` cause when
      *                           the server reports it aborted.
-     * @throws IndexException If the transaction committed but the indexes on a field it renamed could not be rebuilt.
      */
     #[\Override]
     public function commitTransaction(): bool
@@ -388,8 +380,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         if (! $this->client->isReplicaSet()) {
             return true;
         }
-
-        $pending = $this->pendingRenames;
 
         try {
             if ($this->inTransaction === 0) {
@@ -408,6 +398,8 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             } finally {
                 $this->endSession();
             }
+
+            return true;
         } catch (Throwable $error) {
             $this->endSession();
             $this->inTransaction = 0;
@@ -418,10 +410,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
             throw new DatabaseException('Failed to commit transaction: '.$error->getMessage(), $error->getCode(), $error);
         }
-
-        $this->rebuildPendingIndexes($pending);
-
-        return true;
     }
 
     /**
@@ -537,7 +525,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             }
         }
         $this->session = null;
-        $this->pendingRenames = [];
     }
 
     /**
@@ -1212,156 +1199,27 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * @throws Exception
+     * @throws DatabaseException
+     * @throws MongoException
      */
     #[\Override]
     public function renameAttribute(string $collection, string $id, string $name): bool
     {
-        $options = $this->getTransactionOptions();
-        $this->renameFields($this->getNamespace().'_'.$this->filter($collection), [$id => $name], $options);
+        $collection = $this->getNamespace().'_'.$this->filter($collection);
 
-        if (isset($options['session'])) {
-            $this->deferRebuild($collection, $id, $name);
-        } else {
-            $this->rebuildIndexes($collection, [$id => $name]);
-        }
+        $from = $this->escapeMongoFieldName($this->getInternalKeyForAttribute($id));
+        $to = $this->escapeMongoFieldName($this->getInternalKeyForAttribute($name));
+        $options = $this->getTransactionOptions();
+
+        $this->getClient()->update(
+            $collection,
+            [],
+            ['$rename' => [$from => $to]],
+            multi: true,
+            options: $options
+        );
 
         return true;
-    }
-
-    /**
-     * @param  array<string, string>  $renames
-     * @param  array<string, mixed>  $options
-     *
-     * @throws Exception
-     */
-    private function renameFields(string $name, array $renames, array $options = []): void
-    {
-        $fields = [];
-        foreach ($renames as $from => $to) {
-            $fields[$this->escapeMongoFieldName($this->getInternalKeyForAttribute((string) $from))] = $this->escapeMongoFieldName($this->getInternalKeyForAttribute($to));
-        }
-
-        $this->getClient()->update($name, updates: ['$rename' => $fields], multi: true, options: $options);
-    }
-
-    /**
-     * Dropping or building an index waits for an exclusive lock on the collection, which a transaction that renamed
-     * one of its fields holds until it ends, so the indexes are rebuilt once it commits. Renames of one field compose,
-     * and a field renamed back needs no rebuild.
-     */
-    private function deferRebuild(string $collection, string $from, string $to): void
-    {
-        $renames = $this->pendingRenames[$collection] ?? [];
-        $original = \array_search($from, $renames, true);
-        $original = $original === false ? $from : (string) $original;
-
-        unset($renames[$original]);
-        if ($original !== $to) {
-            $renames[$original] = $to;
-        }
-
-        if ($renames === []) {
-            unset($this->pendingRenames[$collection]);
-        } else {
-            $this->pendingRenames[$collection] = $renames;
-        }
-    }
-
-    /**
-     * @param  array<string, array<string, string>>  $pending
-     *
-     * @throws IndexException
-     */
-    private function rebuildPendingIndexes(array $pending): void
-    {
-        $failure = null;
-        foreach ($pending as $collection => $renames) {
-            try {
-                $this->rebuildIndexes((string) $collection, \array_combine($renames, $renames));
-            } catch (Throwable $error) {
-                $failure ??= new IndexException("The transaction committed, but the indexes on the renamed fields of '{$collection}' could not be rebuilt: ".$error->getMessage(), previous: $error);
-            }
-        }
-
-        if ($failure !== null) {
-            throw $failure;
-        }
-    }
-
-    /**
-     * Rebuild every index the metadata lists on a renamed field, or on the field it is renamed to, over the new name.
-     * The metadata still names the old field on a forward rename and already names the new one when a failed rename
-     * is reverted or a transaction that renamed it has committed.
-     *
-     * @param  array<string, string>  $renames
-     * @param  list<string>  $skip
-     *
-     * @throws Exception
-     */
-    private function rebuildIndexes(string $collection, array $renames, array $skip = []): void
-    {
-        $metadata = $this->getDocument(new Document([Document::ID => Database::METADATA]), $collection);
-
-        if ($metadata->isEmpty()) {
-            return;
-        }
-
-        $types = [];
-        foreach (self::collectionAttributes($metadata) as $attribute) {
-            $types[$attribute->key] = $attribute->type->value;
-            $types[$renames[$attribute->key] ?? $attribute->key] = $attribute->type->value;
-        }
-
-        foreach (self::collectionIndexes($metadata) as $index) {
-            if (\in_array($index->key, $skip, true)) {
-                continue;
-            }
-
-            $affected = false;
-            $attributes = [];
-            foreach ($index->attributes as $attribute) {
-                $field = self::indexedField($attribute, $types);
-                $affected = $affected || isset($renames[$field]) || \in_array($field, $renames, true);
-                $attributes[] = ($renames[$field] ?? $field).\substr($attribute, \strlen($field));
-            }
-
-            if (! $affected) {
-                continue;
-            }
-
-            $indexAttributeTypes = [];
-            foreach ($attributes as $attribute) {
-                $type = $types[self::indexedField($attribute, $types)] ?? null;
-                if ($type !== null) {
-                    $indexAttributeTypes[$attribute] = $type;
-                }
-            }
-
-            try {
-                $this->deleteIndex($collection, $index->key);
-            } catch (NotFoundException) {
-                // Already absent from the schema; it is still created on the new field.
-            }
-
-            $this->createIndex($collection, $index->withAttributes($attributes), $indexAttributeTypes);
-        }
-    }
-
-    /**
-     * The attribute an index attribute is on: itself, or the object attribute a dotted path descends from.
-     *
-     * @param  array<string, string>  $types
-     */
-    private static function indexedField(string $attribute, array $types): string
-    {
-        if (isset($types[$attribute]) || ! \str_contains($attribute, '.')) {
-            return $attribute;
-        }
-
-        $head = \explode('.', $attribute, 2)[0];
-
-        return ($types[$head] ?? null) === ColumnType::Object->value ? $head : $attribute;
     }
 
     /**
@@ -1374,11 +1232,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * The fields are renamed outside the transaction, as the renameIndex of their relationship indexes that follows
-     * must be: it would wait for the collection lock a transaction that renamed a field holds. A collection's renames,
-     * both keys of a self-relationship among them, are applied in one update and one rebuild over the metadata that
-     * still names the old keys, and the relationship index of a renamed key is left to renameIndex.
-     *
      * @throws Exception
      */
     #[\Override]
@@ -1441,13 +1294,57 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         foreach ($renames as $renamed => $fields) {
             $renamed = (string) $renamed;
             $this->renameFields($this->getNamespace().'_'.$this->filter($renamed), $fields);
-            $this->rebuildIndexes($renamed, $fields, \array_map(
-                static fn (int|string $from): string => self::RELATIONSHIP_INDEX_PREFIX.$from,
-                \array_keys($fields),
-            ));
+            $this->rebuildIndexes($renamed, $fields);
         }
 
         return true;
+    }
+
+    /**
+     * @param  array<string, string>  $renames
+     *
+     * @throws Exception
+     */
+    private function renameFields(string $name, array $renames): void
+    {
+        $fields = [];
+        foreach ($renames as $from => $to) {
+            $fields[$this->escapeMongoFieldName((string) $from)] = $this->escapeMongoFieldName($to);
+        }
+
+        $this->getClient()->update($name, updates: ['$rename' => $fields], multi: true);
+    }
+
+    /**
+     * The metadata names either side of each rename: the old field going forward, the target when a rename is
+     * reversed after the metadata was restored. Relationship indexes are left to renameIndex.
+     *
+     * @param  array<string, string>  $renames
+     *
+     * @throws Exception
+     */
+    private function rebuildIndexes(string $collection, array $renames): void
+    {
+        $metadata = $this->getDocument(new Document([Document::ID => Database::METADATA]), $collection);
+
+        $types = [];
+        foreach (self::collectionAttributes($metadata) as $attribute) {
+            $types[$renames[$attribute->key] ?? $attribute->key] = $attribute->type->value;
+        }
+
+        foreach (self::collectionIndexes($metadata) as $index) {
+            $attributes = \array_map(static fn (string $attribute): string => $renames[$attribute] ?? $attribute, $index->attributes);
+
+            if (
+                \str_starts_with($index->key, self::RELATIONSHIP_INDEX_PREFIX)
+                || ($attributes === $index->attributes && \array_intersect($attributes, $renames) === [])
+            ) {
+                continue;
+            }
+
+            $this->deleteIndex($collection, $index->key);
+            $this->createIndex($collection, $index->withAttributes($attributes), \array_intersect_key($types, \array_flip($attributes)));
+        }
     }
 
     /**
@@ -1669,7 +1566,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * @throws NotFoundException When the collection holds no index under the key
      * @throws Exception
      */
     #[\Override]
@@ -1677,16 +1573,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     {
         $name = $this->getNamespace().'_'.$this->filter($collection);
         $id = $this->filter($key);
-
-        try {
-            $this->getClient()->dropIndexes($name, [$id]);
-        } catch (MongoException $error) {
-            if ($error->getCode() === self::INDEX_NOT_FOUND) {
-                throw new NotFoundException('Index not found', $error->getCode(), $error);
-            }
-
-            throw $error;
-        }
+        $this->getClient()->dropIndexes($name, [$id]);
 
         return true;
     }

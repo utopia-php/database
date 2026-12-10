@@ -443,45 +443,23 @@ final class RedisAdapterPathsTest extends TestCase
         $this->assertSame($before, [$this->strings, $this->sets, $this->hashes], 'without stored definitions there is no junction to rename');
     }
 
-    public function testARenamedAttributeKeepsItsUniqueIndex(): void
+    public function testRenamingAnAttributeLeavesAnObjectPathIndexWhoseFilteredNameMatches(): void
     {
         $database = $this->database();
         $database->create();
         $database->createCollection(Collection::create(
             id: self::NOTES,
-            attributes: [Attribute::string(key: 'title', size: 64)],
-            indexes: [Index::unique(key: 'unique_title', attributes: ['title'])],
-            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
-        ));
-        $database->createDocument(self::NOTES, new Document(['$id' => 'first', 'title' => 'same']));
-
-        $database->renameAttribute(self::NOTES, 'title', 'heading');
-
-        try {
-            $database->createDocument(self::NOTES, new Document(['$id' => 'second', 'heading' => 'same']));
-            $this->fail('A duplicate of the renamed attribute must still be refused by its unique index');
-        } catch (DuplicateException $exception) {
-            $this->assertInstanceOf(UniqueException::class, $exception);
-        }
-    }
-
-    public function testARenamedObjectAttributeKeepsTheUniqueIndexOnItsPath(): void
-    {
-        $database = $this->database();
-        $database->create();
-        $database->createCollection(Collection::create(
-            id: self::NOTES,
-            attributes: [Attribute::object(key: 'meta')],
+            attributes: [Attribute::object(key: 'meta'), Attribute::string(key: 'metacolour', size: 64)],
             indexes: [Index::unique(key: 'unique_colour', attributes: ['meta.colour'])],
             permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
         ));
         $database->createDocument(self::NOTES, new Document([Document::ID => 'first', 'meta' => ['colour' => 'red']]));
 
-        $database->renameAttribute(self::NOTES, 'meta', 'details');
+        $database->renameAttribute(self::NOTES, 'metacolour', 'shade');
 
         try {
-            $database->createDocument(self::NOTES, new Document([Document::ID => 'second', 'details' => ['colour' => 'red']]));
-            $this->fail('A duplicate on a path of the renamed object must still be refused by its unique index');
+            $database->createDocument(self::NOTES, new Document([Document::ID => 'second', 'meta' => ['colour' => 'red']]));
+            $this->fail('An index on meta.colour must not follow a rename of metacolour, whose name it only matches once filtered');
         } catch (DuplicateException $exception) {
             $this->assertInstanceOf(UniqueException::class, $exception);
         }

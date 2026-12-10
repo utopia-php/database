@@ -2,6 +2,8 @@
 
 namespace Tests\Unit\Attributes;
 
+use Closure;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
@@ -36,6 +38,37 @@ final class RenamePathsTest extends TestCase
 
         $this->assertSame('title', $updated->key);
         $this->assertRenamed($database);
+    }
+
+    /**
+     * @return array<string, array{Closure(Database): void}>
+     */
+    public static function renames(): array
+    {
+        return [
+            'renameAttribute' => [static function (Database $database): void {
+                $database->renameAttribute('items', 'name', 'title');
+            }],
+            'updateAttribute' => [static function (Database $database): void {
+                $database->updateAttribute('items', 'name', new Update(key: 'title'));
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(Database): void  $rename
+     */
+    #[DataProvider('renames')]
+    public function testARenameFollowsAnIndexNamingTheAttributeInAnotherCase(Closure $rename): void
+    {
+        $database = $this->database();
+        $database->createIndex('items', Index::key('code_name', ['code', 'Name']));
+
+        $rename($database);
+
+        $indexes = $database->getCollection('items')->indexes();
+        $this->assertSame(['title', 'code'], $indexes[0]->attributes);
+        $this->assertSame(['code', 'title'], $indexes[1]->attributes, 'the index follows the rename whatever the case it names the attribute in');
     }
 
     public function testRenameAttributeRefusesAKeyInUse(): void

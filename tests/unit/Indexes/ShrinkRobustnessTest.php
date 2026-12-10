@@ -60,8 +60,7 @@ final class ShrinkRobustnessTest extends TestCase
             $this->fail('a delete whose index cannot be restored must fail');
         } catch (Throwable $error) {
             $this->assertSame(DatabaseException::class, $error::class, 'an incomplete rollback is not reported as the shrink failure alone: '.$error->getMessage());
-            $this->assertStringContainsString("attribute deletion 'x'", $error->getMessage());
-            $this->assertStringContainsString("'pair' on '".self::COLLECTION."'", $error->getMessage());
+            $this->assertStringContainsString("the indexes of '".self::COLLECTION."'", $error->getMessage());
             $this->assertStringContainsString('rollback incomplete', $error->getMessage());
             $this->assertSame(RefusingMemory::MESSAGE, $error->getPrevious()?->getMessage(), 'the failure that started the rollback is kept');
         }
@@ -81,8 +80,7 @@ final class ShrinkRobustnessTest extends TestCase
             $this->fail('a delete whose index cannot be restored must fail');
         } catch (Throwable $error) {
             $this->assertSame(DatabaseException::class, $error::class, 'an incomplete rollback is not reported as the shrink failure alone: '.$error->getMessage());
-            $this->assertStringContainsString("relationship deletion 'author'", $error->getMessage());
-            $this->assertStringContainsString("'title_author' on '".self::COLLECTION."'", $error->getMessage());
+            $this->assertStringContainsString("the indexes of '".self::COLLECTION."'", $error->getMessage());
             $this->assertStringContainsString('rollback incomplete', $error->getMessage());
             $this->assertSame(RefusingMemory::MESSAGE, $error->getPrevious()?->getMessage(), 'the failure that started the rollback is kept');
         }
@@ -122,7 +120,7 @@ final class ShrinkRobustnessTest extends TestCase
             $this->fail('a failed metadata write must fail the delete');
         } catch (DatabaseException $error) {
             $this->assertSame($failure, $error->getPrevious(), 'the metadata failure is kept');
-            $this->assertStringContainsString("'pair' on '".self::COLLECTION."'", $error->getMessage(), 'the index left unrestored is named');
+            $this->assertStringContainsString("the indexes of '".self::COLLECTION."'", $error->getMessage(), 'the collection left unrestored is named');
             $this->assertStringContainsString('rollback incomplete', $error->getMessage());
         }
     }

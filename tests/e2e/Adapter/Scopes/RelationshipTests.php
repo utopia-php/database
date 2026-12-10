@@ -7051,7 +7051,7 @@ trait RelationshipTests
             $database->createDocument($children, new Document([Document::ID => 'c2', 'name' => 'alpha']));
             $database->createDocument($parents, new Document([Document::ID => 'p1', 'name' => 'alpha', 'partner' => 'c1']));
             $database->createDocument($parents, new Document([Document::ID => 'p2', 'name' => 'alpha']));
-            $untouched = $database->getCollection($other)->indexes();
+            $untouched = $this->indexDocuments($database, $other);
 
             if ($flip === null) {
                 $database->deleteCollection($operated);
@@ -7076,10 +7076,18 @@ trait RelationshipTests
             }
             $this->assertFalse($this->relationshipOf($database, $collection, $kept)?->twoWay, 'The child side must be one-way after the flip');
             $this->assertFalse($this->relationshipOf($database, $other, 'partner')?->twoWay, 'The parent side must be one-way after the flip');
-            $this->assertEquals($untouched, $database->getCollection($other)->indexes(), 'A one-way flip must leave the parent indexes alone');
+            $this->assertSame($untouched, $this->indexDocuments($database, $other), 'A one-way flip must leave the parent indexes alone');
         } finally {
             $this->dropNestedQueryCollections($database, [$children, $parents]);
         }
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function indexDocuments(Database $database, string $collection): array
+    {
+        return \array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $database->getCollection($collection)->indexes());
     }
 
     private function skipsRelationshipIndexes(Database $database, bool $unsupported = false): bool

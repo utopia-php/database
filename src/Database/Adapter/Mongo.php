@@ -15,6 +15,7 @@ use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -1574,6 +1575,51 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $this->getClient()->dropIndexes($name, [$id]);
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
+        $filters = [Storage::UID => $collection, Storage::TENANT => ['$ne' => $this->getTenant()]];
+        $options = $this->getTransactionOptions(['projection' => [Collection::INDEXES => 1], 'batchSize' => self::DEFAULT_BATCH_SIZE]);
+
+        $keys = [];
+        try {
+            /** @var stdClass $cursor */
+            $cursor = $this->client->find($name, $filters, $options)->cursor;
+            /** @var array<stdClass> $rows */
+            $rows = $cursor->firstBatch ?? [];
+            while (true) {
+                foreach ($rows as $row) {
+                    \array_push($keys, ...self::indexKeys($row->{Collection::INDEXES} ?? null));
+                }
+
+                $cursorId = $cursor->id ?? 0;
+                $cursorId = \is_scalar($cursorId) ? (int) $cursorId : 0;
+                if ($cursorId === 0 || $rows === []) {
+                    break;
+                }
+
+                /** @var stdClass $cursor */
+                $cursor = $this->client->getMore($cursorId, $name, self::DEFAULT_BATCH_SIZE)->cursor;
+                /** @var array<stdClass> $rows */
+                $rows = $cursor->nextBatch ?? [];
+            }
+        } catch (MongoException $e) {
+            throw $this->processException($e);
+        }
+
+        return $keys;
     }
 
     /**

@@ -264,7 +264,7 @@ trait Attributes
                 $validator = $this->indexValidator($attributes, $originalIndexes);
 
                 foreach ($indexes as $index) {
-                    if (self::indexesAttribute($index, $newKey) && ! $validator->isValidStored($index)) {
+                    if ((self::indexesAttribute($index, $newKey) || self::indexesAttribute($index, $key)) && ! $validator->isValidStored($index)) {
                         throw new IndexException($validator->getDescription());
                     }
                 }

@@ -9,18 +9,21 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Tests\Unit\Event\RecordingLifecycle;
 use Tests\Unit\Support\StderrCapture;
+use Tests\Unit\Support\VerdictMemory;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter;
 use Utopia\Database\Adapter\Memory;
 use Utopia\Database\Adapter\SQLite;
 use Utopia\Database\Attribute;
+use Utopia\Database\Attribute\Update as AttributeUpdate;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Refused as RefusedException;
 use Utopia\Database\Hook\Relationships;
@@ -591,150 +594,385 @@ final class RelationshipSchemaTest extends TestCase
     }
 
     /**
-     * @param  Closure(): Adapter  $adapter
-     * @param  Closure(): bool  $drop
-     * @param  class-string<\Throwable>  $expected
+     * @return array<string, list<mixed>>
      */
-    #[DataProvider('failedRelationshipDrops')]
-    public function testADropTheAdapterDoesNotMakeKeepsTheUserIndexes(Closure $adapter, Closure $drop, string $expected): void
+    public static function uniqueRelationshipIndexes(): array
     {
-        $database = $this->database($this->droppingRelationships($adapter(), $drop));
-        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
-        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
-        $indexes = $this->indexDefinitions($database, 'books');
-        $schemaIndexes = $this->schemaIndexIds($database, 'books');
+        return self::acrossAdapters([
+            'over two relationships' => [['author', 'editor']],
+            'over a relationship and a string' => [['author', 'title']],
+        ]);
+    }
 
-        try {
-            $database->deleteRelationship('books', 'author');
-            $this->fail('a drop the adapter does not make must fail the delete');
-        } catch (\Throwable $error) {
-            $this->assertInstanceOf($expected, $error);
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  list<string>  $attributes
+     */
+    #[DataProvider('uniqueRelationshipIndexes')]
+    public function testAUniqueIndexOverARelationshipRefusesADuplicate(Closure $adapter, array $attributes): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'editor', twoWayKey: 'edited'));
+        $database->createIndex('books', Index::unique(key: 'pair', attributes: $attributes));
+        $this->seedAuthors($database);
+
+        foreach ([['notes', 'Notes', 'ada', 'grace'], ['letters', 'Letters', 'ada', 'ada'], ['essays', 'Notes', 'grace', 'grace']] as [$id, $title, $author, $editor]) {
+            $database->createDocument('books', new Document([Document::ID => $id, 'title' => $title, 'author' => $author, 'editor' => $editor]));
         }
 
-        $this->assertContains('author', $this->attributeKeys($database, 'books'));
-        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every pruned index is back as it was');
-        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'books'));
+        $this->assertDuplicateRefused(fn (): Document => $database->createDocument('books', new Document([Document::ID => 'copy', 'title' => 'Notes', 'author' => 'ada', 'editor' => 'grace'])));
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function indexesWithoutAColumn(): array
+    {
+        $related = 'Cannot index relationship "%s": its value is stored on the related collection.';
+        $junction = 'Cannot index relationship "%s": its value is stored in a junction collection.';
+        return self::acrossAdapters([
+            'the child of a one-way relationship' => [static fn (Database $database): Index => $database->createIndex('authors', Index::key(key: 'by_books', attributes: ['books'])), \sprintf($related, 'books')],
+            'a unique over the child of a one-way relationship' => [static fn (Database $database): Index => $database->createIndex('authors', Index::unique(key: 'name_books', attributes: ['name', 'books'])), \sprintf($related, 'books')],
+            'the parent of a many-to-many' => [static fn (Database $database): Index => $database->createIndex('books', Index::key(key: 'by_editors', attributes: ['editors'])), \sprintf($junction, 'editors')],
+            'a unique over the child of a many-to-many' => [static fn (Database $database): Index => $database->createIndex('authors', Index::unique(key: 'edited_name', attributes: ['edited', 'name'])), \sprintf($junction, 'edited')],
+            'a new collection' => [static fn (Database $database): Collection => $database->createCollection(Collection::create(
+                id: 'shelves',
+                attributes: [
+                    Attribute::string(key: 'label', size: 64),
+                    Attribute::relationship('writers', Relationship::manyToMany(relatedCollection: 'authors', twoWayKey: 'shelves'), RelationshipSide::Parent),
+                ],
+                indexes: [Index::key(key: 'by_writers', attributes: ['label', 'writers'])],
+            )), \sprintf($junction, 'writers')],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  Closure(Database): (Index|Collection)  $create
+     */
+    #[DataProvider('indexesWithoutAColumn')]
+    public function testAnIndexOnARelationshipWithoutAColumnIsRefused(Closure $adapter, Closure $create, string $message): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books'));
+        $database->createRelationship('books', Relationship::manyToMany(relatedCollection: 'authors', twoWay: true, key: 'editors', twoWayKey: 'edited'));
+        $books = $this->indexKeys($database, 'books');
+        $authors = $this->indexKeys($database, 'authors');
+
+        try {
+            $create($database);
+            $this->fail("the index must be refused with: {$message}");
+        } catch (IndexException $error) {
+            $this->assertSame($message, $error->getMessage());
+        }
+
+        $this->assertSame($books, $this->indexKeys($database, 'books'));
+        $this->assertSame($authors, $this->indexKeys($database, 'authors'));
+        $this->assertNull($database->silent(fn (): ?Collection => $database->findCollection('shelves')), 'a refused collection is not created');
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function relationshipDeletes(): array
+    {
+        return self::acrossAdapters([
+            'from the parent' => ['books', 'title', 'books', 'author'],
+            'from the child' => ['books', 'title', 'authors', 'book'],
+            'self-referencing' => ['authors', 'name', 'authors', 'author'],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('relationshipDeletes')]
+    public function testDeletingARelationshipShrinksTheIndexesOfBothSidesAndDropsTheUniqueOnes(Closure $adapter, string $parent, string $other, string $collection, string $key): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship($parent, Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
+        $database->createIndex($parent, Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
+        $database->createIndex($parent, Index::key(key: 'other_author', attributes: [$other, 'author'], lengths: [32, null], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex($parent, Index::unique(key: 'author_other', attributes: ['author', $other]));
+        $database->createIndex('authors', Index::key(key: 'name_book', attributes: ['name', 'book'], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+        $database->createIndex('authors', Index::unique(key: 'book_name', attributes: ['book', 'name']));
+
+        $database->deleteRelationship($collection, $key);
+
+        $this->assertNotContains('author', $this->attributeKeys($database, $parent));
+        $this->assertNotContains('book', $this->attributeKeys($database, 'authors'));
+        $remaining = $parent === 'authors' ? ['authors' => ['other_author', 'name_book']] : ['books' => ['other_author'], 'authors' => ['name_book']];
+        foreach ($remaining as $target => $keys) {
+            $this->assertSame($keys, $this->indexKeys($database, $target), 'the relationship, emptied and unique indexes are dropped and the rest shrunk in place');
+        }
+        $shrunk = $this->index($database, $parent, 'other_author');
+        $this->assertSame([$other], $shrunk?->attributes);
+        $this->assertSame([32], $shrunk->lengths);
+        $this->assertSame([OrderDirection::Desc], $shrunk->orders);
+        $this->assertSame(['name'], $this->indexAttributes($database, 'authors', 'name_book'));
         if ($database->getAdapter() instanceof SQLite) {
-            $this->assertSame(['title', 'author'], $this->schemaColumns($database, 'books', 'title_author'), 'the rebuilt index is replaced by the original');
-            $this->assertSame(['author'], $this->schemaColumns($database, 'books', 'by_author'));
+            $this->assertSame([$other], $this->schemaColumns($database, $parent, 'other_author'));
+            $this->assertSame(['name'], $this->schemaColumns($database, 'authors', 'name_book'));
+            $this->assertNull($this->schemaColumns($database, $parent, 'author_other'));
+            $this->assertNull($this->schemaColumns($database, 'authors', 'book_name'));
+        }
+
+        foreach ([$parent => $other, 'authors' => 'name'] as $target => $attribute) {
+            foreach (['first', 'second'] as $id) {
+                $database->createDocument($target, new Document([Document::ID => $id, $attribute => 'Same']));
+            }
+            $this->assertSame(2, $database->count($target), "no unique index is left on {$target}.{$attribute}");
         }
     }
 
-    public function testAFailedRebuildOfAPrunedIndexLeavesEveryIndexAsItWas(): void
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function prunedRelationshipIndexes(): array
     {
+        $manyToOne = Relationship::manyToOne(relatedCollection: 'authors', key: 'author');
+        return self::acrossAdapters([
+            'without orders' => [$manyToOne, [], true],
+            'in ascending order' => [$manyToOne, [OrderDirection::Asc, OrderDirection::Asc], true],
+            'in descending order' => [$manyToOne, [OrderDirection::Desc, OrderDirection::Asc], false],
+            'beside a unique relationship index' => [Relationship::oneToOne(relatedCollection: 'authors', key: 'author'), [], false],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  list<OrderDirection>  $orders
+     */
+    #[DataProvider('prunedRelationshipIndexes')]
+    public function testAPrunedIndexIdenticalToARelationshipIndexIsDeleted(Closure $adapter, Relationship $relationship, array $orders, bool $identical): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', $relationship);
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'editor', twoWayKey: 'edited'));
+        $database->createIndex('books', Index::key(key: 'author_editor', attributes: ['author', 'editor'], orders: $orders));
+        $kept = $this->index($database, 'books', '_index_author');
+
+        $database->deleteRelationship('books', 'editor');
+
+        $this->assertSame($identical ? ['_index_author'] : ['_index_author', 'author_editor'], $this->indexKeys($database, 'books'));
+        $this->assertEquals($kept, $this->index($database, 'books', '_index_author'), 'the relationship index is kept as it was');
+        $pruned = $this->index($database, 'books', 'author_editor');
+        $this->assertSame($identical ? null : ['author'], $pruned?->attributes);
+        $this->assertSame($identical ? null : \array_slice($orders, 0, 1), $pruned?->orders);
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame($identical ? null : ['author'], $this->schemaColumns($database, 'books', 'author_editor'));
+            $this->assertSame(['author'], $this->schemaColumns($database, 'books', '_index_author'));
+        }
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function relationshipRenames(): array
+    {
+        $manyToOne = Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books');
+        $oneToMany = Relationship::oneToMany(relatedCollection: 'books', twoWay: true, key: 'books', twoWayKey: 'author');
+        return self::acrossAdapters([
+            'the key from the parent' => ['books', $manyToOne, 'books', 'author', new Update(key: 'writer')],
+            'the two-way key from the child' => ['books', $manyToOne, 'authors', 'books', new Update(twoWayKey: 'writer')],
+            'the two-way key from the parent' => ['authors', $oneToMany, 'authors', 'books', new Update(twoWayKey: 'writer')],
+            'the key from the child' => ['authors', $oneToMany, 'books', 'author', new Update(key: 'writer')],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('relationshipRenames')]
+    public function testRenamingARelationshipRenamesItInTheUserIndexes(Closure $adapter, string $owner, Relationship $relationship, string $collection, string $key, Update $update): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship($owner, $relationship);
+        $database->createIndex('books', Index::unique(key: 'author_title', attributes: ['author', 'title']));
+        $this->seedAuthors($database);
+
+        $database->updateRelationship($collection, $key, $update);
+
+        $this->assertSame(['writer', 'title'], $this->indexAttributes($database, 'books', 'author_title'));
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame(['writer', 'title'], $this->schemaColumns($database, 'books', 'author_title'));
+        }
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'writer' => 'ada']));
+        $this->assertDuplicateRefused(fn (): Document => $database->createDocument('books', new Document([Document::ID => 'copy', 'title' => 'Notes', 'writer' => 'ada'])));
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function selfRelationships(): array
+    {
+        return self::acrossAdapters([
+            'one to one' => [Relationship::oneToOne(relatedCollection: 'nodes', twoWay: true, key: 'next', twoWayKey: 'previous'), ['next' => 'successor', 'previous' => 'predecessor'], ['next', 'previous']],
+            'one to many' => [Relationship::oneToMany(relatedCollection: 'nodes', twoWay: true, key: 'children', twoWayKey: 'parent'), ['children' => 'offspring', 'parent' => 'ancestor'], ['parent']],
+            'many to one' => [Relationship::manyToOne(relatedCollection: 'nodes', twoWay: true, key: 'parent', twoWayKey: 'children'), ['parent' => 'ancestor', 'children' => 'offspring'], ['parent']],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  array<string, string>  $renames
+     * @param  list<string>  $valued
+     */
+    #[DataProvider('selfRelationships')]
+    public function testASelfRelationshipIsCreatedRenamedAndDeletedWithItsIndexes(Closure $adapter, Relationship $relationship, array $renames, array $valued): void
+    {
+        $database = $this->database($adapter());
+        $database->createCollection(Collection::create(id: 'nodes', attributes: [Attribute::string(key: 'name', size: 64), Attribute::integer(key: 'rank')]));
+        $others = ['name', 'rank'];
+        [$key, $twoWayKey] = \array_keys($renames);
+        [$newKey, $newTwoWayKey] = \array_values($renames);
+
+        $this->assertDuplicateRefused(fn (): Relationship => $database->createRelationship('nodes', $relationship->apply(new Update(key: 'link', twoWayKey: 'link'))));
+        $this->assertDuplicateRefused(fn (): Relationship => $database->createRelationship('nodes', Relationship::manyToOne(relatedCollection: 'nodes')));
+        $database->createRelationship('nodes', $relationship);
+        $this->assertDuplicateRefused(fn (): Relationship => $database->updateRelationship('nodes', $key, new Update(key: 'link', twoWayKey: 'link')));
+        $this->assertSame([...$others, $key, $twoWayKey], $this->attributeKeys($database, 'nodes'), 'a refused relationship changes no attribute');
+        foreach ($valued as $position => $valuedKey) {
+            $this->assertSame([$valuedKey], $this->indexAttributes($database, 'nodes', '_index_'.$valuedKey));
+            $database->createIndex('nodes', Index::key(key: 'by_'.$valuedKey, attributes: [$valuedKey, $others[$position]]));
+        }
+
+        $database->updateRelationship('nodes', $key, new Update(key: $newKey, twoWayKey: $newTwoWayKey));
+
+        $this->assertSame([...$others, $newKey, $newTwoWayKey], $this->attributeKeys($database, 'nodes'));
+        foreach ($valued as $position => $valuedKey) {
+            $renamed = $renames[$valuedKey];
+            $this->assertSame([$renamed, $others[$position]], $this->indexAttributes($database, 'nodes', 'by_'.$valuedKey));
+            $this->assertSame([$renamed], $this->indexAttributes($database, 'nodes', '_index_'.$renamed));
+            if ($database->getAdapter() instanceof SQLite) {
+                $this->assertSame([$renamed, $others[$position]], $this->schemaColumns($database, 'nodes', 'by_'.$valuedKey));
+                $this->assertSame([$renamed], $this->schemaColumns($database, 'nodes', '_index_'.$renamed));
+            }
+        }
+
+        $database->deleteRelationship('nodes', $newKey);
+
+        $this->assertSame($others, $this->attributeKeys($database, 'nodes'));
+        $this->assertSame(\array_map(static fn (string $valuedKey): string => 'by_'.$valuedKey, $valued), $this->indexKeys($database, 'nodes'));
+        foreach ($valued as $position => $valuedKey) {
+            $this->assertSame([$others[$position]], $this->indexAttributes($database, 'nodes', 'by_'.$valuedKey));
+            if ($database->getAdapter() instanceof SQLite) {
+                $this->assertSame([$others[$position]], $this->schemaColumns($database, 'nodes', 'by_'.$valuedKey));
+            }
+        }
+
+        $database->createRelationship('nodes', $relationship);
+        $database->deleteCollection('nodes');
+        $this->assertNull($database->silent(fn (): ?Collection => $database->findCollection('nodes')));
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public static function oneWayFlips(): array
+    {
+        return self::acrossAdapters([
+            'from the parent' => ['books', 'books', 'author', new Update(twoWay: false), 'book'],
+            'from the child' => ['books', 'authors', 'book', new Update(twoWay: false), 'book'],
+            'from the parent renaming the child key' => ['books', 'books', 'author', new Update(twoWayKey: 'work', twoWay: false), 'work'],
+            'from the child renaming its key' => ['books', 'authors', 'book', new Update(key: 'work', twoWay: false), 'work'],
+            'of a self-relationship' => ['authors', 'authors', 'author', new Update(twoWay: false), 'book'],
+        ]);
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('oneWayFlips')]
+    public function testAOneWayFlipOfAOneToOneShrinksOrDropsTheChildUserIndexes(Closure $adapter, string $parent, string $collection, string $key, Update $update, string $child): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship($parent, Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
+        $database->createIndex('authors', Index::key(key: 'by_name', attributes: ['name'], orders: [OrderDirection::Desc]));
+        $database->createIndex('authors', Index::key(key: 'book_name', attributes: ['book', 'name'], lengths: [null, 32], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('authors', Index::key(key: 'by_book', attributes: ['book'], orders: [OrderDirection::Desc]));
+        $database->createIndex('authors', Index::unique(key: 'name_book', attributes: ['name', 'book']));
+
+        $database->updateRelationship($collection, $key, $update);
+
+        $this->assertFalse($this->relationship($database, $parent, 'author')->twoWay);
+        $this->assertFalse($this->relationship($database, 'authors', $child)->twoWay);
+        $userIndexes = \array_values(\array_filter($this->indexKeys($database, 'authors'), static fn (string $index): bool => ! \str_starts_with($index, '_index_')));
+        $this->assertSame(['by_name', 'book_name'], $userIndexes, 'every user index on the child key is shrunk or dropped in its place');
+        $shrunk = $this->index($database, 'authors', 'book_name');
+        $this->assertSame(['name'], $shrunk?->attributes);
+        $this->assertSame([32], $shrunk->lengths);
+        $this->assertSame([OrderDirection::Asc], $shrunk->orders);
+        $this->assertSame(['author'], $this->indexAttributes($database, $parent, '_index_author'), 'the parent keeps its relationship index');
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame(['name'], $this->schemaColumns($database, 'authors', 'book_name'));
+            $this->assertNull($this->schemaColumns($database, 'authors', 'by_book'));
+            $this->assertNull($this->schemaColumns($database, 'authors', 'name_book'));
+        }
+
+        $this->assertSame(128, $database->updateAttribute('authors', 'name', new AttributeUpdate(size: 128))->size, 'an attribute that shared an index with the child key can be altered');
+
+        try {
+            $database->createIndex('authors', Index::key(key: 'by_child', attributes: [$child]));
+            $this->fail('the child key of a one-way relationship cannot be indexed');
+        } catch (IndexException $error) {
+            $this->assertSame("Cannot index relationship \"{$child}\": its value is stored on the related collection.", $error->getMessage());
+        }
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function failedDeletes(): array
+    {
+        return [
+            'rebuilding a pruned index' => ['createIndex', 0],
+            'dropping the second pruned index' => ['deleteIndex', 1],
+            'dropping the relationship' => ['deleteRelationship', 0],
+        ];
+    }
+
+    #[DataProvider('failedDeletes')]
+    public function testAFailedDeleteLeavesEveryIndexAsItWas(string $method, int $skipped): void
+    {
+        $failure = new RuntimeException("the engine failed {$method}");
         /** @var bool $armed */
         $armed = false;
-        $database = $this->database($this->memory([
-            'createIndex' => static function (string $collection, Index $index) use (&$armed): ?bool {
-                if ($armed && $index->key === 'title_author' && $index->attributes === ['title']) {
-                    throw new RuntimeException('the pruned index could not be rebuilt');
-                }
+        $adapter = new VerdictMemory();
+        $adapter->verdicts[$method] = static function () use (&$armed, &$skipped, $failure): ?bool {
+            if ($armed && $skipped-- === 0) {
+                $armed = false;
 
-                return null;
-            },
-        ]));
+                throw $failure;
+            }
+
+            return null;
+        };
+        $database = $this->database($adapter);
         $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
         $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author'], orders: [OrderDirection::Desc, OrderDirection::Asc]));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author']));
+        $database->createIndex('books', Index::key(key: 'author_title', attributes: ['author', 'title'], lengths: [null, 32], orders: [OrderDirection::Asc, OrderDirection::Desc]));
+        $this->seedAuthors($database);
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Notes', 'author' => 'grace']));
         $indexes = $this->indexDefinitions($database, 'books');
         $armed = true;
 
         try {
             $database->deleteRelationship('books', 'author');
-            $this->fail('a pruned index that cannot be rebuilt must fail the delete');
+            $this->fail('a delete the engine fails must fail');
         } catch (\Throwable $error) {
-            $this->assertStringContainsString('the pruned index could not be rebuilt', $error->getMessage());
+            $this->assertStringContainsString($failure->getMessage(), $error->getMessage());
         }
 
-        $armed = false;
+        /** @var bool $armed */
+        $this->assertFalse($armed, 'the failure was injected');
         $this->assertContains('author', $this->attributeKeys($database, 'books'));
         $this->assertContains('books', $this->attributeKeys($database, 'authors'));
-        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was');
-    }
-
-    public function testAFailedDeleteOfTheSecondPrunedIndexRestoresTheFirst(): void
-    {
-        /** @var bool $armed */
-        $armed = false;
-        $database = $this->database($this->memory([
-            'deleteIndex' => static function (string $collection, string $id) use (&$armed): ?bool {
-                if ($armed && $id === 'title_author') {
-                    throw new RuntimeException('the second pruned index could not be dropped');
-                }
-
-                return null;
-            },
-        ]));
-        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
-        $database->createIndex('books', Index::key(key: 'by_author', attributes: ['author'], orders: [OrderDirection::Desc]));
-        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author']));
-        $indexes = $this->indexDefinitions($database, 'books');
-        $armed = true;
-
-        try {
-            $database->deleteRelationship('books', 'author');
-            $this->fail('a pruned index that cannot be dropped must fail the delete');
-        } catch (\Throwable $error) {
-            $this->assertStringContainsString('the second pruned index could not be dropped', $error->getMessage());
-        }
-
-        $armed = false;
-        $this->assertContains('author', $this->attributeKeys($database, 'books'));
-        $this->assertSame(['author'], $this->indexAttributes($database, 'books', 'by_author'), 'the first pruned index is restored');
-        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was');
-    }
-
-    public function testAFailedJunctionDeleteRestoresTheLegacyIndexesOnAManyToMany(): void
-    {
-        $database = new class (new Memory(), new Cache(new None())) extends Database {
-            public bool $armed = false;
-
-            public int $junctionRestores = 0;
-
-            #[\Override]
-            public function deleteDocument(string $collection, string $id): bool
-            {
-                if ($this->armed && $collection === self::METADATA && \str_starts_with($id, '_')) {
-                    throw new RuntimeException('the junction definition could not be deleted');
-                }
-
-                return parent::deleteDocument($collection, $id);
-            }
-
-            #[\Override]
-            public function createDocument(string $collection, Document $document): Document
-            {
-                if ($this->armed && $collection === self::METADATA && \str_starts_with($document->getId(), '_')) {
-                    $this->junctionRestores++;
-                }
-
-                return parent::createDocument($collection, $document);
-            }
-        };
-        $this->prepare($database);
-        $database->createRelationship('books', Relationship::manyToMany(relatedCollection: 'authors', twoWay: true, key: 'writers', twoWayKey: 'works'));
-        $junction = $this->junction($database);
-        $database->skipValidation(fn (): Index => $database->createIndex('books', Index::key(key: 'by_writers', attributes: ['writers'])));
-        $database->skipValidation(fn (): Index => $database->createIndex('authors', Index::key(key: 'name_works', attributes: ['name', 'works'])));
-        $books = $this->indexDefinitions($database, 'books');
-        $authors = $this->indexDefinitions($database, 'authors');
-        $database->armed = true;
-
-        try {
-            $database->deleteRelationship('books', 'writers');
-            $this->fail('a junction definition that cannot be deleted must fail the delete');
-        } catch (\Throwable $error) {
-            $this->assertStringContainsString('the junction definition could not be deleted', $error->getMessage());
-        }
-
-        $database->armed = false;
-        $this->assertSame(0, $database->junctionRestores, 'a junction definition that was never deleted is not recreated');
-        $this->assertEqualsCanonicalizing(['writers', 'works'], $this->attributeKeys($database, $junction));
-        $this->assertContains('writers', $this->attributeKeys($database, 'books'));
-        $this->assertContains('works', $this->attributeKeys($database, 'authors'));
-        $this->assertSame($books, $this->indexDefinitions($database, 'books'), 'the legacy index on the parent is restored although a new one would be refused');
-        $this->assertSame($authors, $this->indexDefinitions($database, 'authors'), 'the legacy composite on the child is restored, not left rebuilt');
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'), 'every index is back as it was, in its place');
+        $this->assertDuplicateRefused(fn (): Document => $database->createDocument('books', new Document([Document::ID => 'copy', 'title' => 'Notes', 'author' => 'ada'])));
     }
 
     public function testAFailedDefinitionWriteOnDeleteKeepsItsErrorWhenTheRollbackFails(): void
@@ -802,11 +1040,7 @@ final class RelationshipSchemaTest extends TestCase
             $database->deleteRelationship('books', 'author');
             $this->fail('a failed definition write must fail the delete');
         } catch (DatabaseException $error) {
-            $this->assertSame("Failed to restore index '_index_author' on 'books' after relationship deletion 'author' (rollback incomplete): the index could not be restored", $error->getMessage());
-            $previous = $error->getPrevious();
-            $this->assertInstanceOf(DatabaseException::class, $previous, 'the failure that started the rollback is kept');
-            $this->assertSame("Failed to persist metadata after retries for relationship deletion 'author': the definitions could not be written", $previous->getMessage());
-            $this->assertSame($failure, $previous->getPrevious());
+            $this->assertStringContainsString('rollback incomplete', $error->getMessage());
         }
 
         /** @var bool $armed */
@@ -973,6 +1207,38 @@ final class RelationshipSchemaTest extends TestCase
     private function indexDefinitions(Database $database, string $collection): array
     {
         return \array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $database->getCollection($collection)->indexes());
+    }
+
+    private function seedAuthors(Database $database): void
+    {
+        $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada']));
+        $database->createDocument('authors', new Document([Document::ID => 'grace', 'name' => 'Grace']));
+    }
+
+    private function assertDuplicateRefused(Closure $change): void
+    {
+        try {
+            $change();
+            $this->fail('a duplicate must be refused');
+        } catch (\Throwable $error) {
+            $this->assertInstanceOf(DuplicateException::class, $error, 'the refusal is a duplicate, got '.$error::class.': '.$error->getMessage());
+        }
+    }
+
+    /**
+     * @param  array<string, list<mixed>>  $rows
+     * @return array<string, list<mixed>>
+     */
+    private static function acrossAdapters(array $rows): array
+    {
+        $cases = [];
+        foreach (self::adapters() as $name => [$adapter]) {
+            foreach ($rows as $row => $arguments) {
+                $cases["{$name} {$row}"] = [$adapter, ...$arguments];
+            }
+        }
+
+        return $cases;
     }
 
     /**

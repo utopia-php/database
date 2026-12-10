@@ -433,6 +433,15 @@ final class MongoAdapterPathsTest extends TestCase
             [Index::key(key: '_index_mentor', attributes: ['mentor']), Index::key(key: '_index_mentee', attributes: ['mentee']), Index::unique(key: 'unique_pair', attributes: ['mentor', 'mentee'])],
             $writes('people', ['mentor' => 'guide', 'mentee' => 'pupil'], 'unique_pair', ['guide', 'pupil']),
         ];
+
+        yield 'dotted object path beside the renamed key' => [
+            'books',
+            $author,
+            new Update(key: 'writer'),
+            [Attribute::object('meta'), Attribute::relationship('author', $author, RelationshipSide::Parent)],
+            [Index::key(key: '_index_author', attributes: ['author']), Index::unique(key: 'unique_author_colour', attributes: ['author', 'meta.colour'])],
+            $writes('books', ['author' => 'writer'], 'unique_author_colour', ['writer', 'meta.colour']),
+        ];
     }
 
     /**

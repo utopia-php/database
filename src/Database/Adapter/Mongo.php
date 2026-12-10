@@ -1341,8 +1341,16 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 continue;
             }
 
+            $indexTypes = [];
+            foreach ($attributes as $attribute) {
+                $base = \explode('.', $attribute, 2)[0];
+                if (isset($types[$base])) {
+                    $indexTypes[$attribute] = $types[$base];
+                }
+            }
+
             $this->deleteIndex($collection, $index->key);
-            $this->createIndex($collection, $index->withAttributes($attributes), \array_intersect_key($types, \array_flip($attributes)));
+            $this->createIndex($collection, $index->withAttributes($attributes), $indexTypes);
         }
     }
 

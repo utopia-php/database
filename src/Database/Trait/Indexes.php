@@ -494,7 +494,7 @@ trait Indexes
                     ->withLengths(\array_values(\array_intersect_key($index->lengths, $kept)))
                     ->withOrders(\array_values(\array_intersect_key($index->orders, $kept))), $definition->attributes());
 
-            if ($rebuilt === null || self::hasIdenticalIndex($shrunk, $rebuilt)) {
+            if ($rebuilt === null || self::hasIdenticalIndex($shrunk, $rebuilt, $this->adapter->supports(Capability::IndexIdentical))) {
                 unset($shrunk[$position]);
             } else {
                 $shrunk[$position] = $rebuilt;
@@ -571,12 +571,16 @@ trait Indexes
     /**
      * @param  array<int, Index>  $indexes
      */
-    private static function hasIdenticalIndex(array $indexes, Index $index): bool
+    private static function hasIdenticalIndex(array $indexes, Index $index, bool $lengths): bool
     {
         $orders = static fn (Index $index): array => \array_map(
             static fn (int $position): OrderDirection => $index->orders[$position] ?? OrderDirection::Asc,
             \array_keys($index->attributes),
         );
+        $prefixes = static fn (Index $index): array => $lengths ? \array_map(
+            static fn (int $position): ?int => empty($index->lengths[$position]) ? null : $index->lengths[$position],
+            \array_keys($index->attributes),
+        ) : [];
 
         foreach ($indexes as $other) {
             if (
@@ -584,6 +588,7 @@ trait Indexes
                 && $other->type === $index->type
                 && $other->attributes === $index->attributes
                 && $orders($other) === $orders($index)
+                && $prefixes($other) === $prefixes($index)
             ) {
                 return true;
             }

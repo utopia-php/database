@@ -330,6 +330,15 @@ trait Relationships
             ? $this->getJunctionCollection($collection, $relatedCollection, $side)
             : null;
 
+        [$childCollectionId, $childKey, $newChildKey] = $side === RelationshipSide::Parent
+            ? [$relatedCollectionId, $oldTwoWayKey, $newTwoWayKey]
+            : [$collectionId, $key, $newKey];
+        $restore = $this->shrinkIndexes(
+            $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay ? [$childCollectionId => [$childKey]] : [],
+            // The adapter leaves the column of a one-way child under its old key, so its index cannot follow a rename.
+            keep: $childKey === $newChildKey ? [self::RELATIONSHIP_INDEX_PREFIX.$childKey] : [],
+        );
+
         $adapterUpdated = false;
         if ($altering) {
             try {
@@ -357,6 +366,7 @@ trait Relationships
                         new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey, twoWay: $updated->twoWay),
                     );
                 } catch (Throwable $failure) {
+                    $restore($failure);
                     if ($failure instanceof DuplicateException || $failure instanceof NotFoundException) {
                         throw $failure;
                     }
@@ -366,29 +376,11 @@ trait Relationships
             }
 
             if (! $adapterUpdated) {
-                throw new RefusedException("Failed to update relationship '{$key}'");
+                $refused = new RefusedException("Failed to update relationship '{$key}'");
+                $restore($refused);
+
+                throw $refused;
             }
-        }
-
-        $reverseAdapter = fn () => $adapterUpdated && $adapter->updateRelationship(
-            $collectionId,
-            $renamed,
-            $side,
-            new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
-        );
-
-        try {
-            $unshrink = $this->shrinkIndexes(
-                $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay
-                    ? ($side === RelationshipSide::Parent
-                        ? [$relatedCollectionId => [$oldTwoWayKey]]
-                        : [$collectionId => [$key]])
-                    : [],
-            );
-        } catch (Throwable $error) {
-            self::bestEffort([$reverseAdapter]);
-
-            throw $error;
         }
 
         $parentAfter = Attribute::relationship($newKey, $renamed, $side);
@@ -417,8 +409,18 @@ trait Relationships
                 $this->withRetries(fn () => $this->purgeCachedCollection($junction));
             }
         } catch (Throwable $error) {
-            self::bestEffort([...$restores, $reverseAdapter]);
-            $unshrink($error);
+            self::bestEffort($restores);
+
+            if ($adapterUpdated) {
+                self::bestEffort([fn () => $adapter->updateRelationship(
+                    $collectionId,
+                    $renamed,
+                    $side,
+                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
+                )]);
+            }
+
+            $restore($error);
 
             throw $error;
         }
@@ -431,19 +433,23 @@ trait Relationships
                 $indexRenamesCompleted[] = [$indexedCollection, $to, $from];
             }
         } catch (Throwable $error) {
-            self::bestEffort([
-                $reverseAdapter,
-                ...\array_map(
-                    fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
-                    \array_reverse($indexRenamesCompleted),
-                ),
-                ...$restores,
-            ]);
+            if ($adapterUpdated) {
+                self::bestEffort([fn () => $adapter->updateRelationship(
+                    $collectionId,
+                    $renamed,
+                    $side,
+                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $current->twoWay),
+                )]);
+            }
 
-            $failure = new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
-            $unshrink($failure);
+            self::bestEffort(\array_map(
+                fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
+                \array_reverse($indexRenamesCompleted),
+            ));
+            self::bestEffort($restores);
+            $restore($error);
 
-            throw $failure;
+            throw new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
         }
 
         $this->purgeCommittedCollection($collectionId);
@@ -514,11 +520,9 @@ trait Relationships
             : self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
-        $removals = $self
-            ? [$collection->getId() => [$key, $twoWayKey]]
-            : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
-
-        $unshrink = $this->shrinkIndexes($removals, $deleting);
+        $removals = [$collection->getId() => [$key]];
+        $removals[$relatedCollection->getId()][] = $twoWayKey;
+        $restore = $this->shrinkIndexes($removals, $deleting);
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];
@@ -531,7 +535,7 @@ trait Relationships
                 $junctionDefinition = $junctionDocument->isEmpty() ? null : Collection::fromDocument($junctionDocument);
                 $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
             } catch (Throwable $error) {
-                $unshrink($error);
+                $restore($error);
 
                 throw $error;
             }
@@ -550,7 +554,7 @@ trait Relationships
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
             self::bestEffort($restores);
-            $unshrink($error);
+            $restore($error);
 
             throw $error;
         }
@@ -579,7 +583,7 @@ trait Relationships
                 "Failed to persist metadata after retries for relationship deletion '{$key}': ".$error->getMessage(),
                 previous: $error
             );
-            $unshrink($failure);
+            $restore($failure);
 
             throw $failure;
         }

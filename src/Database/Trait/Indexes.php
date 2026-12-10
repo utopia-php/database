@@ -405,12 +405,13 @@ trait Indexes
      *
      * @param  array<string, list<string>>  $removals  The removed attribute keys, by collection
      * @param  ?string  $deleting  The collection being deleted, whose indexes are dropped and none rebuilt
+     * @param  list<string>  $keep  Keys of indexes left as they are
      * @return Closure(?Throwable): void Puts back the indexes of every collection this call changed
      *
      * @throws DatabaseException When the indexes a failure left changed cannot be restored
      * @throws Throwable
      */
-    private function shrinkIndexes(array $removals, ?string $deleting = null): Closure
+    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = []): Closure
     {
         /** @var array<string, array{list<Index>, list<Index>}> $changed */
         $changed = [];
@@ -436,7 +437,7 @@ trait Indexes
                 $definition = $this->silent(fn () => $this->getCollection($collection));
                 $id = $definition->getId();
                 $original = $definition->indexes();
-                $shrunk = $this->withoutAttributes($definition, $original, $keys, $id === $deleting);
+                $shrunk = $this->withoutAttributes($definition, $original, $keys, $id === $deleting, $keep);
                 if ($shrunk !== $original) {
                     $changed[$id] = [$original, $original];
                     $this->applyIndexes($id, $changed[$id][1], $shrunk);
@@ -454,11 +455,12 @@ trait Indexes
     /**
      * @param  list<Index>  $indexes
      * @param  list<string>  $keys
+     * @param  list<string>  $keep
      * @return list<Index> The indexes left unchanged are the same instances
      *
      * @throws IndexException
      */
-    private function withoutAttributes(Collection $definition, array $indexes, array $keys, bool $deleting): array
+    private function withoutAttributes(Collection $definition, array $indexes, array $keys, bool $deleting, array $keep): array
     {
         $removed = \array_fill_keys(\array_map(\strtolower(...), $keys), true);
         $dangling = ! $deleting && $this->adapter->supports(Capability::DefinedAttributes);
@@ -473,7 +475,7 @@ trait Indexes
                 $index->attributes,
                 static fn (string $indexed): bool => ! self::isRemoved(\strtolower($indexed), $removed, $declared, $dangling),
             );
-            if (\count($kept) === \count($index->attributes)) {
+            if (\count($kept) === \count($index->attributes) || \in_array($index->key, $keep, true)) {
                 continue;
             }
 

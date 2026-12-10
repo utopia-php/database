@@ -6,8 +6,6 @@ use Closure;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use RuntimeException;
-use Throwable;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter;
@@ -18,12 +16,9 @@ use Utopia\Database\Capability;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
-use Utopia\Database\Event;
-use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
-use Utopia\Database\Query;
 use Utopia\Database\Relationship;
 use Utopia\Database\RelationshipSide;
 use Utopia\Database\RelationshipType;
@@ -36,8 +31,6 @@ use Utopia\Query\Schema\IndexType;
 
 final class RelatedCollectionDeleteTest extends TestCase
 {
-    public const string REFUSED = 'writer_title_year';
-
     private const array ATTRIBUTES = [
         'books' => ['title', 'year'],
         'authors' => ['name', 'born'],
@@ -119,47 +112,6 @@ final class RelatedCollectionDeleteTest extends TestCase
         }
 
         return $cases;
-    }
-
-    /**
-     * @return array<string, array{Closure(Throwable): Adapter}>
-     */
-    public static function refusingAdapters(): array
-    {
-        return [
-            'memory' => [static fn (Throwable $failure): Adapter => new class ($failure) extends Memory {
-                public function __construct(private readonly Throwable $failure)
-                {
-                    parent::__construct();
-                }
-
-                #[\Override]
-                public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
-                {
-                    if ($index->key === RelatedCollectionDeleteTest::REFUSED && $index->attributes === ['title', 'year']) {
-                        throw $this->failure;
-                    }
-
-                    return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
-                }
-            }],
-            'sqlite' => [static fn (Throwable $failure): Adapter => new class ($failure) extends SQLite {
-                public function __construct(private readonly Throwable $failure)
-                {
-                    parent::__construct(new PDO('sqlite::memory:'));
-                }
-
-                #[\Override]
-                public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = [], Event $event = Event::IndexCreate): bool
-                {
-                    if ($index->key === RelatedCollectionDeleteTest::REFUSED && $index->attributes === ['title', 'year']) {
-                        throw $this->failure;
-                    }
-
-                    return parent::createIndex($collection, $index, $indexAttributeTypes, $collation, $event);
-                }
-            }],
-        ];
     }
 
     /**
@@ -288,55 +240,6 @@ final class RelatedCollectionDeleteTest extends TestCase
     }
 
     /**
-     * @param  Closure(Throwable): Adapter  $adapter
-     */
-    #[DataProvider('refusingAdapters')]
-    public function testAFailedRebuildOnALaterRelatedCollectionLeavesEverythingInPlace(Closure $adapter): void
-    {
-        $failure = new RuntimeException('the shrunk index could not be created');
-        $database = $this->database($adapter($failure));
-        $database->createCollection(Collection::create(id: 'shelves', attributes: [Attribute::string(key: 'label', size: 64)], permissions: self::permissions()));
-        $database->createRelationship('authors', Relationship::oneToMany(relatedCollection: 'shelves', twoWay: true, key: 'shelves', twoWayKey: 'owner'));
-        $database->createRelationship('authors', Relationship::oneToMany(relatedCollection: 'books', twoWay: true, key: 'books', twoWayKey: 'writer'));
-        $database->createIndex('shelves', Index::key(key: 'owner_label', attributes: ['owner', 'label']));
-        $database->createIndex('books', Index::key(key: 'by_year', attributes: ['year']));
-        $database->createIndex('books', Index::unique(key: 'writer_title', attributes: ['writer', 'title']));
-        $database->createIndex('books', Index::key(key: self::REFUSED, attributes: ['writer', 'title', 'year']));
-
-        $database->createDocument('authors', new Document([Document::ID => 'first', 'name' => 'First', 'born' => 1900, Document::PERMISSIONS => self::permissions()]));
-        $database->createDocument('authors', new Document([Document::ID => 'second', 'name' => 'Second', 'born' => 1901, Document::PERMISSIONS => self::permissions()]));
-        $database->createDocument('shelves', new Document([Document::ID => 'top', 'label' => 'Top', 'owner' => 'first', Document::PERMISSIONS => self::permissions()]));
-        $database->createDocument('books', new Document([Document::ID => 'one', 'title' => 'Same', 'year' => 2000, 'writer' => 'first', Document::PERMISSIONS => self::permissions()]));
-        $database->createDocument('books', new Document([Document::ID => 'two', 'title' => 'Same', 'year' => 2001, 'writer' => 'second', Document::PERMISSIONS => self::permissions()]));
-
-        $collections = ['authors', 'shelves', 'books'];
-        $attributes = \array_combine($collections, \array_map(fn (string $collection): array => $this->attributeKeys($database, $collection), $collections));
-        $indexes = \array_combine($collections, \array_map(fn (string $collection): array => $this->indexShapes($database, $collection), $collections));
-        $schemas = $this->isPhysical($database)
-            ? \array_combine($collections, \array_map(fn (string $collection): array => [$this->schemaColumns($database, $collection), $this->schemaIndexShapes($database, $collection)], $collections))
-            : [];
-
-        try {
-            $database->deleteCollection('authors');
-            $this->fail('a shrunk index the engine refuses must fail the delete');
-        } catch (Throwable $error) {
-            $this->assertSame($failure, $error, 'the adapter failure reaches the caller unchanged, got '.$error::class.': '.$error->getMessage());
-        }
-
-        $this->assertNotNull($database->silent(fn () => $database->findCollection('authors')), 'the collection is not deleted');
-        foreach ($collections as $collection) {
-            $this->assertSame($attributes[$collection], $this->attributeKeys($database, $collection), "{$collection} keeps both relationships");
-            $this->assertSame($indexes[$collection], $this->indexShapes($database, $collection), "the {$collection} indexes are unchanged and in order");
-            if ($schemas !== []) {
-                $this->assertSame($schemas[$collection], [$this->schemaColumns($database, $collection), $this->schemaIndexShapes($database, $collection)], "the {$collection} schema is unchanged");
-            }
-        }
-        $this->assertSame(2, $database->count('authors'), 'no author is deleted');
-        $this->assertSame(1, $database->count('shelves', [Query::equal('owner', ['first'])]), 'the shelf keeps its owner');
-        $this->assertSame(2, $database->count('books', [Query::isNotNull('writer')]), 'the books keep their writers');
-    }
-
-    /**
      * @param  Closure(): Adapter  $adapter
      */
     #[DataProvider('selfRelationships')]
@@ -369,27 +272,6 @@ final class RelatedCollectionDeleteTest extends TestCase
             $this->assertSame(['label'], $this->schemaIndex($database, 'tags', 'node_label')?->columns);
             $this->assertNull($this->schemaIndex($database, 'tags', '_index_node'));
         }
-    }
-
-    /**
-     * @param  Closure(): Adapter  $adapter
-     */
-    #[DataProvider('adapterCases')]
-    public function testAMissingRelatedCollectionDoesNotBlockTheDelete(Closure $adapter): void
-    {
-        $database = $this->database($adapter());
-        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
-        $database->createIndex('books', Index::key(key: 'author_title', attributes: ['author', 'title']));
-        $database->silent(fn () => $database->deleteDocument(Database::METADATA, 'authors'));
-
-        try {
-            $database->deleteCollection('books');
-        } catch (NotFoundException $error) {
-            $this->fail('missing related collection metadata must not block the delete: '.$error->getMessage());
-        }
-
-        $this->assertNull($database->silent(fn () => $database->findCollection('books')), 'the collection is deleted');
-        $this->assertNotContains('books', $this->collectionIds($database));
     }
 
     private static function relationship(RelationshipType $type, bool $twoWay): Relationship
@@ -439,20 +321,6 @@ final class RelatedCollectionDeleteTest extends TestCase
     }
 
     /**
-     * @return array<string, list<string>>
-     */
-    private function schemaIndexShapes(Database $database, string $collection): array
-    {
-        $shapes = [];
-        foreach ($database->getSchemaIndexes($collection) as $index) {
-            $shapes[$index->name] = $index->columns;
-        }
-        \ksort($shapes);
-
-        return $shapes;
-    }
-
-    /**
      * @return list<string>
      */
     private function attributeKeys(Database $database, string $collection): array
@@ -477,17 +345,6 @@ final class RelatedCollectionDeleteTest extends TestCase
     private function indexKeys(Database $database, string $collection): array
     {
         return \array_map(static fn (Index $index): string => $index->key, $database->getCollection($collection)->indexes());
-    }
-
-    /**
-     * @return list<array{string, IndexType, list<string>, list<?int>, list<?OrderDirection>}>
-     */
-    private function indexShapes(Database $database, string $collection): array
-    {
-        return \array_map(
-            static fn (Index $index): array => [$index->key, $index->type, $index->attributes, $index->lengths, $index->orders],
-            $database->getCollection($collection)->indexes(),
-        );
     }
 
     /**

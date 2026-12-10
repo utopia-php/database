@@ -5,7 +5,6 @@ namespace Utopia\Database\Trait;
 use Exception;
 use Throwable;
 use Utopia\Console;
-use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Collection;
@@ -23,7 +22,6 @@ use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
-use Utopia\Database\RelationshipType;
 use Utopia\Database\Role;
 use Utopia\Database\Validator\IndexDefinition;
 use Utopia\Database\Validator\Permissions;
@@ -309,11 +307,7 @@ trait Collections
     }
 
     /**
-     * Every relationship of the collection is deleted with it, the indexes of the related collections shrunk first.
-     *
      * @throws DatabaseException
-     * @throws DuplicateException When the engine already holds an index of a related collection rebuilt without the relationship
-     * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the table
      */
@@ -321,60 +315,9 @@ trait Collections
     {
         $definition = $this->silent(fn () => $this->getOwnCollection($collection));
 
-        $removals = [];
-        $orphaned = [];
         foreach ($definition->attributes() as $attribute) {
-            $relationship = $attribute->relationship;
-            if ($attribute->type !== ColumnType::Relationship || $relationship === null) {
-                continue;
-            }
-
-            $removals[$definition->getId()][] = $attribute->key;
-
-            $related = $relationship->relatedCollection;
-            if ($related !== $definition->getId() && $this->silent(fn () => $this->findCollection($related)) === null) {
-                if ($relationship->type === RelationshipType::ManyToMany) {
-                    throw new NotFoundException('Collection not found');
-                }
-
-                $orphaned[] = $attribute->key;
-
-                continue;
-            }
-
-            if ($relationship->twoWayKey !== null) {
-                $removals[$related][] = $relationship->twoWayKey;
-            }
-        }
-
-        $unshrink = $this->shrinkIndexes(
-            $removals !== [] && $this->adapterHasFeature(Feature\Relationships::class)
-                ? \array_map(static fn (array $keys): array => \array_values(\array_unique($keys)), $removals)
-                : [],
-            $definition->getId(),
-        );
-
-        $dropped = $orphaned;
-        $started = false;
-        foreach ($definition->attributes() as $attribute) {
-            $relationship = $attribute->relationship;
-            if ($attribute->type !== ColumnType::Relationship || $relationship === null || \in_array($attribute->key, $dropped, true)) {
-                continue;
-            }
-
-            try {
-                $this->dropRelationship($collection, $attribute->key, $definition->getId());
-            } catch (Throwable $error) {
-                if (! $started && ! $this->mayHaveCommitted($error)) {
-                    $unshrink($error);
-                }
-
-                throw $error;
-            }
-
-            $started = true;
-            if ($relationship->relatedCollection === $definition->getId()) {
-                $dropped[] = $relationship->twoWayKey;
+            if ($attribute->type === ColumnType::Relationship && self::relationshipAttribute($this->silent(fn () => $this->getCollection($collection))->attributes(), $attribute->key) !== null) {
+                $this->dropRelationship($collection, $attribute->key, deleting: $definition->getId());
             }
         }
 

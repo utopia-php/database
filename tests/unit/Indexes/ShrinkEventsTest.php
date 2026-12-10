@@ -88,7 +88,7 @@ final class ShrinkEventsTest extends TestCase
 
         $database->updateRelationship('books', 'author', new Update(twoWay: false));
 
-        $this->assertSame(['name_book'], $this->indexKeys($database, 'authors'), 'the unique indexes of the child key are deleted');
+        $this->assertSame(['_index_book', 'name_book'], $this->indexKeys($database, 'authors'), 'the user unique index of the child key is deleted, the relationship index kept');
         $this->assertSame(['name'], $this->index($database, 'authors', 'name_book')?->attributes, 'the key index is shrunk');
         $this->assertSilent($recorder, Event::AttributeUpdate);
     }

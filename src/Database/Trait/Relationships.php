@@ -29,8 +29,6 @@ use Utopia\Database\SetType;
 
 trait Relationships
 {
-    private const string RELATIONSHIP_INDEX_PREFIX = '_index_';
-
     /**
      * @template T
      *
@@ -111,8 +109,8 @@ trait Relationships
 
         $collectionId = $collection->getId();
         $relatedCollectionId = $relatedCollection->getId();
-        $self = $collectionId === $relatedCollectionId;
-        if ($self) {
+        $selfReferencing = $collectionId === $relatedCollectionId;
+        if ($selfReferencing) {
             $relatedCollection = $collection;
         }
 
@@ -121,7 +119,7 @@ trait Relationships
         $relationship = $relationship->apply(new RelationshipUpdate(key: $key, twoWayKey: $twoWayKey));
         $type = $relationship->type;
 
-        if ($self && \strtolower($key) === \strtolower($twoWayKey)) {
+        if ($selfReferencing && \strtolower($key) === \strtolower($twoWayKey)) {
             throw new DuplicateException('Related attribute already exists');
         }
 
@@ -144,7 +142,7 @@ trait Relationships
         $child = Attribute::relationship($twoWayKey, $relationship->inverse($collectionId), RelationshipSide::Child);
 
         $this->checkAttribute($collectionId, $parent);
-        $this->checkAttribute($relatedCollectionId, $child, $self ? [$parent] : []);
+        $this->checkAttribute($relatedCollectionId, $child, $selfReferencing ? [$parent] : []);
 
         $junctionCollection = null;
         if ($type === RelationshipType::ManyToMany) {
@@ -154,8 +152,8 @@ trait Relationships
                 Attribute::string(key: $twoWayKey, required: true),
             ];
             $junctionIndexes = [
-                Index::key(key: self::RELATIONSHIP_INDEX_PREFIX.$key, attributes: [$key]),
-                Index::key(key: self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey, attributes: [$twoWayKey]),
+                Index::key(key: Index::RELATIONSHIP_PREFIX.$key, attributes: [$key]),
+                Index::key(key: Index::RELATIONSHIP_PREFIX.$twoWayKey, attributes: [$twoWayKey]),
             ];
             try {
                 $this->silent(fn () => $this->createCollection(Collection::create($junctionCollection, attributes: $junctionAttributes, indexes: $junctionIndexes)));
@@ -194,8 +192,8 @@ trait Relationships
                 $committedFailure = $error;
             }
 
-            $indexKey = self::RELATIONSHIP_INDEX_PREFIX.$key;
-            $twoWayIndexKey = self::RELATIONSHIP_INDEX_PREFIX.$twoWayKey;
+            $indexKey = Index::RELATIONSHIP_PREFIX.$key;
+            $twoWayIndexKey = Index::RELATIONSHIP_PREFIX.$twoWayKey;
             $indexes = match ($relationship->type) {
                 RelationshipType::OneToOne => $relationship->twoWay
                     ? [
@@ -330,13 +328,12 @@ trait Relationships
             ? $this->getJunctionCollection($collection, $relatedCollection, $side)
             : null;
 
-        [$childCollectionId, $childKey, $newChildKey] = $side === RelationshipSide::Parent
-            ? [$relatedCollectionId, $oldTwoWayKey, $newTwoWayKey]
-            : [$collectionId, $key, $newKey];
+        [$childCollectionId, $childKey] = $side === RelationshipSide::Parent
+            ? [$relatedCollectionId, $oldTwoWayKey]
+            : [$collectionId, $key];
         $restore = $this->shrinkIndexes(
             $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay ? [$childCollectionId => [$childKey]] : [],
-            // The adapter leaves the column of a one-way child under its old key, so its index cannot follow a rename.
-            keep: $childKey === $newChildKey ? [self::RELATIONSHIP_INDEX_PREFIX.$childKey] : [],
+            keep: [Index::RELATIONSHIP_PREFIX.$childKey],
         );
 
         $adapterUpdated = false;
@@ -468,10 +465,6 @@ trait Relationships
     /**
      * Delete the relationship stored under $key on $collection, from either of its sides, and its inverse.
      *
-     * Its keys leave every index on them: a unique index, an index left on no attribute, or an index on the same type,
-     * attributes and orders as another index of its collection is deleted, and any other is rebuilt on the attributes
-     * it has left in its place in the index order.
-     *
      * @throws AuthorizationException
      * @throws ConflictException
      * @throws DatabaseException
@@ -513,9 +506,9 @@ trait Relationships
 
         $relatedCollection = $this->silent(fn () => $this->getCollection($relationship->relatedCollection));
         $twoWayKey = $relationship->twoWayKey ?? '';
-        $self = $collection->getId() === $relatedCollection->getId();
+        $selfReferencing = $collection->getId() === $relatedCollection->getId();
 
-        $collectionAttributes = $self
+        $collectionAttributes = $selfReferencing
             ? self::attributeDocuments($collection->attributes(), $key, $twoWayKey)
             : self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
@@ -526,13 +519,11 @@ trait Relationships
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];
-        $junctionDefinition = null;
         if ($relationship->type === RelationshipType::ManyToMany) {
             $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
             try {
                 $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
-                $junctionDefinition = $junctionDocument->isEmpty() ? null : Collection::fromDocument($junctionDocument);
                 $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
             } catch (Throwable $error) {
                 $restore($error);
@@ -569,9 +560,7 @@ trait Relationships
             }
 
             $rollbacks = [];
-            if ($shouldRollback && $junctionDefinition !== null) {
-                $rollbacks[] = fn () => $adapter->createCollection($junctionDefinition->getId(), $junctionDefinition->attributes(), $junctionDefinition->indexes());
-            } elseif ($shouldRollback) {
+            if ($shouldRollback) {
                 $rollbacks[] = $side === RelationshipSide::Parent
                     ? fn () => $adapter->createRelationship($collection->getId(), $relationship)
                     : fn () => $adapter->createRelationship($relatedCollection->getId(), $relationship->inverse($collection->getId()));
@@ -730,7 +719,7 @@ trait Relationships
     private function renameRelationshipIndex(string $collection, string $key, string $newKey): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
-        $indexKey = self::RELATIONSHIP_INDEX_PREFIX.$key;
+        $indexKey = Index::RELATIONSHIP_PREFIX.$key;
 
         $indexes = $definition->indexes();
         $found = false;
@@ -755,11 +744,11 @@ trait Relationships
         );
         $this->withRetries(fn () => $this->purgeCachedCollection($collection));
 
-        $this->silent(fn () => $this->renameIndex($collection, $indexKey, self::RELATIONSHIP_INDEX_PREFIX.$newKey));
+        $this->silent(fn () => $this->renameIndex($collection, $indexKey, Index::RELATIONSHIP_PREFIX.$newKey));
     }
 
     /**
-     * Store $attribute in place of the attribute stored under $key on $collection, and in the indexes on it.
+     * Store $attribute in place of the attribute stored under $key on $collection.
      *
      * @throws IndexException
      * @throws NotFoundException
@@ -784,7 +773,12 @@ trait Relationships
 
         $definition->setAttribute(self::COLLECTION_ATTRIBUTES, \array_map(static fn (Attribute $stored): Document => $stored->toDocument(), $attributes));
         if ($attribute->key !== $key) {
-            $this->writeIndexList($definition, self::renameIndexedAttribute($definition->indexes(), $key, $attribute->key));
+            $this->writeIndexList($definition, \array_map(
+                static fn (Index $index): Index => \str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)
+                    ? $index
+                    : self::renameIndexedAttribute([$index], $key, $attribute->key)[0],
+                $definition->indexes(),
+            ));
         }
         $this->updateMetadata(
             collection: $definition,

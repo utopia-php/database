@@ -757,7 +757,7 @@ final class RelationshipSchemaTest extends TestCase
         $database->deleteRelationship('books', 'editor');
 
         $this->assertSame($identical ? ['_index_author'] : ['_index_author', 'author_editor'], $this->indexKeys($database, 'books'));
-        $this->assertEquals($kept, $this->index($database, 'books', '_index_author'), 'the relationship index is kept as it was');
+        $this->assertSame($kept?->toDocument()->getArrayCopy(), $this->index($database, 'books', '_index_author')?->toDocument()->getArrayCopy(), 'the relationship index is kept as it was');
         $pruned = $this->index($database, 'books', 'author_editor');
         $this->assertSame($identical ? null : ['author'], $pruned?->attributes);
         $this->assertSame($identical ? null : \array_slice($orders, 0, 1), $pruned?->orders);
@@ -873,20 +873,25 @@ final class RelationshipSchemaTest extends TestCase
      */
     public static function oneWayFlips(): array
     {
+        $child = ['_index_book' => ['book']];
+        $selfReferencing = ['_index_author' => ['author'], '_index_book' => ['book']];
+
         return self::acrossAdapters([
-            'from the parent' => ['books', 'books', 'author', new Update(twoWay: false), 'book'],
-            'from the child' => ['books', 'authors', 'book', new Update(twoWay: false), 'book'],
-            'from the parent renaming the child key' => ['books', 'books', 'author', new Update(twoWayKey: 'work', twoWay: false), 'work'],
-            'from the child renaming its key' => ['books', 'authors', 'book', new Update(key: 'work', twoWay: false), 'work'],
-            'of a self-relationship' => ['authors', 'authors', 'author', new Update(twoWay: false), 'book'],
+            'from the parent' => ['books', 'books', 'author', new Update(twoWay: false), 'book', $child],
+            'from the child' => ['books', 'authors', 'book', new Update(twoWay: false), 'book', $child],
+            'from the parent renaming the child key' => ['books', 'books', 'author', new Update(twoWayKey: 'work', twoWay: false), 'work', $child],
+            'from the child renaming its key' => ['books', 'authors', 'book', new Update(key: 'work', twoWay: false), 'work', $child],
+            'of a self-relationship' => ['authors', 'authors', 'author', new Update(twoWay: false), 'book', $selfReferencing],
+            'of a self-relationship renaming the child key' => ['authors', 'authors', 'author', new Update(twoWayKey: 'work', twoWay: false), 'work', $selfReferencing],
         ]);
     }
 
     /**
      * @param  Closure(): Adapter  $adapter
+     * @param  array<string, list<string>>  $relationshipIndexes
      */
     #[DataProvider('oneWayFlips')]
-    public function testAOneWayFlipOfAOneToOneShrinksOrDropsTheChildUserIndexes(Closure $adapter, string $parent, string $collection, string $key, Update $update, string $child): void
+    public function testAOneWayFlipOfAOneToOneShrinksOrDropsTheChildUserIndexes(Closure $adapter, string $parent, string $collection, string $key, Update $update, string $child, array $relationshipIndexes): void
     {
         $database = $this->database($adapter());
         $database->createRelationship($parent, Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'book'));
@@ -906,7 +911,9 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertSame([32], $shrunk->lengths);
         $this->assertSame([OrderDirection::Asc], $shrunk->orders);
         $this->assertSame(['author'], $this->indexAttributes($database, $parent, '_index_author'), 'the parent keeps its relationship index');
+        $this->assertSame($relationshipIndexes, $this->relationshipIndexes($database, 'authors'), 'the child keeps its relationship index on the column the flip leaves under its old key');
         if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame($relationshipIndexes, $this->relationshipSchemaIndexes($database, 'authors'));
             $this->assertSame(['name'], $this->schemaColumns($database, 'authors', 'book_name'));
             $this->assertNull($this->schemaColumns($database, 'authors', 'by_book'));
             $this->assertNull($this->schemaColumns($database, 'authors', 'name_book'));
@@ -1200,6 +1207,38 @@ final class RelationshipSchemaTest extends TestCase
         }
 
         return null;
+    }
+
+    /**
+     * @return array<string, list<string>>
+     */
+    private function relationshipIndexes(Database $database, string $collection): array
+    {
+        $indexes = [];
+        foreach ($database->getCollection($collection)->indexes() as $index) {
+            if (\str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)) {
+                $indexes[$index->key] = $index->attributes;
+            }
+        }
+        \ksort($indexes);
+
+        return $indexes;
+    }
+
+    /**
+     * @return array<string, list<string>>
+     */
+    private function relationshipSchemaIndexes(Database $database, string $collection): array
+    {
+        $indexes = [];
+        foreach ($database->getSchemaIndexes($collection) as $index) {
+            if (\str_starts_with($index->name, Index::RELATIONSHIP_PREFIX)) {
+                $indexes[$index->name] = $index->columns;
+            }
+        }
+        \ksort($indexes);
+
+        return $indexes;
     }
 
     /**

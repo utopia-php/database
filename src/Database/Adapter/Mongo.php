@@ -142,8 +142,6 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
     private const array PREFIX_SWAPPED_KEYS = ['permissions', 'createdAt', 'updatedAt', 'collection'];
 
-    private const string RELATIONSHIP_INDEX_PREFIX = '_index_';
-
     /**
      * Every BSON type the driver writes but null. The deprecated undefined, dbPointer and symbol types are never written.
      */
@@ -1291,10 +1289,10 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 return true;
         }
 
-        foreach ($renames as $renamed => $fields) {
-            $renamed = (string) $renamed;
-            $this->renameFields($this->getNamespace().'_'.$this->filter($renamed), $fields);
-            $this->rebuildIndexes($renamed, $fields);
+        foreach ($renames as $collectionId => $fields) {
+            $collectionId = (string) $collectionId;
+            $this->renameFields($this->getNamespace().'_'.$this->filter($collectionId), $fields);
+            $this->rebuildIndexes($collectionId, $fields);
         }
 
         return true;
@@ -1336,7 +1334,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             $attributes = \array_map(static fn (string $attribute): string => $renames[$attribute] ?? $attribute, $index->attributes);
 
             if (
-                \str_starts_with($index->key, self::RELATIONSHIP_INDEX_PREFIX)
+                \str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)
                 || ($attributes === $index->attributes && \array_intersect($attributes, $renames) === [])
             ) {
                 continue;

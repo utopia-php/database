@@ -1080,18 +1080,21 @@ class SQLite extends SQL
         $ftsTable = $this->resolveFulltextTableById($collection, $id, $tables);
 
         if ($ftsTable === null) {
-            if (\count($tables) === 1) {
-                $ftsTable = $tables[0];
-            } else {
+            $unmapped = \array_values(\array_diff($tables, $this->getFulltextTablesByIndexId($collection)));
+            if ($unmapped === []) {
+                return false;
+            }
+            if (\count($unmapped) > 1) {
                 // Returning false would let deleteIndex swallow the
                 // resulting "no such index" and report success while
                 // the FTS5 tables survived.
                 throw new DatabaseException(
                     "Cannot resolve fulltext index '{$id}' on '{$collection}': "
-                    . \count($tables) . ' FTS5 tables exist and metadata does not'
+                    . \count($unmapped) . ' FTS5 tables exist and metadata does not'
                     . ' match any of them.'
                 );
             }
+            $ftsTable = $unmapped[0];
         }
         $triggerSuffixes = [
             self::FTS_TRIGGER_INSERT,

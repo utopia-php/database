@@ -77,6 +77,29 @@ final class SQLiteSchemaIndexesTest extends TestCase
     }
 
     #[DataProvider('tables')]
+    public function testAShrinkKeepsTheFulltextTableOfEveryIndexLeft(bool $shared): void
+    {
+        $database = $this->database($shared);
+        $database->createAttribute(self::COLLECTION, Attribute::string(key: 'summary', size: 64));
+        $database->createIndexes(self::COLLECTION, [
+            Index::fulltext(key: 'first', attributes: ['title', 'body']),
+            Index::fulltext(key: 'second', attributes: ['body', 'title']),
+            Index::fulltext(key: 'third', attributes: ['summary']),
+        ]);
+
+        $database->deleteAttribute(self::COLLECTION, 'body');
+
+        $this->assertSame(['first' => ['title'], 'third' => ['summary']], \array_column(\array_map(
+            static fn (Index $index): array => [$index->key, $index->attributes],
+            $database->getCollection(self::COLLECTION)->indexes(),
+        ), 1, 0));
+        $this->assertSame([
+            'first' => [IndexType::Fulltext, ['title']],
+            'third' => [IndexType::Fulltext, ['summary']],
+        ], $this->fulltextIndexes($database), 'the shrunk index keeps a fulltext table of its own and the untouched one keeps its table');
+    }
+
+    #[DataProvider('tables')]
     public function testIndexesAreListedUnderTheirIds(bool $shared): void
     {
         $database = $this->database($shared);

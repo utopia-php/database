@@ -459,13 +459,17 @@ trait Indexes
 
     /**
      * @param  array<string, list<string>>  $removals
+     * @param  list<string>  $keep  Keys of indexes left as they are
      * @return Closure(?Throwable): void
      *
      * @throws Throwable
      */
-    private function shrinkIndexes(array $removals, ?string $deleting = null): Closure
+    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = []): Closure
     {
-        return $this->applyShrinks($this->indexChanges($removals, $deleting), 'index shrink');
+        return $this->applyShrinks(\array_values(\array_filter(
+            $this->indexChanges($removals, $deleting),
+            static fn (Shrink $shrink): bool => ! \in_array($shrink->index->key, $keep, true),
+        )), 'index shrink');
     }
 
     /**

@@ -121,6 +121,19 @@ final class ShrinkTest extends TestCase
         }
     }
 
+    /**
+     * @return iterable<string, array{string, Closure(Database): mixed, Closure(Database): mixed, int}>
+     */
+    public static function definitionWrites(): iterable
+    {
+        $writes = ['attribute delete' => 1, 'relationship delete' => 2, 'collection delete' => 2];
+        foreach (self::sharedOperations() as $name => [$removed, $setup, $operation]) {
+            if (isset($writes[$name])) {
+                yield $name => [$removed, $setup, $operation, $writes[$name]];
+            }
+        }
+    }
+
     #[DataProvider('adapters')]
     public function testAnIndexIsShrunkInPlaceKeepingTheLengthsAndOrdersOfTheRestOrDroppedWhenEmptied(Adapter $adapter, bool $shared): void
     {
@@ -184,12 +197,11 @@ final class ShrinkTest extends TestCase
 
     public function testDeletingAnObjectAttributeRemovesThePathsUnderItWhateverTheirCase(): void
     {
-        $database = $this->database(new Memory(), false, [Attribute::object(key: 'profile'), 'name', 'profile.name', 'b', 'ghost'], [
-            Index::key(key: 'by_city', attributes: ['profile.city', 'ghost', 'b', 'name'], orders: [OrderDirection::Desc, null, null, OrderDirection::Asc]),
+        $database = $this->database(new Memory(), false, [Attribute::object(key: 'profile'), 'name', 'profile.name', 'b'], [
+            Index::key(key: 'by_city', attributes: ['profile.city', 'b', 'name'], orders: [OrderDirection::Desc, null, OrderDirection::Asc]),
             Index::key(key: 'by_country', attributes: ['Profile.country']),
             Index::key(key: 'by_profile_name', attributes: ['profile.name']),
         ]);
-        $this->forget($database, 'ghost');
 
         $database->deleteAttribute(self::COLLECTION, 'b');
 
@@ -202,21 +214,17 @@ final class ShrinkTest extends TestCase
     }
 
     #[DataProvider('adapters')]
-    public function testAnUndeclaredAttributeLeavesEveryIndexOnTheNextShrink(Adapter $adapter, bool $shared): void
+    public function testAnIndexOnAnUndeclaredAttributeOutlivesTheDeleteOfAnother(Adapter $adapter, bool $shared): void
     {
         $database = $this->database($adapter, $shared, ['a', 'b', 'ghost'], [
-            Index::key(key: 'dangling', attributes: ['ghost', 'a', 'b']),
-            Index::key(key: 'created', attributes: [Document::CREATED_AT, 'ghost', 'b']),
             Index::unique(key: 'pair', attributes: ['a', 'ghost']),
-            Index::key(key: 'kept', attributes: ['a'], orders: [OrderDirection::Desc]),
+            Index::key(key: 'created', attributes: [Document::CREATED_AT, 'b']),
         ]);
         $this->forget($database, 'ghost');
 
         $database->deleteAttribute(self::COLLECTION, 'b');
 
-        $this->assertSame(['dangling' => ['a'], 'created' => [Document::CREATED_AT], 'kept' => ['a']], $this->indexes($database), 'an internal attribute stays, a unique index is dropped');
-        $this->assertSchema($database, ['dangling' => ['a'], 'created' => ['_createdAt'], 'kept' => ['a']]);
-        $this->assertSame(128, $database->updateAttribute(self::COLLECTION, 'a', new AttributeUpdate(size: 128))->size);
+        $this->assertSame(['pair' => ['a', 'ghost'], 'created' => [Document::CREATED_AT]], $this->indexes($database), 'only the deleted attribute leaves an index');
     }
 
     /**
@@ -240,6 +248,39 @@ final class ShrinkTest extends TestCase
         $this->assertArrayNotHasKey('dropped', $this->indexes($database));
         $this->assertNotSame([], $recorder->received($heard), 'the listener hears the operation itself');
         $this->assertSame([], \array_values(\array_filter($recorder->getEvents(), static fn (Event $event): bool => \str_starts_with($event->name, 'Index'))));
+    }
+
+    /**
+     * @param  Closure(Database): mixed  $setup
+     * @param  Closure(Database): mixed  $operation
+     */
+    #[DataProvider('definitionWrites')]
+    public function testAShrinkWritesEachDefinitionOnlyWithTheOperation(string $removed, Closure $setup, Closure $operation, int $expected): void
+    {
+        $database = new class (new Memory(), new Cache(new None())) extends Database {
+            public int $writes = 0;
+
+            #[\Override]
+            public function updateDocument(string $collection, string $id, Document $document): Document
+            {
+                if ($collection === self::METADATA) {
+                    $this->writes++;
+                }
+
+                return parent::updateDocument($collection, $id, $document);
+            }
+        };
+        $this->database($database, false, ['title', 'name', Attribute::integer(key: 'year')], []);
+        $database->createCollection(Collection::create(id: 'authors', attributes: [Attribute::string(key: 'name', size: 64)]));
+        $setup($database);
+        $database->createIndex(self::COLLECTION, Index::key(key: 'shrunk', attributes: ['title', $removed], lengths: [32, null]));
+        $database->createIndex(self::COLLECTION, Index::unique(key: 'dropped', attributes: [$removed, 'name'], lengths: [null, 32]));
+        $database->writes = 0;
+
+        $operation($database);
+
+        $this->assertSame(['title'], $this->index($database, 'shrunk')->attributes);
+        $this->assertSame($expected, $database->writes, 'the shrunk index lists go into the definitions the operation writes');
     }
 
     /**
@@ -350,6 +391,39 @@ final class ShrinkTest extends TestCase
         $this->expectExceptionMessage('rollback incomplete');
 
         $database->deleteAttribute(self::COLLECTION, 'x');
+    }
+
+    public function testAFailedRestoreAfterAFailedColumnRecreateReportsBoth(): void
+    {
+        $adapter = new VerdictMemory();
+        $database = new class ($adapter, new Cache(new None())) extends Database {
+            public bool $failing = false;
+
+            #[\Override]
+            public function updateDocument(string $collection, string $id, Document $document): Document
+            {
+                if ($this->failing && $collection === self::METADATA && ! \in_array('x', \array_map(static fn (Attribute $attribute): string => $attribute->key, Collection::fromDocument($document)->attributes()), true)) {
+                    throw new RuntimeException('the definition could not be written');
+                }
+
+                return parent::updateDocument($collection, $id, $document);
+            }
+        };
+        $this->database($database, false, ['a', 'x'], [Index::key(key: 'pair', attributes: ['a', 'x'])]);
+        $database->failing = true;
+        $created = 0;
+        $adapter->verdicts['createIndex'] = static function () use (&$created): ?bool {
+            return $created++ === 0 ? null : throw new RuntimeException('the index could not be restored');
+        };
+        $adapter->verdicts['createAttribute'] = static fn (): ?bool => throw new RuntimeException('the column could not be recreated');
+
+        try {
+            $database->deleteAttribute(self::COLLECTION, 'x');
+            $this->fail('the delete must fail');
+        } catch (DatabaseException $error) {
+            $this->assertStringContainsString('the index could not be restored', $error->getMessage());
+            $this->assertStringContainsString('the column could not be recreated', $error->getMessage());
+        }
     }
 
     public function testAnIndexTheEngineNoLongerHoldsIsShrunk(): void

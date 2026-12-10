@@ -403,21 +403,26 @@ trait Indexes
      * @param  array<string, list<string>>  $removals  The removed attribute keys, by collection
      * @param  ?string  $deleting  The collection being deleted, whose indexes are dropped and none rebuilt
      * @param  list<string>  $keep  Keys of indexes left as they are
-     * @return Closure(?Throwable): void Puts back the indexes of every collection this call changed
+     * @param  bool  $store  Whether the index lists are stored here, for a caller whose adapter reads them before it
+     *                       writes its definition
+     * @return array{array<string, list<Index>>, Closure(?Throwable): void} The index list of each collection, and the
+     *                                                                      step that puts back what this call changed
      *
      * @throws DatabaseException When the indexes a failure left changed cannot be restored
      * @throws Throwable
      */
-    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = []): Closure
+    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = [], bool $store = false): array
     {
+        /** @var array<string, list<Index>> $shrunk */
+        $shrunk = [];
         /** @var array<string, array{list<Index>, list<Index>}> $changed */
         $changed = [];
-        $restore = function (?Throwable $cause) use (&$changed): void {
+        $restore = function (?Throwable $cause) use (&$changed, $store): void {
             $failed = [];
             $failure = null;
             foreach (\array_reverse($changed, true) as $collection => [$original, $applied]) {
                 try {
-                    $this->applyIndexes($collection, $applied, $original, adopt: true);
+                    $this->applyIndexes($collection, $applied, $original, adopt: true, store: $store);
                 } catch (Throwable $error) {
                     $failed[] = $collection;
                     $failure ??= $error;
@@ -425,7 +430,12 @@ trait Indexes
             }
 
             if ($failure !== null) {
-                throw new DatabaseException("Failed to restore the indexes of '".\implode("', '", $failed)."' (rollback incomplete): ".$failure->getMessage(), previous: $cause ?? $failure);
+                $message = "Failed to restore the indexes of '".\implode("', '", $failed)."' (rollback incomplete): ".$failure->getMessage();
+                if ($cause !== null) {
+                    $message .= ' | Cause: '.$cause->getMessage();
+                }
+
+                throw new DatabaseException($message, previous: $cause ?? $failure);
             }
         };
 
@@ -434,10 +444,10 @@ trait Indexes
                 $definition = $this->silent(fn () => $this->getCollection($collection));
                 $id = $definition->getId();
                 $original = $definition->indexes();
-                $shrunk = $this->withoutAttributes($definition, $original, $keys, $id === $deleting, $keep);
-                if ($shrunk !== $original) {
+                $shrunk[$id] = $this->withoutAttributes($definition, $original, $keys, $id === $deleting, $keep);
+                if ($shrunk[$id] !== $original) {
                     $changed[$id] = [$original, $original];
-                    $this->applyIndexes($id, $changed[$id][1], $shrunk);
+                    $this->applyIndexes($id, $changed[$id][1], $shrunk[$id], store: $store);
                 }
             }
         } catch (Throwable $error) {
@@ -446,7 +456,7 @@ trait Indexes
             throw $error;
         }
 
-        return $restore;
+        return [$shrunk, $restore];
     }
 
     /**
@@ -457,12 +467,11 @@ trait Indexes
      *
      * @throws IndexException
      */
-    private function withoutAttributes(Collection $definition, array $indexes, array $keys, bool $deleting, array $keep): array
+    private function withoutAttributes(Collection $definition, array $indexes, array $keys, bool $deleted, array $keep): array
     {
         $removed = \array_fill_keys(\array_map(\strtolower(...), $keys), true);
-        $dangling = ! $deleting && $this->adapter->supports(Capability::DefinedAttributes);
         $declared = [];
-        foreach ([...self::internalAttributesFor(true), ...$definition->attributes()] as $attribute) {
+        foreach ($definition->attributes() as $attribute) {
             $declared[\strtolower($attribute->key)] = $attribute->type;
         }
 
@@ -470,13 +479,13 @@ trait Indexes
         foreach ($indexes as $position => $index) {
             $kept = \array_filter(
                 $index->attributes,
-                static fn (string $indexed): bool => ! self::isRemoved(\strtolower($indexed), $removed, $declared, $dangling),
+                static fn (string $indexed): bool => ! self::isRemoved(\strtolower($indexed), $removed, $declared),
             );
             if (\count($kept) === \count($index->attributes) || \in_array($index->key, $keep, true)) {
                 continue;
             }
 
-            $rebuilt = $deleting || $kept === [] || $index->type === IndexType::Unique
+            $rebuilt = $deleted || $kept === [] || $index->type === IndexType::Unique
                 ? null
                 : $this->fitIndexToAttributes($index
                     ->withAttributes(\array_values($kept))
@@ -495,8 +504,8 @@ trait Indexes
 
     /**
      * Drops every index before creating any, so a dropped index never takes an engine object its replacement
-     * shares, and writes the index list once without index events. The engine object of a key another tenant's
-     * definition lists serves that tenant too, so it is neither dropped nor replaced; only the list changes.
+     * shares. The engine object of a key another tenant's definition lists serves that tenant too, so it is
+     * neither dropped nor replaced.
      *
      * @param  array<int, Index>  $indexes  The indexes the engine holds, kept current with each change
      * @param  list<Index>  $target
@@ -506,7 +515,7 @@ trait Indexes
      * @throws RefusedException
      * @throws UniqueException
      */
-    private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false): void
+    private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false, bool $store = false): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
         $shared = $this->adapter->getSharedIndexes($collection);
@@ -529,22 +538,23 @@ trait Indexes
             }
         }
 
-        $this->writeIndexList($definition, $target);
-        $this->updateMetadata(
-            collection: $definition,
-            rollbackOperation: null,
-            shouldRollback: false,
-            operationDescription: "index list of '{$collection}'"
-        );
-
-        $this->purgeCommittedCollection($collection);
+        if ($store) {
+            $this->writeIndexList($definition, $target);
+            $this->updateMetadata(
+                collection: $definition,
+                rollbackOperation: null,
+                shouldRollback: false,
+                operationDescription: "index list of '{$collection}'"
+            );
+            $this->purgeCommittedCollection($collection);
+        }
     }
 
     /**
      * @param  array<string, true>  $removed
      * @param  array<string, ColumnType>  $declared
      */
-    private static function isRemoved(string $indexed, array $removed, array $declared, bool $dangling): bool
+    private static function isRemoved(string $indexed, array $removed, array $declared): bool
     {
         $base = \explode('.', $indexed, 2)[0];
 
@@ -552,7 +562,7 @@ trait Indexes
             isset($removed[$indexed]) => true,
             isset($declared[$indexed]) => false,
             $base !== $indexed && ($declared[$base] ?? null) === ColumnType::Object => isset($removed[$base]),
-            default => $dangling,
+            default => false,
         };
     }
 

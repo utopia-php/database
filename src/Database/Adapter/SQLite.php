@@ -753,6 +753,10 @@ class SQLite extends SQL
         }
 
         foreach (self::collectionIndexes($collection) as $index) {
+            if (! $this->holdsIndexOn($name, $index, $id)) {
+                continue;
+            }
+
             if ($index->attributes === [$id]) {
                 $this->deleteIndex($name, $index->key, Event::AttributeDelete);
             } elseif (\in_array($id, $index->attributes, true)) {
@@ -778,6 +782,24 @@ class SQLite extends SQL
 
             throw $e;
         }
+    }
+
+    /**
+     * The stored definition still lists an index the caller has already rebuilt without the column it drops.
+     */
+    private function holdsIndexOn(string $collection, Index $index, string $column): bool
+    {
+        if (! \in_array($column, $index->attributes, true)) {
+            return false;
+        }
+
+        if ($index->type === IndexType::Fulltext) {
+            $table = $this->getFulltextTableName($collection, \array_map($this->getInternalKeyForAttribute(...), $index->attributes));
+
+            return \in_array($table, $this->findFulltextTables($collection), true);
+        }
+
+        return \in_array($column, $this->getIndexColumns("{$this->getNamespace()}_{$this->getTenantSegment()}_{$collection}_{$this->filter($index->key)}"), true);
     }
 
     /**

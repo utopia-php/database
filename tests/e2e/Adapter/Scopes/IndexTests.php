@@ -11,6 +11,7 @@ use MongoDB\BSON\MinKey;
 use MongoDB\BSON\Regex;
 use MongoDB\BSON\Timestamp;
 use MongoDB\BSON\UTCDateTime;
+use PHPUnit\Framework\Attributes\DataProvider;
 use stdClass;
 use Throwable;
 use Utopia\Database\Adapter\MariaDB;
@@ -158,6 +159,117 @@ trait IndexTests
         $database->updateAttribute('indexLengths', 'second', new Update(size: 256));
 
         $database->deleteCollection('indexLengths');
+    }
+
+    /**
+     * @return array<string, array{0: list<Attribute>, 1: list<Index>, 2: string, 3: array<string, array{0: list<string>, 1: list<OrderDirection>, 2?: list<int>}>, 4?: Capability}>
+     */
+    public static function deleteAttributeIndexRules(): array
+    {
+        $pair = [Attribute::string(key: 'a', size: 64), Attribute::string(key: 'b', size: 64)];
+
+        return [
+            'shrinks in place keeping positions, lengths and orders' => [[...$pair, Attribute::string(key: 'c', size: 64)], [
+                Index::key(key: 'first', attributes: ['c'], orders: [OrderDirection::Desc]),
+                Index::key(key: 'triple', attributes: ['a', 'b', 'c'], lengths: [16, 32, 8], orders: [OrderDirection::Asc, OrderDirection::Desc, OrderDirection::Asc]),
+                Index::key(key: 'last', attributes: ['a'], orders: [OrderDirection::Desc]),
+            ], 'b', ['first' => [['c'], [OrderDirection::Desc]], 'triple' => [['a', 'c'], [OrderDirection::Asc, OrderDirection::Asc], [16, 8]], 'last' => [['a'], [OrderDirection::Desc]]]],
+            'drops an index left with no attribute' => [$pair, [Index::key(key: 'solo', attributes: ['b'])], 'b', []],
+            'drops a shrunk index identical to another' => [$pair, [
+                Index::key(key: 'pair', attributes: ['a', 'b'], orders: [OrderDirection::Asc, OrderDirection::Desc]),
+                Index::key(key: 'single', attributes: ['b'], orders: [OrderDirection::Desc]),
+            ], 'a', ['single' => [['b'], [OrderDirection::Desc]]]],
+            'compares a missing order as ascending' => [$pair, [
+                Index::key(key: 'pair', attributes: ['a', 'b']),
+                Index::key(key: 'single', attributes: ['b'], orders: [OrderDirection::Asc]),
+            ], 'a', ['single' => [['b'], [OrderDirection::Asc]]]],
+            'removes the paths under a deleted object' => [[Attribute::string(key: 'name', size: 64), Attribute::object(key: 'profile')], [
+                Index::key(key: 'by_city', attributes: ['profile.city', 'name'], orders: [OrderDirection::Desc, OrderDirection::Asc]),
+                Index::key(key: 'by_country', attributes: ['profile.country']),
+            ], 'profile', ['by_city' => [['name'], [OrderDirection::Asc]]], Capability::Objects],
+        ];
+    }
+
+    /**
+     * @param  list<Attribute>  $attributes
+     * @param  list<Index>  $indexes
+     * @param  array<string, array{0: list<string>, 1: list<OrderDirection>, 2?: list<int>}>  $expected
+     */
+    #[DataProvider('deleteAttributeIndexRules')]
+    public function testDeleteAttributeShrinksOrDropsTheIndexesOverIt(array $attributes, array $indexes, string $deleted, array $expected, ?Capability $requires = null): void
+    {
+        $database = $this->getDatabase();
+        $adapter = $database->getAdapter();
+        if ($requires !== null && (! $adapter->supports($requires) || ! $adapter->supports(Capability::DefinedAttributes))) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'shrink_'.Id::unique();
+        $database->createCollection(Collection::create(id: $collection, attributes: $attributes, indexes: $indexes));
+
+        try {
+            $database->deleteAttribute($collection, $deleted);
+
+            $this->assertSame(\array_keys($expected), $this->getIndexKeys($database, $collection), 'An index must be shrunk in place, and dropped when left with no attribute or identical to another');
+            foreach ($expected as $key => $shape) {
+                $index = $this->findIndex($database, $collection, $key);
+                $this->assertSame([$shape[0], $shape[1]], [$index?->attributes, $index?->orders], 'Each attribute left in '.$key.' must keep its order at its position');
+                if (isset($shape[2])) {
+                    $this->assertSame($shape[2], $index?->lengths, 'Each attribute left in '.$key.' must keep its length at its position');
+                }
+            }
+            $dropped = \array_fill_keys(\array_map(static fn (Index $index): string => $index->key, $indexes), null);
+            $this->assertSchemaIndexes($database, $collection, [...$dropped, ...\array_map(static fn (array $shape): array => $shape[0], $expected)]);
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testDeleteAttributeDropsAUniqueIndexTheDataRepeatsTheRestOf(): void
+    {
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::IndexUnique)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'uniqueShrink_'.Id::unique();
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'a', size: 64),
+            Attribute::string(key: 'b', size: 64),
+        ], indexes: [
+            Index::key(key: 'first', attributes: ['a'], orders: [OrderDirection::Desc]),
+            Index::unique(key: 'pair', attributes: ['a', 'b']),
+            Index::key(key: 'keyed', attributes: ['a', 'b'], orders: [OrderDirection::Asc, OrderDirection::Desc]),
+            Index::key(key: 'last', attributes: ['b'], orders: [OrderDirection::Desc]),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createDocument($collection, new Document([Document::ID => 'ada', 'a' => 'same', 'b' => 'one']));
+            $database->createDocument($collection, new Document([Document::ID => 'grace', 'a' => 'same', 'b' => 'two']));
+            $first = $this->findIndex($database, $collection, 'first')?->toDocument()->getArrayCopy();
+
+            $database->deleteAttribute($collection, 'b');
+
+            $this->assertSame(['a'], $this->getAttributeKeys($database, $collection), 'The attribute must be deleted although the data repeats the rest of a unique index over it');
+            $this->assertSame(['first', 'keyed'], $this->getIndexKeys($database, $collection), 'The unique index must be dropped, not shrunk to the attribute left');
+            $this->assertSame($first, $this->findIndex($database, $collection, 'first')?->toDocument()->getArrayCopy(), 'The key index on the attribute left must be kept unchanged');
+            $keyed = $this->findIndex($database, $collection, 'keyed');
+            $this->assertSame([IndexType::Key, ['a'], [OrderDirection::Asc]], [$keyed?->type, $keyed?->attributes, $keyed?->orders]);
+            $this->assertSame('same', $database->getDocument($collection, 'grace')->getAttribute('a'), 'The values of the attribute left must be kept');
+            $this->assertSchemaIndexes($database, $collection, ['first' => ['a'], 'pair' => null, 'keyed' => ['a'], 'last' => null]);
+
+            $database->createDocument($collection, new Document([Document::ID => 'linus', 'a' => 'same']));
+            $this->assertSame('same', $database->getDocument($collection, 'linus')->getAttribute('a'), 'A dropped unique index must no longer refuse a repeated value');
+        } finally {
+            $database->deleteCollection($collection);
+        }
     }
 
     public function testCreateUniqueIndexOverDuplicates(): void
@@ -1677,6 +1789,25 @@ trait IndexTests
             static fn (Index $index): string => $index->key,
             $database->getCollection($collection)->indexes(),
         );
+    }
+
+    private function findIndex(Database $database, string $collection, string $key): ?Index
+    {
+        return \array_find($database->getCollection($collection)->indexes(), static fn (Index $index): bool => $index->key === $key);
+    }
+
+    /**
+     * @param  array<string, list<string>|null>  $expected  The columns of each index without the tenant column, null for one the engine must not hold
+     */
+    private function assertSchemaIndexes(Database $database, string $collection, array $expected): void
+    {
+        if (! $database->getAdapter()->supports(Capability::SchemaIntrospection)) {
+            return;
+        }
+
+        foreach ($expected as $key => $columns) {
+            $this->assertSame($columns, $this->getSchemaIndexColumns($database, $collection, $key), 'The engine must hold '.$key.' as the metadata does');
+        }
     }
 
     /**

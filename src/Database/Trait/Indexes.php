@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Trait;
 
+use Closure;
 use Exception;
 use Throwable;
 use Utopia\Console;
@@ -23,6 +24,9 @@ use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
 use Utopia\Database\Schema;
 use Utopia\Database\Storage;
+use Utopia\Query\OrderDirection;
+use Utopia\Query\Schema\ColumnType;
+use Utopia\Query\Schema\IndexType;
 
 trait Indexes
 {
@@ -299,9 +303,9 @@ trait Indexes
      * @throws RefusedException When the adapter does not create the index
      * @throws UniqueException When the stored documents violate a unique index
      */
-    private function createIndexInSchema(string $collection, Index $index, array $attributes): bool
+    private function createIndexInSchema(string $collection, Index $index, array $attributes, bool $adopt = true): bool
     {
-        if ($this->reconcileSchemaOnlyIndex($collection, $index)) {
+        if ($adopt && $this->reconcileSchemaOnlyIndex($collection, $index)) {
             return false;
         }
 
@@ -309,7 +313,11 @@ trait Indexes
             $created = $this->adapter->createIndex($collection, $index, self::indexAttributeTypes($index, $attributes));
         } catch (UniqueException $error) {
             throw $error;
-        } catch (DuplicateException) {
+        } catch (DuplicateException $error) {
+            if (! $adopt) {
+                throw $error;
+            }
+
             // The metadata holds no index under this key, so the schema's copy is an orphan of a
             // partial failure: it is kept and the metadata written for it.
             return false;
@@ -389,6 +397,199 @@ trait Indexes
             self::COLLECTION_INDEXES,
             \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes),
         );
+    }
+
+    /**
+     * @param  array<string, list<string>>  $removals  The removed attribute keys, by collection
+     * @param  ?string  $deleting  The collection being deleted, whose indexes are dropped and none rebuilt
+     * @param  list<string>  $keep  Keys of indexes left as they are
+     * @param  bool  $store  Whether the index lists are stored here, for a caller whose adapter reads them before it
+     *                       writes its definition
+     * @param  bool  $retained  Whether the removed columns stay in the engine, so an index another tenant's definition
+     *                          lists in a shared table still serves that tenant
+     * @return array{array<string, list<Index>>, Closure(?Throwable): void} The index list of each collection, and the
+     *                                                                      step that puts back what this call changed
+     *
+     * @throws DatabaseException When the indexes a failure left changed cannot be restored
+     * @throws Throwable
+     */
+    private function shrinkIndexes(array $removals, ?string $deleting = null, array $keep = [], bool $store = false, bool $retained = false): array
+    {
+        /** @var array<string, list<Index>> $shrunk */
+        $shrunk = [];
+        /** @var array<string, array{list<Index>, list<Index>}> $changed */
+        $changed = [];
+        $restore = function (?Throwable $cause) use (&$changed, $store, $retained): void {
+            $failed = [];
+            $failure = null;
+            foreach (\array_reverse($changed, true) as $collection => [$original, $applied]) {
+                try {
+                    $this->applyIndexes($collection, $applied, $original, adopt: true, store: $store, retained: $retained);
+                } catch (Throwable $error) {
+                    $failed[] = $collection;
+                    $failure ??= $error;
+                }
+            }
+
+            if ($failure !== null) {
+                $message = "Failed to restore the indexes of '".\implode("', '", $failed)."' (rollback incomplete): ".$failure->getMessage();
+                if ($cause !== null) {
+                    $message .= ' | Cause: '.$cause->getMessage();
+                }
+
+                throw new DatabaseException($message, previous: $cause ?? $failure);
+            }
+        };
+
+        try {
+            foreach ($removals as $collection => $keys) {
+                $definition = $this->silent(fn () => $this->getCollection($collection));
+                $id = $definition->getId();
+                $original = $definition->indexes();
+                $shrunk[$id] = $this->withoutAttributes($definition, $original, $keys, $id === $deleting, $keep);
+                if ($shrunk[$id] !== $original) {
+                    $changed[$id] = [$original, $original];
+                    $this->applyIndexes($id, $changed[$id][1], $shrunk[$id], store: $store, retained: $retained);
+                }
+            }
+        } catch (Throwable $error) {
+            $restore($error);
+
+            throw $error;
+        }
+
+        return [$shrunk, $restore];
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     * @param  list<string>  $keys
+     * @param  list<string>  $keep
+     * @return list<Index> The indexes left unchanged are the same instances
+     *
+     * @throws IndexException
+     */
+    private function withoutAttributes(Collection $definition, array $indexes, array $keys, bool $deleted, array $keep): array
+    {
+        $removed = \array_fill_keys(\array_map(\strtolower(...), $keys), true);
+        $declared = [];
+        foreach ($definition->attributes() as $attribute) {
+            $declared[\strtolower($attribute->key)] = $attribute->type;
+        }
+
+        $shrunk = $indexes;
+        foreach ($indexes as $position => $index) {
+            $kept = \array_filter(
+                $index->attributes,
+                static fn (string $indexed): bool => ! self::isRemoved(\strtolower($indexed), $removed, $declared),
+            );
+            if (\count($kept) === \count($index->attributes) || \in_array($index->key, $keep, true)) {
+                continue;
+            }
+
+            $rebuilt = $deleted || $kept === [] || $index->type === IndexType::Unique
+                ? null
+                : $this->fitIndexToAttributes($index
+                    ->withAttributes(\array_values($kept))
+                    ->withLengths(\array_values(\array_intersect_key($index->lengths, $kept)))
+                    ->withOrders(\array_values(\array_intersect_key($index->orders, $kept))), $definition->attributes());
+
+            if ($rebuilt === null || self::hasIdenticalIndex($shrunk, $rebuilt)) {
+                unset($shrunk[$position]);
+            } else {
+                $shrunk[$position] = $rebuilt;
+            }
+        }
+
+        return \array_values($shrunk);
+    }
+
+    /**
+     * Drops every index before creating any, so a dropped index never takes an engine object its replacement
+     * shares. While the columns stay in the engine, the engine object of a key another tenant's definition lists
+     * serves that tenant too, so it is neither dropped nor replaced.
+     *
+     * @param  array<int, Index>  $indexes  The indexes the engine holds, kept current with each change
+     * @param  list<Index>  $target
+     *
+     * @throws DatabaseException
+     * @throws DuplicateException
+     * @throws RefusedException
+     * @throws UniqueException
+     */
+    private function applyIndexes(string $collection, array &$indexes, array $target, bool $adopt = false, bool $store = false, bool $retained = false): void
+    {
+        $definition = $this->silent(fn () => $this->getCollection($collection));
+        $shared = $retained ? $this->adapter->getSharedIndexes($collection, $definition->getTenant()) : [];
+
+        foreach ($indexes as $position => $index) {
+            if (! \in_array($index, $target, true)) {
+                if (! \in_array(\strtolower($index->key), $shared, true)) {
+                    $this->deleteIndexFromSchema($collection, $index->key);
+                }
+                unset($indexes[$position]);
+            }
+        }
+
+        foreach ($target as $index) {
+            if (! \in_array($index, $indexes, true)) {
+                if (! \in_array(\strtolower($index->key), $shared, true)) {
+                    $this->createIndexInSchema($collection, $index, $definition->attributes(), $adopt);
+                }
+                $indexes[] = $index;
+            }
+        }
+
+        if ($store) {
+            $this->writeIndexList($definition, $target);
+            $this->updateMetadata(
+                collection: $definition,
+                rollbackOperation: null,
+                shouldRollback: false,
+                operationDescription: "index list of '{$collection}'"
+            );
+            $this->purgeCommittedCollection($collection);
+        }
+    }
+
+    /**
+     * @param  array<string, true>  $removed
+     * @param  array<string, ColumnType>  $declared
+     */
+    private static function isRemoved(string $indexed, array $removed, array $declared): bool
+    {
+        $base = \explode('.', $indexed, 2)[0];
+
+        return match (true) {
+            isset($removed[$indexed]) => true,
+            isset($declared[$indexed]) => false,
+            $base !== $indexed && ($declared[$base] ?? null) === ColumnType::Object => isset($removed[$base]),
+            default => false,
+        };
+    }
+
+    /**
+     * @param  array<int, Index>  $indexes
+     */
+    private static function hasIdenticalIndex(array $indexes, Index $index): bool
+    {
+        $orders = static fn (Index $index): array => \array_map(
+            static fn (int $position): OrderDirection => $index->orders[$position] ?? OrderDirection::Asc,
+            \array_keys($index->attributes),
+        );
+
+        foreach ($indexes as $other) {
+            if (
+                $other->key !== $index->key
+                && $other->type === $index->type
+                && $other->attributes === $index->attributes
+                && $orders($other) === $orders($index)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

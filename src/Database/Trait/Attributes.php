@@ -264,7 +264,7 @@ trait Attributes
                 $validator = $this->indexValidator($attributes, $originalIndexes);
 
                 foreach ($indexes as $index) {
-                    if (! $validator->isValid($index)) {
+                    if (self::indexesAttribute($index, $newKey) && ! $validator->isValidStored($index)) {
                         throw new IndexException($validator->getDescription());
                     }
                 }
@@ -347,6 +347,8 @@ trait Attributes
      * @throws ConflictException
      * @throws DatabaseException
      * @throws DependencyException
+     * @throws DuplicateException When the engine already holds an index rebuilt without the attribute
+     * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the column
      */
@@ -379,27 +381,39 @@ trait Attributes
             }
         }
 
+        [$shrunk, $restore] = $this->shrinkIndexes([$definition->getId() => [$key]]);
+
         unset($attributes[$position]);
         $this->writeAttributes($definition, \array_values($attributes));
-        $this->writeIndexes($definition, self::withoutIndexedAttribute($indexes, $key));
+        $this->writeIndexes($definition, $shrunk[$definition->getId()]);
 
-        $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
+        try {
+            $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
+        } catch (Throwable $error) {
+            $restore($error);
 
-        // An engine drops an index with its column only when no other column is left in it, and under
-        // shared tables every index also holds the tenant column. An index whose last attribute this was
-        // would survive on the tenant column alone and refuse the next index created under its name.
-        if ($this->adapter->hasSharedTables()) {
-            foreach ($indexes as $index) {
-                if ($index->attributes === [$key]) {
-                    $this->deleteIndexFromSchema($definition->getId(), $index->key);
-                }
-            }
+            throw $error;
         }
 
         $this->updateMetadata(
             collection: $definition,
-            rollbackOperation: fn () => $this->adapter->createAttribute($definition->getId(), $attribute),
-            shouldRollback: $deletedInSchema,
+            rollbackOperation: function () use ($definition, $attribute, $deletedInSchema, $restore): void {
+                $failure = null;
+                if ($deletedInSchema) {
+                    try {
+                        $this->adapter->createAttribute($definition->getId(), $attribute);
+                    } catch (Throwable $error) {
+                        $failure = $error;
+                    }
+                }
+
+                $restore($failure);
+
+                if ($failure !== null) {
+                    throw $failure;
+                }
+            },
+            shouldRollback: true,
             operationDescription: "attribute deletion '{$key}'",
             silentRollback: true
         );
@@ -894,64 +908,27 @@ trait Attributes
     {
         $renamed = [];
         foreach ($indexes as $index) {
-            $renamed[] = \in_array($old, $index->attributes, true)
-                ? self::withIndexedAttributes($index, \array_map(
-                    static fn (string $attribute): string => $attribute === $old ? $new : $attribute,
-                    $index->attributes,
-                ))
-                : $index;
+            $attributes = \array_map(
+                static fn (string $attribute): string => \strcasecmp($attribute, $old) === 0 ? $new : $attribute,
+                $index->attributes,
+            );
+            $renamed[] = $attributes === $index->attributes ? $index : $index->withAttributes($attributes);
         }
 
         return $renamed;
     }
 
-    /**
-     * Drops the attribute from every index on it, and every index left on no attribute.
-     *
-     * @param  list<Index>  $indexes
-     * @return list<Index>
-     *
-     * @throws IndexException
-     */
-    private static function withoutIndexedAttribute(array $indexes, string $key): array
+    private static function indexesAttribute(Index $index, string $key): bool
     {
-        $remaining = [];
-        foreach ($indexes as $index) {
-            if (! \in_array($key, $index->attributes, true)) {
-                $remaining[] = $index;
-                continue;
-            }
-
-            // Lengths and orders are positional, so drop the entry at each removed attribute's position too.
-            $document = $index->toDocument();
-            $attributes = $index->attributes;
-            $lengths = (array) $document->getAttribute('lengths', []);
-            $orders = (array) $document->getAttribute('orders', []);
-            foreach (\array_reverse(\array_keys($attributes, $key, true)) as $position) {
-                \array_splice($attributes, $position, 1);
-                \array_splice($lengths, $position, 1);
-                \array_splice($orders, $position, 1);
-            }
-
-            if ($attributes !== []) {
-                $remaining[] = Index::fromDocument($document
-                    ->setAttribute(self::INDEX_ATTRIBUTES, $attributes)
-                    ->setAttribute('lengths', $lengths)
-                    ->setAttribute('orders', $orders));
+        $key = \strtolower($key);
+        foreach ($index->attributes as $indexed) {
+            $indexed = \strtolower($indexed);
+            if ($indexed === $key || \str_starts_with($indexed, $key.'.')) {
+                return true;
             }
         }
 
-        return $remaining;
-    }
-
-    /**
-     * @param  list<string>  $attributes
-     *
-     * @throws IndexException
-     */
-    private static function withIndexedAttributes(Index $index, array $attributes): Index
-    {
-        return Index::fromDocument($index->toDocument()->setAttribute(self::INDEX_ATTRIBUTES, $attributes));
+        return false;
     }
 
     /**

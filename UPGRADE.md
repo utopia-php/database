@@ -1,3 +1,13 @@
+# Upgrading from 10.4.1 to 10.5.0
+
+[CHANGELOG.md](CHANGELOG.md#1050) lists every change. A caller changes two things:
+
+- A unique index that loses a column, through `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` or a
+  one-way `updateRelationship()`, is deleted, not shrunk. Create the constraint you want on the columns left again.
+- No index event is dispatched for these changes. A caller that keeps a copy of the indexes reads
+  `getCollection(...)->indexes()` again after `deleteAttribute()`, `deleteRelationship()` (both collections),
+  `deleteCollection()` (every related collection) and `updateRelationship()`.
+
 # Upgrading from 8.1.3 to 8.1.4
 
 8.1.4 is a patch release and needs no code change. `Database::deleteDocuments()` keeps its signature and now deletes

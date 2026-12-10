@@ -5,10 +5,12 @@ namespace Tests\Unit;
 use Closure;
 use MongoDB\BSON\Int64;
 use MongoDB\BSON\UTCDateTime;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 use Utopia\Database\Adapter\Mongo;
+use Utopia\Database\Attribute;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
@@ -143,6 +145,31 @@ final class MongoAdapterPathsTest extends TestCase
 
             return \is_array($first) ? ($first['name'] ?? null) : null;
         }, $this->argumentsOf('createIndexes')));
+    }
+
+    public function testSharedIndexesAreTheKeysListedByDefinitionsTheOwnerDoesNotOwnAcrossBatches(): void
+    {
+        $this->replies['find'] = static fn (): stdClass => (object) ['cursor' => (object) [
+            'firstBatch' => [(object) ['indexes' => \json_encode([['$id' => 'By_Title'], ['$id' => 'unique_isbn']])]],
+            'id' => 7,
+        ]];
+        $this->replies['getMore'] = static fn (): stdClass => (object) ['cursor' => (object) [
+            'nextBatch' => [(object) ['indexes' => \json_encode([['$id' => 'by_year']])], (object) []],
+            'id' => 0,
+        ]];
+        $adapter = $this->adapter();
+
+        $this->assertSame([], $adapter->getSharedIndexes('books', 1), 'Without shared tables no other tenant shares an index');
+        $this->assertSame([], $this->argumentsOf('find'));
+
+        $adapter->setSharedTables(true)->setTenant(1);
+
+        $this->assertSame(['by_title', 'unique_isbn', 'by_year'], $adapter->getSharedIndexes('books', 2));
+        $this->assertSame([[self::NAMESPACE.'__metadata', [Storage::UID => 'books', Storage::TENANT => ['$ne' => 2]]]], \array_map(
+            static fn (array $arguments): array => [$arguments[0] ?? null, $arguments[1] ?? null],
+            $this->argumentsOf('find'),
+        ));
+        $this->assertSame([7], \array_map(static fn (array $arguments): mixed => $arguments[0] ?? null, $this->argumentsOf('getMore')));
     }
 
     public function testANonNumericPowerExponentIsRefused(): void
@@ -355,6 +382,94 @@ final class MongoAdapterPathsTest extends TestCase
         $this->assertSame('x', $inserted['_custom'] ?? null);
         $this->assertArrayNotHasKey('$custom', $inserted);
         $this->assertSame('x', $created->getAttribute('$custom'));
+    }
+
+    /**
+     * @return iterable<string, array{0: string, 1: Relationship, 2: Update, 3: list<Attribute>, 4: list<Index>, 5: list<list<mixed>>}>
+     */
+    public static function relationshipRenames(): iterable
+    {
+        $author = Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books');
+        $writes = static fn (string $collection, array $rename, string $index, array $attributes): array => [
+            ['update', self::NAMESPACE.'_'.$collection, ['$rename' => $rename]],
+            ['dropIndexes', self::NAMESPACE.'_'.$collection, [$index]],
+            ['createIndexes', self::NAMESPACE.'_'.$collection, [$index, $attributes, true]],
+        ];
+
+        yield 'key of this collection' => [
+            'books',
+            $author,
+            new Update(key: 'writer'),
+            [Attribute::string(key: 'title', size: 64), Attribute::relationship('author', $author, RelationshipSide::Parent)],
+            [Index::key(key: '_index_author', attributes: ['author']), Index::key(key: 'by_title', attributes: ['title']), Index::unique(key: 'unique_author_title', attributes: ['author', 'title'])],
+            $writes('books', ['author' => 'writer'], 'unique_author_title', ['writer', 'title']),
+        ];
+
+        yield 'key renamed back once the metadata names it again' => [
+            'books',
+            Relationship::manyToOne(relatedCollection: 'authors', key: 'writer', twoWayKey: 'books'),
+            new Update(key: 'author'),
+            [Attribute::string(key: 'title', size: 64), Attribute::relationship('author', $author, RelationshipSide::Parent)],
+            [Index::key(key: '_index_author', attributes: ['author']), Index::key(key: 'by_title', attributes: ['title']), Index::unique(key: 'unique_author_title', attributes: ['author', 'title'])],
+            $writes('books', ['writer' => 'author'], 'unique_author_title', ['author', 'title']),
+        ];
+
+        $books = Relationship::oneToMany(relatedCollection: 'books', twoWay: true, key: 'books', twoWayKey: 'author');
+        yield 'two-way key of the related collection' => [
+            'authors',
+            $books,
+            new Update(twoWayKey: 'writer'),
+            [Attribute::string(key: 'title', size: 64), Attribute::relationship('author', $books->inverse('authors'), RelationshipSide::Child)],
+            [Index::key(key: '_index_author', attributes: ['author']), Index::unique(key: 'unique_author_title', attributes: ['author', 'title'])],
+            $writes('books', ['author' => 'writer'], 'unique_author_title', ['writer', 'title']),
+        ];
+
+        $mentor = Relationship::oneToOne(relatedCollection: 'people', key: 'mentor', twoWay: true, twoWayKey: 'mentee');
+        yield 'both keys of a self-relationship' => [
+            'people',
+            $mentor,
+            new Update(key: 'guide', twoWayKey: 'pupil'),
+            [Attribute::relationship('mentor', $mentor, RelationshipSide::Parent), Attribute::relationship('mentee', $mentor->inverse('people'), RelationshipSide::Child)],
+            [Index::key(key: '_index_mentor', attributes: ['mentor']), Index::key(key: '_index_mentee', attributes: ['mentee']), Index::unique(key: 'unique_pair', attributes: ['mentor', 'mentee'])],
+            $writes('people', ['mentor' => 'guide', 'mentee' => 'pupil'], 'unique_pair', ['guide', 'pupil']),
+        ];
+    }
+
+    /**
+     * @param  list<Attribute>  $attributes
+     * @param  list<Index>  $indexes
+     * @param  list<list<mixed>>  $expected
+     */
+    #[DataProvider('relationshipRenames')]
+    public function testRenamingARelationshipKeyRebuildsTheUserIndexesOnTheNewField(string $collection, Relationship $relationship, Update $update, array $attributes, array $indexes, array $expected): void
+    {
+        $this->replies['find'] = static fn (): stdClass => self::batch([(object) [
+            Storage::UID => $collection,
+            'indexes' => \json_encode(\array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $indexes)),
+            'attributes' => \json_encode(\array_map(static fn (Attribute $attribute): array => $attribute->toDocument()->getArrayCopy(), $attributes)),
+        ]]);
+        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => \array_map(
+            static fn (Index $index): object => (object) ['name' => $index->key, 'buildState' => 'ready'],
+            $indexes,
+        )]];
+
+        $this->adapter()->updateRelationship($collection, $relationship, RelationshipSide::Parent, $update);
+
+        $writes = [];
+        foreach ($this->calls as [$method, $arguments]) {
+            $created = $method === 'createIndexes' && \is_array($arguments[1] ?? null) && \is_array($arguments[1][0] ?? null) ? $arguments[1][0] : [];
+            $write = match ($method) {
+                'update' => $arguments[2] ?? null,
+                'dropIndexes' => $arguments[1] ?? null,
+                'createIndexes' => [$created['name'] ?? null, \array_keys((array) ($created['key'] ?? [])), $created['unique'] ?? false],
+                default => null,
+            };
+            if ($write !== null) {
+                $writes[] = [$method, $arguments[0] ?? null, $write];
+            }
+        }
+
+        $this->assertSame($expected, $writes, 'Only the user indexes over a renamed key are rebuilt on the new field; its relationship index is left to renameIndex');
     }
 
     /**

@@ -316,9 +316,16 @@ trait Collections
         $definition = $this->silent(fn () => $this->getOwnCollection($collection));
 
         foreach ($definition->attributes() as $attribute) {
-            if ($attribute->type === ColumnType::Relationship) {
-                $this->deleteRelationship($collection, $attribute->key);
+            if ($attribute->type !== ColumnType::Relationship) {
+                continue;
             }
+
+            $current = $this->silent(fn () => $this->getCollection($collection));
+            if (self::relationshipAttribute($current->attributes(), $attribute->key) === null) {
+                continue;
+            }
+
+            $this->dropRelationship($collection, $attribute->key, deleting: $definition->getId());
         }
 
         $current = $this->silent(fn () => $this->findCollection($collection));

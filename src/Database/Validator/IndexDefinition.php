@@ -10,6 +10,7 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Index;
+use Utopia\Database\RelationshipType;
 use Utopia\Query\OrderDirection;
 use Utopia\Query\Schema\ColumnType;
 use Utopia\Query\Schema\IndexType;
@@ -85,15 +86,29 @@ class IndexDefinition extends Validator
     }
 
     /**
-     * An index document is checked for a known type and a TTL before it is hydrated, since
-     * Index::fromDocument() reads an unknown stored type as a key index.
-     *
-     * @param  mixed  $value
-     *
      * @throws DatabaseException
      */
     #[\Override]
     public function isValid(mixed $value): bool
+    {
+        return $this->validate($value, identical: true);
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    public function isValidStored(mixed $value): bool
+    {
+        return $this->validate($value, identical: false);
+    }
+
+    /**
+     * An index document is checked for a known type and a TTL before it is hydrated, since
+     * Index::fromDocument() reads an unknown stored type as a key index.
+     *
+     * @throws DatabaseException
+     */
+    private function validate(mixed $value, bool $identical): bool
     {
         if ($value instanceof Document) {
             if (! $this->checkStoredDefinition($value)) {
@@ -114,6 +129,9 @@ class IndexDefinition extends Validator
             return false;
         }
         if (! $this->checkValidAttributes($index)) {
+            return false;
+        }
+        if (! $this->checkRelationshipIndexes($index)) {
             return false;
         }
         if (! $this->checkEmptyIndexAttributes($index)) {
@@ -146,7 +164,7 @@ class IndexDefinition extends Validator
         if (! $this->checkVectorIndexes($index)) {
             return false;
         }
-        if (! $this->checkIdenticalIndexes($index)) {
+        if ($identical && ! $this->checkIdenticalIndexes($index)) {
             return false;
         }
         if (! $this->checkObjectIndexes($index)) {
@@ -159,6 +177,34 @@ class IndexDefinition extends Validator
             return false;
         }
         if (! $this->checkTtlIndexes($index)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    public function checkRelationshipIndexes(Index $index): bool
+    {
+        if (! $this->profile->supports(Capability::DefinedAttributes)) {
+            return true;
+        }
+        foreach ($index->attributes as $name) {
+            $attribute = $this->findAttribute($name);
+            if ($attribute === null || $attribute->type !== ColumnType::Relationship) {
+                continue;
+            }
+            if ($attribute->relationship === null || $attribute->side === null) {
+                $this->message = 'Cannot index relationship "'.$attribute->key.'": its relationship definition is missing.';
+
+                return false;
+            }
+            if ($attribute->relationship->hasColumn($attribute->side)) {
+                continue;
+            }
+            $this->message = $attribute->relationship->type === RelationshipType::ManyToMany
+                ? 'Cannot index relationship "'.$attribute->key.'": its value is stored in a junction collection.'
+                : 'Cannot index relationship "'.$attribute->key.'": its value is stored on the related collection.';
+
             return false;
         }
 
@@ -497,6 +543,7 @@ class IndexDefinition extends Validator
                 ColumnType::Double,
                 ColumnType::BigInteger,
                 ColumnType::Id => [2, 2],
+                ColumnType::Relationship => [Database::LENGTH_KEY, Database::LENGTH_KEY],
                 ColumnType::Integer => $resolvedSize >= self::BIG_INTEGER_SIZE ? [2, 2] : [1, 1],
                 default => [1, 1],
             };

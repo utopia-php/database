@@ -1,5 +1,33 @@
 # Changelog
 
+## 10.5.0
+
+10.5.0 lets indexes name relationship attributes; see [UPGRADE.md](UPGRADE.md#upgrading-from-1041-to-1050).
+
+### Added
+
+- A key or unique index can name a relationship attribute on the side that stores the related document's id.
+- `IndexDefinition` refuses an index on a relationship side that stores no value with `Exception\Index` and one of:
+  `Cannot index relationship "{key}": its value is stored in a junction collection.`,
+  `Cannot index relationship "{key}": its value is stored on the related collection.` or
+  `Cannot index relationship "{key}": its relationship definition is missing.`
+- `Index::withAttributes()`, `IndexDefinition::isValidStored()`, `IndexDefinition::checkRelationshipIndexes()` and
+  `Adapter::getSharedIndexes($collection, $owner)`, the keys of the indexes other tenants' definitions list.
+
+### Changed
+
+- A relationship attribute counts toward the maximum index length as `Database::LENGTH_KEY` instead of 1.
+- `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and a one-way `updateRelationship()` delete each
+  unique index that names the departing key and shrink every other one, deleting one left empty or a duplicate. A
+  one-to-one one-way `updateRelationship()` keeps the child's generated `_index_` index, renamed or not, as before.
+- Under shared tables the one-way flip, which keeps the column, leaves the engine index of a key another tenant's
+  definition lists on MariaDB, MySQL, MongoDB, Redis and Memory; only this tenant's list changes.
+- `updateAttribute()` revalidates only the indexes that name the attribute, with `isValidStored()`, so a stored index
+  is not refused for being identical to another.
+- `updateRelationship()` with a new `key` or `twoWayKey` renames it inside the indexes that name it, on every adapter.
+- `Adapter\Redis::renameAttribute()` renames the attribute inside the indexes that name it.
+- A two-way relationship of a collection to itself can be created and deleted; its `key` and `twoWayKey` must differ.
+
 ## 8.1.4
 
 8.1.4 fixes `deleteDocuments()` deleting documents that stopped matching its queries after they were found. It needs

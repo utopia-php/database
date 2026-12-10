@@ -15,6 +15,7 @@ use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -1230,72 +1231,119 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * @throws DatabaseException
-     * @throws MongoException
+     * @throws Exception
      */
     #[\Override]
     public function updateRelationship(string $collection, Relationship $relationship, RelationshipSide $side, Update $update): bool
     {
-        $collectionName = $this->getNamespace().'_'.$this->filter($collection);
-        $relatedCollectionName = $this->getNamespace().'_'.$this->filter($relationship->relatedCollection);
+        $relatedCollection = $relationship->relatedCollection;
         $key = $relationship->key ?? '';
         $twoWayKey = $relationship->twoWayKey ?? '';
         $newKey = $update->key;
         $newTwoWayKey = $update->twoWayKey;
         $twoWay = $update->twoWay ?? $relationship->twoWay;
+        $renamesKey = $newKey !== null && $key !== $newKey;
+        $renamesTwoWayKey = $newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey;
 
-        $renameKey = [
-            '$rename' => [
-                $this->escapeMongoFieldName($key) => $newKey === null ? null : $this->escapeMongoFieldName($newKey),
-            ],
-        ];
-
-        $renameTwoWayKey = [
-            '$rename' => [
-                $this->escapeMongoFieldName($twoWayKey) => $newTwoWayKey === null ? null : $this->escapeMongoFieldName($newTwoWayKey),
-            ],
-        ];
+        /** @var array<string, array<string, string>> $renames */
+        $renames = [];
 
         switch ($relationship->type) {
             case RelationshipType::OneToOne:
-                if (($twoWay || $side === RelationshipSide::Parent) && $newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                if (($twoWay || $side === RelationshipSide::Parent) && $renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
-                if (($twoWay || $side === RelationshipSide::Child) && $newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                    $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                if (($twoWay || $side === RelationshipSide::Child) && $renamesTwoWayKey) {
+                    $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                 }
                 break;
             case RelationshipType::OneToMany:
                 if ($side === RelationshipSide::Parent) {
-                    if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                        $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                    if ($renamesTwoWayKey) {
+                        $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                     }
-                } elseif ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                } elseif ($renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
                 break;
             case RelationshipType::ManyToOne:
                 if ($side === RelationshipSide::Child) {
-                    if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                        $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                    if ($renamesTwoWayKey) {
+                        $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                     }
-                } elseif ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                } elseif ($renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
                 break;
             case RelationshipType::ManyToMany:
-                $junction = $this->getJunctionName($collection, $relationship->relatedCollection, $side);
+                $junction = [];
+                if ($renamesKey) {
+                    $junction[$key] = $newKey;
+                }
+                if ($renamesTwoWayKey) {
+                    $junction[$twoWayKey] = $newTwoWayKey;
+                }
+                if ($junction !== []) {
+                    $this->renameFields($this->getJunctionName($collection, $relatedCollection, $side), $junction);
+                }
 
-                if ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($junction, updates: $renameKey, multi: true);
-                }
-                if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                    $this->getClient()->update($junction, updates: $renameTwoWayKey, multi: true);
-                }
-                break;
+                return true;
+        }
+
+        foreach ($renames as $collectionId => $fields) {
+            $collectionId = (string) $collectionId;
+            $this->renameFields($this->getNamespace().'_'.$this->filter($collectionId), $fields);
+            $this->rebuildIndexes($collectionId, $fields);
         }
 
         return true;
+    }
+
+    /**
+     * @param  array<string, string>  $renames
+     *
+     * @throws Exception
+     */
+    private function renameFields(string $name, array $renames): void
+    {
+        $fields = [];
+        foreach ($renames as $from => $to) {
+            $fields[$this->escapeMongoFieldName((string) $from)] = $this->escapeMongoFieldName($to);
+        }
+
+        $this->getClient()->update($name, updates: ['$rename' => $fields], multi: true);
+    }
+
+    /**
+     * The metadata names either side of each rename: the old field going forward, the target when a rename is
+     * reversed after the metadata was restored. Relationship indexes are left to renameIndex.
+     *
+     * @param  array<string, string>  $renames
+     *
+     * @throws Exception
+     */
+    private function rebuildIndexes(string $collection, array $renames): void
+    {
+        $metadata = $this->getDocument(new Document([Document::ID => Database::METADATA]), $collection);
+
+        $types = [];
+        foreach (self::collectionAttributes($metadata) as $attribute) {
+            $types[$renames[$attribute->key] ?? $attribute->key] = $attribute->type->value;
+        }
+
+        foreach (self::collectionIndexes($metadata) as $index) {
+            $attributes = \array_map(static fn (string $attribute): string => $renames[$attribute] ?? $attribute, $index->attributes);
+
+            if (
+                \str_starts_with($index->key, Index::RELATIONSHIP_PREFIX)
+                || ($attributes === $index->attributes && \array_intersect($attributes, $renames) === [])
+            ) {
+                continue;
+            }
+
+            $this->deleteIndex($collection, $index->key);
+            $this->createIndex($collection, $index->withAttributes($attributes), \array_intersect_key($types, \array_flip($attributes)));
+        }
     }
 
     /**
@@ -1527,6 +1575,51 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $this->getClient()->dropIndexes($name, [$id]);
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
+        $filters = [Storage::UID => $collection, Storage::TENANT => ['$ne' => $owner]];
+        $options = $this->getTransactionOptions(['projection' => [Collection::INDEXES => 1], 'batchSize' => self::DEFAULT_BATCH_SIZE]);
+
+        $keys = [];
+        try {
+            /** @var stdClass $cursor */
+            $cursor = $this->client->find($name, $filters, $options)->cursor;
+            /** @var array<stdClass> $rows */
+            $rows = $cursor->firstBatch ?? [];
+            while (true) {
+                foreach ($rows as $row) {
+                    \array_push($keys, ...self::indexKeys($row->{Collection::INDEXES} ?? null));
+                }
+
+                $cursorId = $cursor->id ?? 0;
+                $cursorId = \is_scalar($cursorId) ? (int) $cursorId : 0;
+                if ($cursorId === 0 || $rows === []) {
+                    break;
+                }
+
+                /** @var stdClass $cursor */
+                $cursor = $this->client->getMore($cursorId, $name, self::DEFAULT_BATCH_SIZE)->cursor;
+                /** @var array<stdClass> $rows */
+                $rows = $cursor->nextBatch ?? [];
+            }
+        } catch (MongoException $e) {
+            throw $this->processException($e);
+        }
+
+        return $keys;
     }
 
     /**

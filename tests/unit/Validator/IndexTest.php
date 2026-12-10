@@ -3,13 +3,19 @@
 namespace Tests\Unit\Validator;
 
 use Exception;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
 use Tests\Unit\Support\Profiles;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
+use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Index;
+use Utopia\Database\Relationship;
+use Utopia\Database\RelationshipSide;
+use Utopia\Database\RelationshipType;
 use Utopia\Database\Validator\IndexDefinition;
 use Utopia\Database\Validator\Queries\Indexed;
 use Utopia\Query\OrderDirection;
@@ -28,6 +34,18 @@ class IndexTest extends TestCase
         Capability::IndexUnique,
         Capability::IndexFulltext,
     ];
+
+    private const array SCHEMALESS = [
+        Capability::IndexIdentical,
+        Capability::IndexKey,
+        Capability::IndexUnique,
+    ];
+
+    private const string JUNCTION = 'its value is stored in a junction collection.';
+
+    private const string RELATED = 'its value is stored on the related collection.';
+
+    private const string MISSING = 'its relationship definition is missing.';
 
     #[\Override]
     protected function setUp(): void
@@ -537,6 +555,135 @@ class IndexTest extends TestCase
         $this->assertTrue($validator->isValid(Index::key(key: 'by_tags', attributes: ['tags'], lengths: [64])), $validator->getDescription());
     }
 
+    /**
+     * @return array<string, array{RelationshipType, RelationshipSide, bool, ?string}>
+     */
+    public static function relationshipSides(): array
+    {
+        return [
+            'one to one parent two way' => [RelationshipType::OneToOne, RelationshipSide::Parent, true, null],
+            'one to one parent one way' => [RelationshipType::OneToOne, RelationshipSide::Parent, false, null],
+            'one to one child two way' => [RelationshipType::OneToOne, RelationshipSide::Child, true, null],
+            'one to one child one way' => [RelationshipType::OneToOne, RelationshipSide::Child, false, self::RELATED],
+            'one to many parent two way' => [RelationshipType::OneToMany, RelationshipSide::Parent, true, self::RELATED],
+            'one to many parent one way' => [RelationshipType::OneToMany, RelationshipSide::Parent, false, self::RELATED],
+            'one to many child two way' => [RelationshipType::OneToMany, RelationshipSide::Child, true, null],
+            'one to many child one way' => [RelationshipType::OneToMany, RelationshipSide::Child, false, null],
+            'many to one parent two way' => [RelationshipType::ManyToOne, RelationshipSide::Parent, true, null],
+            'many to one parent one way' => [RelationshipType::ManyToOne, RelationshipSide::Parent, false, null],
+            'many to one child two way' => [RelationshipType::ManyToOne, RelationshipSide::Child, true, self::RELATED],
+            'many to one child one way' => [RelationshipType::ManyToOne, RelationshipSide::Child, false, self::RELATED],
+            'many to many parent two way' => [RelationshipType::ManyToMany, RelationshipSide::Parent, true, self::JUNCTION],
+            'many to many parent one way' => [RelationshipType::ManyToMany, RelationshipSide::Parent, false, self::JUNCTION],
+            'many to many child two way' => [RelationshipType::ManyToMany, RelationshipSide::Child, true, self::JUNCTION],
+            'many to many child one way' => [RelationshipType::ManyToMany, RelationshipSide::Child, false, self::JUNCTION],
+        ];
+    }
+
+    #[DataProvider('relationshipSides')]
+    public function testAnIndexOnARelationshipIsAcceptedOnlyWhereItsValueIsStored(RelationshipType $type, RelationshipSide $side, bool $twoWay, ?string $reason): void
+    {
+        $relationship = self::relationshipAttribute($type, $side, $twoWay);
+        $indexes = [
+            Index::key(key: 'by_relationship', attributes: [$relationship->key]),
+            Index::unique(key: 'by_title_and_relationship', attributes: ['title', \strtoupper($relationship->key)]),
+        ];
+
+        foreach ($indexes as $index) {
+            $validator = self::relationshipValidator($relationship, self::SCHEMALESS);
+            $this->assertTrue($validator->isValid($index), 'without defined attributes every relationship index must be accepted: '.$validator->getDescription());
+
+            $validator = self::relationshipValidator($relationship, [Capability::DefinedAttributes, ...self::SCHEMALESS]);
+            if ($reason === null) {
+                $this->assertTrue($validator->isValid($index), 'an index on a side that stores its value must be accepted: '.$validator->getDescription());
+
+                continue;
+            }
+            $this->assertFalse($validator->isValid($index), 'an index on a side that stores no value must be refused');
+            $this->assertSame('Cannot index relationship "'.$relationship->key.'": '.$reason, $validator->getDescription());
+        }
+    }
+
+    /**
+     * @return array<string, array{?Relationship, ?RelationshipSide}>
+     */
+    public static function undefinedRelationships(): array
+    {
+        return [
+            'no relationship' => [null, RelationshipSide::Parent],
+            'no side' => [Relationship::oneToMany(relatedCollection: 'authors', key: 'writer', twoWay: true, twoWayKey: 'books'), null],
+        ];
+    }
+
+    #[DataProvider('undefinedRelationships')]
+    public function testAnIndexOnARelationshipWithoutADefinitionIsRefused(?Relationship $definition, ?RelationshipSide $side): void
+    {
+        $reflection = new ReflectionClass(Attribute::class);
+        $source = Attribute::relationship('writer', Relationship::manyToOne(relatedCollection: 'authors'), RelationshipSide::Parent);
+        $relationship = $reflection->newInstanceWithoutConstructor();
+        foreach ($reflection->getProperties() as $property) {
+            $property->setValue($relationship, match ($property->getName()) {
+                'relationship' => $definition,
+                'side' => $side,
+                default => $property->getValue($source),
+            });
+        }
+        $index = Index::key(key: 'by_relationship', attributes: ['writer']);
+
+        $validator = self::relationshipValidator($relationship, self::SCHEMALESS);
+        $this->assertTrue($validator->isValid($index), 'without defined attributes an undefined relationship index must be accepted: '.$validator->getDescription());
+
+        $validator = self::relationshipValidator($relationship, [Capability::DefinedAttributes, ...self::SCHEMALESS]);
+        $this->assertFalse($validator->isValid($index));
+        $this->assertSame('Cannot index relationship "writer": '.self::MISSING, $validator->getDescription());
+    }
+
+    /**
+     * @return array<string, array{list<string>}>
+     */
+    public static function relationshipOrders(): array
+    {
+        return [
+            'relationship first' => [['writer', 'title']],
+            'relationship last' => [['title', 'writer']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $attributes
+     */
+    #[DataProvider('relationshipOrders')]
+    public function testARelationshipCountsAtItsColumnWidthTowardsTheIndexLength(array $attributes): void
+    {
+        $relationship = Attribute::relationship('writer', Relationship::manyToOne(relatedCollection: 'authors', twoWayKey: 'books'), RelationshipSide::Parent);
+        $index = Index::unique(key: 'by_writer_and_title', attributes: $attributes);
+        $profile = Profiles::of(capabilities: self::CAPABILITIES, indexLength: 768);
+
+        $validator = new IndexDefinition([Attribute::string(key: 'title', size: 768 - Database::LENGTH_KEY), $relationship], [], $profile);
+        $this->assertTrue($validator->isValid($index), $validator->getDescription());
+
+        $validator = new IndexDefinition([Attribute::string(key: 'title', size: 768 - Database::LENGTH_KEY + 1), $relationship], [], $profile);
+        $this->assertFalse($validator->isValid($index), 'a relationship must count at its column width');
+        $this->assertSame('Index length is longer than the maximum: 768', $validator->getDescription());
+    }
+
+    public function testAStoredIndexSkipsTheIdenticalCheckButNotTheLengthCheck(): void
+    {
+        $twin = Index::key(key: 'twin', attributes: ['title']);
+        $validator = new IndexDefinition(
+            [Attribute::string(key: 'title', size: 64), Attribute::string(key: 'body', size: 1000)],
+            [$twin, Index::unique(key: 'single', attributes: ['title'])],
+            Profiles::of(capabilities: [Capability::DefinedAttributes, Capability::IndexKey, Capability::IndexUnique], indexLength: 768),
+        );
+
+        $this->assertFalse($validator->isValid($twin));
+        $this->assertSame('There is already an index with the same attributes and orders', $validator->getDescription());
+        $this->assertTrue($validator->isValidStored($twin), $validator->getDescription());
+
+        $this->assertFalse($validator->isValidStored(Index::key(key: 'by_body', attributes: ['body'])));
+        $this->assertSame('Index length is longer than the maximum: 768', $validator->getDescription());
+    }
+
     private function assertTtlRefused(int $ttl): void
     {
         try {
@@ -545,5 +692,30 @@ class IndexTest extends TestCase
         } catch (IndexException $error) {
             $this->assertSame('TTL must be at least 1 second', $error->getMessage());
         }
+    }
+
+    /**
+     * @param  list<Capability>  $capabilities
+     */
+    private static function relationshipValidator(Attribute $relationship, array $capabilities): IndexDefinition
+    {
+        return new IndexDefinition([Attribute::string(key: 'title', size: 64), $relationship], [], Profiles::of(capabilities: $capabilities, indexLength: 768));
+    }
+
+    private static function relationshipAttribute(RelationshipType $type, RelationshipSide $side, bool $twoWay): Attribute
+    {
+        $definition = match ($type) {
+            RelationshipType::OneToOne => Relationship::oneToOne(relatedCollection: 'authors', twoWay: $twoWay, twoWayKey: 'books'),
+            RelationshipType::OneToMany => Relationship::oneToMany(relatedCollection: 'authors', twoWay: $twoWay, twoWayKey: 'books'),
+            RelationshipType::ManyToOne => Relationship::manyToOne(relatedCollection: 'authors', twoWay: $twoWay, twoWayKey: 'books'),
+            RelationshipType::ManyToMany => Relationship::manyToMany(relatedCollection: 'authors', twoWay: $twoWay, twoWayKey: 'books'),
+        };
+        $parent = Attribute::relationship('writer', $definition, RelationshipSide::Parent);
+
+        if ($side === RelationshipSide::Parent || $parent->relationship === null) {
+            return $parent;
+        }
+
+        return Attribute::relationship('books', $parent->relationship->inverse('books'), RelationshipSide::Child);
     }
 }

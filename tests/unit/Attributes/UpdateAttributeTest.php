@@ -13,10 +13,13 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
+use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Format;
+use Utopia\Database\Index;
 use Utopia\Database\Mirror;
 use Utopia\Database\Permission;
+use Utopia\Database\Relationship;
 use Utopia\Database\Role;
 use Utopia\Database\Validator\Authorization;
 use Utopia\Query\Schema\ColumnType;
@@ -192,6 +195,49 @@ final class UpdateAttributeTest extends TestCase
 
         $this->assertSame($before, $updated->toDocument()->getArrayCopy());
         $this->assertSame($before, $this->stored($database, 'name')->toDocument()->getArrayCopy());
+    }
+
+    public function testAnAttributeUnderTwinIndexesAShrinkLeftIsUpdated(): void
+    {
+        $database = $this->database();
+        $database->createAttribute('items', Attribute::string('extra', 64));
+        $database->createIndexes('items', [
+            Index::key('pair', ['name', 'extra']),
+            Index::unique('single', ['name']),
+            Index::key('triple', ['name', 'code', 'extra']),
+            Index::key('reversed', ['code', 'name']),
+        ]);
+        $database->deleteAttribute('items', 'extra');
+
+        $this->assertSame(
+            [['pair', ['name']], ['single', ['name']], ['triple', ['name', 'code']], ['reversed', ['code', 'name']]],
+            \array_map(static fn (Index $index): array => [$index->key, $index->attributes], $database->getCollection('items')->indexes()),
+            'the shrink must leave a key and unique twin on [name] and a reordered twin on [name, code]',
+        );
+
+        $this->assertSame(128, $database->updateAttribute('items', 'name', new Update(size: 128))->size);
+        $this->assertSame(32, $database->updateAttribute('items', 'code', new Update(size: 32))->size);
+        $this->assertSame(128, $this->stored($database, 'name')->size);
+        $this->assertSame(32, $this->stored($database, 'code')->size);
+    }
+
+    public function testUpdatingAnAttributeRevalidatesOnlyTheIndexesThatNameIt(): void
+    {
+        $database = $this->database();
+        $database->createCollection(Collection::create('books', attributes: [Attribute::string('title', 64)]));
+        $database->createRelationship('items', Relationship::oneToMany(relatedCollection: 'books', key: 'books', twoWay: true, twoWayKey: 'item'));
+        $database->skipValidation(fn (): Index => $database->createIndex('items', Index::key(key: 'legacy', attributes: ['books', 'name'])));
+
+        $this->assertSame(32, $database->updateAttribute('items', 'code', new Update(size: 32))->size, 'an index that does not name the attribute must not block its update');
+
+        try {
+            $database->updateAttribute('items', 'name', new Update(size: 128));
+            $this->fail('an index naming a relationship without a column must refuse an update to its other attributes');
+        } catch (IndexException $error) {
+            $this->assertSame('Cannot index relationship "books": its value is stored on the related collection.', $error->getMessage());
+        }
+
+        $this->assertSame(64, $this->stored($database, 'name')->size, 'the refused update must leave the attribute as it was');
     }
 
     public function testTheMirrorReplicatesAnUpdate(): void

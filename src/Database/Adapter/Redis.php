@@ -10,6 +10,7 @@ use Utopia\Database\Adapter\Redis\Write;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -597,10 +598,28 @@ class Redis extends Adapter implements
                 $attributes[$i] = $attribute;
                 $touched = true;
             }
-            if (! $touched) {
-                return;
+            if ($touched) {
+                $client->hSet($metaKey, 'attrs', \json_encode($attributes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
             }
-            $client->hSet($metaKey, 'attrs', \json_encode($attributes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+
+            $indexes = $this->readIndexesField($client, $metaKey);
+            $renamed = false;
+            foreach ($indexes as $position => $index) {
+                $indexAttributes = $index['attributes'] ?? null;
+                if (! \is_array($indexAttributes)) {
+                    continue;
+                }
+                foreach ($indexAttributes as $offset => $indexAttribute) {
+                    if (\is_string($indexAttribute) && ! \str_contains($indexAttribute, '.') && $this->filter($indexAttribute) === $old) {
+                        $indexAttributes[$offset] = $new;
+                        $renamed = true;
+                    }
+                }
+                $indexes[$position]['attributes'] = $indexAttributes;
+            }
+            if ($renamed) {
+                $client->hSet($metaKey, 'indexes', \json_encode($indexes, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+            }
         });
 
         $this->renameDocumentField($collection, $old, $new);
@@ -849,6 +868,39 @@ class Redis extends Adapter implements
         });
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        if (! $this->hasSharedTables()) {
+            return [];
+        }
+
+        $metadata = $this->filter(Database::METADATA);
+        $id = \strtolower($collection);
+        $owned = $owner === null ? '_' : (string) $owner;
+        $definitions = [];
+        foreach ($this->tenantBuckets($this->client, $this->ns(), 'doc', $this->key($metadata, $id)) as $bucket) {
+            if ($bucket !== $owned) {
+                $definitions[] = $this->docKey($metadata, $id, $bucket);
+            }
+        }
+
+        /** @var array<int, mixed> $payloads */
+        $payloads = $definitions === [] ? [] : $this->client->mGet($definitions);
+
+        $keys = [];
+        foreach ($payloads as $payload) {
+            if (\is_string($payload) && $payload !== '') {
+                \array_push($keys, ...self::indexKeys($this->decode($payload)->getAttribute(Collection::INDEXES)));
+            }
+        }
+
+        return $keys;
     }
 
     #[\Override]

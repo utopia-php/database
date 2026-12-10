@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Adapter;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Redis;
@@ -277,6 +278,41 @@ final class RedisAdapterPathsTest extends TestCase
         $adapter->renameIndex('missing', 'by_title', 'by_name');
     }
 
+    /**
+     * @return array<string, array{int|string|null, list<string>}>
+     */
+    public static function owners(): array
+    {
+        return [
+            'tenant 1' => [1, ['listed', 'other']],
+            'tenant 2' => [2, ['listed', 'own']],
+            'no tenant' => [null, ['other', 'own']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('owners')]
+    public function testSharedIndexesAreTheKeysListedByDefinitionsTheOwnerDoesNotOwn(int|string|null $owner, array $expected): void
+    {
+        $database = $this->database()->setSharedTables(true);
+        $database->create();
+        foreach (['Other' => 2, 'Own' => 1, 'Listed' => null] as $key => $tenant) {
+            $database->setTenant($tenant);
+            $database->createCollection(Collection::create(
+                id: self::NOTES,
+                attributes: [Attribute::string(key: 'title', size: 64)],
+                indexes: [Index::key(key: $key, attributes: ['title'])],
+            ));
+        }
+
+        $shared = $database->getAdapter()->getSharedIndexes(self::NOTES, $owner);
+
+        \sort($shared);
+        $this->assertSame($expected, $shared, 'The definition the owner holds is left out, whichever tenant is current');
+    }
+
     public function testRenamingAnIndexTheCollectionDoesNotRecordWritesNothingAndReportsNothingRenamed(): void
     {
         $adapter = $this->adapter();
@@ -441,6 +477,46 @@ final class RedisAdapterPathsTest extends TestCase
         ));
 
         $this->assertSame($before, [$this->strings, $this->sets, $this->hashes], 'without stored definitions there is no junction to rename');
+    }
+
+    public function testRenamingAnAttributeLeavesAnObjectPathIndexWhoseFilteredNameMatches(): void
+    {
+        $database = $this->database();
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::NOTES,
+            attributes: [Attribute::object(key: 'meta'), Attribute::string(key: 'metacolour', size: 64)],
+            indexes: [Index::unique(key: 'unique_colour', attributes: ['meta.colour'])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+        $database->createDocument(self::NOTES, new Document([Document::ID => 'first', 'meta' => ['colour' => 'red']]));
+
+        $database->renameAttribute(self::NOTES, 'metacolour', 'shade');
+
+        try {
+            $database->createDocument(self::NOTES, new Document([Document::ID => 'second', 'meta' => ['colour' => 'red']]));
+            $this->fail('An index on meta.colour must not follow a rename of metacolour, whose name it only matches once filtered');
+        } catch (DuplicateException $exception) {
+            $this->assertInstanceOf(UniqueException::class, $exception);
+        }
+    }
+
+    public function testARenamedRelationshipKeyKeepsItsCompositeUniqueIndex(): void
+    {
+        $database = $this->petsDatabase(RelationshipType::ManyToOne, key: 'owner', twoWayKey: 'pets', from: 'pets', to: 'owners');
+        $database->createIndex('pets', Index::unique(key: 'unique_owner_name', attributes: ['owner', 'name']));
+        $database->createDocument('owners', new Document(['$id' => 'alice', 'name' => 'Alice']));
+        $database->createDocument('pets', new Document(['$id' => 'rex', 'name' => 'Rex', 'owner' => 'alice']));
+
+        $database->updateRelationship('pets', 'owner', new Update(key: 'keeper'));
+
+        try {
+            $database->createDocument('pets', new Document(['$id' => 'fido', 'name' => 'Rex', 'keeper' => 'alice']));
+            $this->fail('A duplicate pair over the renamed relationship key must still be refused by the composite unique index');
+        } catch (DuplicateException $exception) {
+            $this->assertInstanceOf(UniqueException::class, $exception);
+        }
+        $this->assertSame('alice', $this->idOf($database->getDocument('pets', 'rex')->getAttribute('keeper')));
     }
 
     private function petsDatabase(RelationshipType $type, string $key, string $twoWayKey, string $from = 'owners', string $to = 'pets'): Database

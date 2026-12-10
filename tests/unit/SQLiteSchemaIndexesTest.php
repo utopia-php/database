@@ -5,6 +5,8 @@ namespace Tests\Unit;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use Throwable;
 use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\SQLite;
@@ -12,6 +14,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Event;
 use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -74,6 +77,29 @@ final class SQLiteSchemaIndexesTest extends TestCase
 
         $database->createIndex(self::COLLECTION, Index::fulltext(key: 'title_search', attributes: ['title']));
         $this->assertSame(['fox'], $this->search($database, 'title', 'quick'));
+    }
+
+    #[DataProvider('tables')]
+    public function testAShrinkKeepsTheFulltextTableOfEveryIndexLeft(bool $shared): void
+    {
+        $database = $this->database($shared);
+        $database->createAttribute(self::COLLECTION, Attribute::string(key: 'summary', size: 64));
+        $database->createIndexes(self::COLLECTION, [
+            Index::fulltext(key: 'first', attributes: ['title', 'body']),
+            Index::fulltext(key: 'second', attributes: ['body', 'title']),
+            Index::fulltext(key: 'third', attributes: ['summary']),
+        ]);
+
+        $database->deleteAttribute(self::COLLECTION, 'body');
+
+        $this->assertSame(['first' => ['title'], 'third' => ['summary']], \array_column(\array_map(
+            static fn (Index $index): array => [$index->key, $index->attributes],
+            $database->getCollection(self::COLLECTION)->indexes(),
+        ), 1, 0));
+        $this->assertSame([
+            'first' => [IndexType::Fulltext, ['title']],
+            'third' => [IndexType::Fulltext, ['summary']],
+        ], $this->fulltextIndexes($database), 'the shrunk index keeps a fulltext table of its own and the untouched one keeps its table');
     }
 
     #[DataProvider('tables')]
@@ -156,6 +182,66 @@ final class SQLiteSchemaIndexesTest extends TestCase
         ));
     }
 
+    #[DataProvider('tables')]
+    public function testAFailedShrinkPutsEveryFulltextTableAndIndexBack(bool $shared): void
+    {
+        $pdo = new PDO('sqlite::memory:');
+        $failure = new RuntimeException('the engine refuses the rebuilt index');
+        $database = $this->database($shared, new class ($pdo, $failure) extends SQLite {
+            public function __construct(PDO $pdo, private readonly RuntimeException $failure)
+            {
+                parent::__construct($pdo);
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = [], Event $event = Event::IndexCreate): bool
+            {
+                if ($index->key === 'tag_body' && ! \in_array('body', $index->attributes, true)) {
+                    throw $this->failure;
+                }
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation, $event);
+            }
+        });
+        $database->createAttribute(self::COLLECTION, Attribute::string(key: 'summary', size: 64));
+        $database->createAttribute(self::COLLECTION, Attribute::string(key: 'tag', size: 64));
+        $database->createIndex(self::COLLECTION, Index::fulltext(key: 'title_body', attributes: ['title', 'body']));
+        $database->createIndex(self::COLLECTION, Index::fulltext(key: 'by_summary', attributes: ['summary']));
+        $database->createIndex(self::COLLECTION, Index::key(key: 'tag_body', attributes: ['tag', 'body']));
+        $tables = $this->fulltextTables($pdo);
+        $definitions = $this->definitions($database);
+
+        try {
+            $database->deleteAttribute(self::COLLECTION, 'body');
+            $this->fail('a shrink the engine refuses must fail the delete');
+        } catch (Throwable $error) {
+            $this->assertSame($failure, $error, 'the original error surfaces, got '.$error::class.': '.$error->getMessage());
+        }
+
+        $this->assertSame($tables, $this->fulltextTables($pdo), 'every FTS5 table is back as it was');
+        $this->assertSame($definitions, $this->definitions($database), 'every index is back as it was, in its place');
+        $this->assertContains('body', \array_map(static fn (Attribute $attribute): string => $attribute->key, $database->getCollection(self::COLLECTION)->attributes()));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function fulltextTables(PDO $pdo): array
+    {
+        $statement = $pdo->query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%fts%' ORDER BY name");
+        $this->assertNotFalse($statement);
+
+        return \array_values(\array_filter($statement->fetchAll(PDO::FETCH_COLUMN), \is_string(...)));
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function definitions(Database $database): array
+    {
+        return \array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $database->getCollection(self::COLLECTION)->indexes());
+    }
+
     /**
      * @return array<string, array{IndexType, list<string>}>
      */
@@ -198,9 +284,9 @@ final class SQLiteSchemaIndexesTest extends TestCase
         return $indexes;
     }
 
-    private function database(bool $shared): Database
+    private function database(bool $shared, ?SQLite $adapter = null): Database
     {
-        $database = new Database(new SQLite(new PDO('sqlite::memory:')), new Cache(new None()));
+        $database = new Database($adapter ?? new SQLite(new PDO('sqlite::memory:')), new Cache(new None()));
         $database
             ->setAuthorization(new Authorization())
             ->setDatabase('schema_indexes')

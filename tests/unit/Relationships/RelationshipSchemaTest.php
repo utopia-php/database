@@ -30,6 +30,7 @@ use Utopia\Database\Query;
 use Utopia\Database\Relationship;
 use Utopia\Database\Relationship\Update;
 use Utopia\Database\RelationshipSide;
+use Utopia\Database\RelationshipType;
 use Utopia\Database\Role;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Validator\Authorization;
@@ -1283,5 +1284,138 @@ final class RelationshipSchemaTest extends TestCase
         }
 
         return $this->memory(['deleteRelationship' => static fn (): never => throw new NotFoundException('Relationship not found in the schema')]);
+    }
+
+    /**
+     * @return array<string, array{Closure(): Adapter, list<Relationship>, RelationshipSide}>
+     */
+    public static function collectionCascades(): array
+    {
+        $cases = [];
+        foreach (self::adapters() as $adapterName => [$adapter]) {
+            foreach (RelationshipSide::cases() as $deleted) {
+                foreach (RelationshipType::cases() as $type) {
+                    foreach ([true, false] as $twoWay) {
+                        $direction = $twoWay ? 'two way' : 'one way';
+                        $cases["{$adapterName} {$type->value} {$direction} deleting the {$deleted->value}"] = [$adapter, [self::cascading($type, $twoWay, 'author', 'works')], $deleted];
+                    }
+                }
+                $cases["{$adapterName} two relationships into one collection deleting the {$deleted->value}"] = [$adapter, [
+                    self::cascading(RelationshipType::ManyToOne, true, 'writer', 'written'),
+                    self::cascading(RelationshipType::ManyToOne, true, 'editor', 'edited'),
+                ], $deleted];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     * @param  list<Relationship>  $relationships
+     */
+    #[DataProvider('collectionCascades')]
+    public function testDeletingACollectionRemovesItsRelationshipsAndShrinksTheRelatedIndexes(Closure $adapter, array $relationships, RelationshipSide $deleted): void
+    {
+        $database = $this->database($adapter());
+        $database->createAttribute('books', Attribute::integer(key: 'pages'));
+        $database->createAttribute('authors', Attribute::integer(key: 'born'));
+        foreach ($relationships as $relationship) {
+            $database->createRelationship('books', $relationship);
+        }
+        [$deletedCollection, $survivor, $side, $first, $second] = $deleted === RelationshipSide::Parent
+            ? ['books', 'authors', RelationshipSide::Child, 'name', 'born']
+            : ['authors', 'books', RelationshipSide::Parent, 'title', 'pages'];
+        $keys = \array_values(\array_map(
+            static fn (Relationship $relationship): string => (string) ($side === RelationshipSide::Parent ? $relationship->key : $relationship->twoWayKey),
+            \array_filter($relationships, static fn (Relationship $relationship): bool => $relationship->hasColumn($side)),
+        ));
+        if ($keys !== []) {
+            $database->createIndex($survivor, Index::key(key: 'with_relationship', attributes: [...$keys, $second], orders: [...\array_fill(0, \count($keys), OrderDirection::Desc), OrderDirection::Asc]));
+        }
+        $database->createIndex($survivor, Index::key(key: 'by_first', attributes: [$first]));
+        if ($keys !== []) {
+            $database->createIndex($survivor, Index::unique(key: 'unique_relationship', attributes: [$first, ...$keys], lengths: \array_pad([32], \count($keys) + 1, null)));
+        }
+
+        $database->deleteCollection($deletedCollection);
+
+        $collections = $database->getAuthorization()->skip(fn (): array => $database->listCollections(100));
+        $this->assertSame([$survivor], \array_map(static fn (Collection $collection): string => $collection->getId(), $collections), 'the deleted collection and any junction are gone');
+        $this->assertSame([$first, $second], $this->attributeKeys($database, $survivor), 'the survivor keeps no relationship attribute');
+        $this->assertSame($keys === [] ? ['by_first'] : ['with_relationship', 'by_first'], $this->indexKeys($database, $survivor), 'relationship and unique indexes over a removed key are deleted');
+        $this->assertSame([$first], $this->indexAttributes($database, $survivor, 'by_first'));
+
+        if ($keys !== []) {
+            $shrunk = $this->index($database, $survivor, 'with_relationship');
+            $this->assertSame([$second], $shrunk?->attributes);
+            $this->assertSame([OrderDirection::Asc], $shrunk->orders, 'the order of the remaining attribute is kept');
+        }
+
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame($keys === [] ? ['by_first'] : ['by_first', 'with_relationship'], \array_values(\array_filter($this->schemaIndexIds($database, $survivor), static fn (string $id): bool => ! \str_starts_with($id, '_'))), 'the engine holds only the kept indexes');
+            $this->assertSame($keys === [] ? null : [$second], $this->schemaColumns($database, $survivor, 'with_relationship'));
+        }
+    }
+
+    /**
+     * @return array<string, array{Closure(): Adapter, Relationship, string}>
+     */
+    public static function selfReferencingCollections(): array
+    {
+        $relationships = [
+            'one to one' => [Relationship::oneToOne(relatedCollection: 'books', twoWay: true, key: 'next', twoWayKey: 'previous'), 'next'],
+            'one to many' => [Relationship::oneToMany(relatedCollection: 'books', twoWay: true, key: 'children', twoWayKey: 'parent'), 'parent'],
+            'many to one' => [Relationship::manyToOne(relatedCollection: 'books', twoWay: true, key: 'parent', twoWayKey: 'children'), 'parent'],
+        ];
+
+        $cases = [];
+        foreach (self::adapters() as $adapterName => [$adapter]) {
+            foreach ($relationships as $relationshipName => [$relationship, $valued]) {
+                $cases["{$adapterName} {$relationshipName}"] = [$adapter, $relationship, $valued];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('selfReferencingCollections')]
+    public function testDeletingASelfReferencingCollectionShrinksOnlyTheOtherCollection(Closure $adapter, Relationship $relationship, string $valued): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', $relationship);
+        $database->createRelationship('books', Relationship::oneToMany(relatedCollection: 'authors', twoWay: true, key: 'authors', twoWayKey: 'book'));
+        $database->createIndex('books', Index::unique(key: 'link_title', attributes: [$valued, 'title']));
+        $database->createIndex('authors', Index::key(key: 'book_name', attributes: ['book', 'name']));
+        $database->createDocument('books', new Document([Document::ID => 'root', 'title' => 'Root']));
+        $database->createDocument('books', new Document([Document::ID => 'middle', 'title' => 'Same', $valued => 'root']));
+        $database->createDocument('books', new Document([Document::ID => 'leaf', 'title' => 'Same', $valued => 'middle']));
+        $database->createDocument('authors', new Document([Document::ID => 'ada', 'name' => 'Ada', 'book' => 'leaf']));
+
+        $database->deleteCollection('books');
+
+        $this->assertNull($database->silent(fn (): ?Collection => $database->findCollection('books')), 'the indexes of the deleted collection are never rebuilt into a duplicate');
+        $this->assertSame(['name'], $this->attributeKeys($database, 'authors'));
+        $this->assertSame(['book_name'], $this->indexKeys($database, 'authors'));
+        $this->assertSame(['name'], $this->indexAttributes($database, 'authors', 'book_name'));
+        $this->assertSame(1, $database->count('authors'), 'the related documents are kept');
+
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame(['name'], $this->schemaColumns($database, 'authors', 'book_name'));
+            $this->assertNull($this->schemaColumns($database, 'authors', '_index_book'));
+        }
+    }
+
+    private static function cascading(RelationshipType $type, bool $twoWay, string $key, string $twoWayKey): Relationship
+    {
+        return match ($type) {
+            RelationshipType::OneToOne => Relationship::oneToOne(relatedCollection: 'authors', key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::OneToMany => Relationship::oneToMany(relatedCollection: 'authors', key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::ManyToOne => Relationship::manyToOne(relatedCollection: 'authors', key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+            RelationshipType::ManyToMany => Relationship::manyToMany(relatedCollection: 'authors', key: $key, twoWay: $twoWay, twoWayKey: $twoWayKey),
+        };
     }
 }

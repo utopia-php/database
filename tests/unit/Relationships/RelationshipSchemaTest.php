@@ -1284,4 +1284,66 @@ final class RelationshipSchemaTest extends TestCase
 
         return $this->memory(['deleteRelationship' => static fn (): never => throw new NotFoundException('Relationship not found in the schema')]);
     }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testFlippingASelfRelationshipOneWayWhileRenamingItRebuildsItsIndexUnderTheNewKey(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'books', key: 'sequel', twoWay: true, twoWayKey: 'prequel'));
+        $database->createIndex('books', Index::key(key: 'series', attributes: ['sequel', 'prequel']));
+
+        $database->updateRelationship('books', 'sequel', new Update(key: 'next', twoWay: false));
+
+        $this->assertSame(['next'], $this->indexAttributes($database, 'books', 'series'));
+        $this->assertSame(['next'], $this->indexAttributes($database, 'books', '_index_next'));
+        $this->assertSame(['prequel'], $this->indexAttributes($database, 'books', '_index_prequel'));
+        if ($database->getAdapter() instanceof SQLite) {
+            $this->assertSame(['next'], $this->schemaColumns($database, 'books', 'series'));
+        }
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testAOneWayFlipTheAdapterRefusesToRenameKeepsTheChildIndexes(Closure $adapter): void
+    {
+        $database = $this->database($this->refusingUpdates($adapter()));
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', key: 'author', twoWay: true, twoWayKey: 'book'));
+        $database->createIndex('authors', Index::key(key: 'name_book', attributes: ['name', 'book']));
+        $indexes = $this->indexDefinitions($database, 'authors');
+        $schemaIndexes = $this->schemaIndexIds($database, 'authors');
+
+        try {
+            $database->updateRelationship('books', 'author', new Update(key: 'writer', twoWay: false));
+            $this->fail('a rename the adapter refuses must fail the flip');
+        } catch (RefusedException $error) {
+            $this->assertSame("Failed to update relationship 'author'", $error->getMessage());
+        }
+
+        $this->assertTrue($this->relationship($database, 'authors', 'book')->twoWay);
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'authors'));
+        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'authors'));
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testATwoWayKeyFlippedOneWayAndBackCanBeRenamed(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', key: 'author', twoWay: true, twoWayKey: 'book'));
+        $database->updateRelationship('books', 'author', new Update(twoWay: false));
+        $database->updateRelationship('books', 'author', new Update(twoWay: true));
+
+        $database->updateRelationship('books', 'author', new Update(twoWayKey: 'x'));
+
+        $this->assertSame('x', $this->relationship($database, 'books', 'author')->twoWayKey);
+        $this->assertSame(['x'], $this->indexAttributes($database, 'authors', '_index_x'));
+        $this->assertNull($this->index($database, 'authors', '_index_book'));
+    }
 }

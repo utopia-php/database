@@ -397,7 +397,7 @@ final class RelationshipIndexTest extends TestCase
 
         $this->assertFalse($this->relationship($database, 'books', 'author')?->twoWay);
         $this->assertFalse($this->relationship($database, 'authors', 'book')?->twoWay);
-        $this->assertSame(['by_name', 'book_name', 'unique_name'], $this->indexKeys($database, 'authors'), 'every child index on the child key is shrunk or dropped in its place, the relationship index included');
+        $this->assertSame(['_index_book', 'by_name', 'book_name', 'unique_name'], $this->indexKeys($database, 'authors'), 'every user index on the child key is shrunk or dropped in its place, the relationship index kept');
         $shrunk = $this->index($database, 'authors', 'book_name');
         $this->assertNotNull($shrunk);
         $this->assertSame(IndexType::Key, $shrunk->type);
@@ -408,10 +408,9 @@ final class RelationshipIndexTest extends TestCase
         $this->assertSame(['author'], $this->index($database, 'books', '_index_author')?->attributes);
 
         if ($this->isPhysical($database)) {
-            $this->assertNull($this->schemaIndex($database, 'authors', '_index_book'));
+            $this->assertSame(['book'], $this->schemaIndex($database, 'authors', '_index_book')?->columns);
             $this->assertNull($this->schemaIndex($database, 'authors', 'by_book'));
             $this->assertSame(['name'], $this->schemaIndex($database, 'authors', 'book_name')?->columns);
-            $this->assertNotContains('book', $this->schemaIndexedColumns($database, 'authors'), 'no index in the schema is left on the child column');
             $this->assertSame(['author'], $this->schemaIndex($database, 'books', '_index_author')?->columns);
         }
 
@@ -437,7 +436,7 @@ final class RelationshipIndexTest extends TestCase
 
         $this->assertFalse($this->relationship($database, 'authors', 'mentor')?->twoWay);
         $this->assertFalse($this->relationship($database, 'authors', 'mentee')?->twoWay);
-        $this->assertSame(['_index_mentor', 'mentee_name', 'mentor_mentee'], $this->indexKeys($database, 'authors'), 'only the indexes on the child key change, each in its place');
+        $this->assertSame(['_index_mentor', '_index_mentee', 'mentee_name', 'mentor_mentee'], $this->indexKeys($database, 'authors'), 'only the user indexes on the child key change, each in its place');
         $this->assertSame(IndexType::Unique, $this->index($database, 'authors', '_index_mentor')?->type);
         $this->assertSame(['mentor'], $this->index($database, 'authors', '_index_mentor')->attributes);
         $this->assertSame(['name'], $this->index($database, 'authors', 'mentee_name')?->attributes);
@@ -448,11 +447,10 @@ final class RelationshipIndexTest extends TestCase
         $this->assertSame([OrderDirection::Desc], $shrunk->orders);
 
         if ($this->isPhysical($database)) {
-            $this->assertNull($this->schemaIndex($database, 'authors', '_index_mentee'));
+            $this->assertSame(['mentee'], $this->schemaIndex($database, 'authors', '_index_mentee')?->columns);
             $this->assertSame(['mentor'], $this->schemaIndex($database, 'authors', '_index_mentor')?->columns);
             $this->assertSame(['name'], $this->schemaIndex($database, 'authors', 'mentee_name')?->columns);
             $this->assertSame(['mentor'], $this->schemaIndex($database, 'authors', 'mentor_mentee')?->columns);
-            $this->assertNotContains('mentee', $this->schemaIndexedColumns($database, 'authors'));
         }
 
         $this->assertIndexRefused(\sprintf(self::RELATED, 'mentee'), fn () => $database->createIndex('authors', Index::key(key: 'by_mentee', attributes: ['mentee'])));
@@ -528,13 +526,13 @@ final class RelationshipIndexTest extends TestCase
 
         $this->assertFalse($this->relationship($database, 'books', 'author')?->twoWay);
         $this->assertFalse($this->relationship($database, 'authors', 'book')?->twoWay);
-        $this->assertSame(['by_name'], $this->indexKeys($database, 'authors'), 'the unique index is dropped although the remaining names repeat');
+        $this->assertSame(['_index_book', 'by_name'], $this->indexKeys($database, 'authors'), 'the user unique index is dropped although the remaining names repeat');
         $this->assertSame(['_index_author'], $this->indexKeys($database, 'books'));
         $this->assertSame(2, $database->count('authors'), 'the documents are kept');
 
         if ($this->isPhysical($database)) {
             $this->assertNull($this->schemaIndex($database, 'authors', 'name_book'));
-            $this->assertNull($this->schemaIndex($database, 'authors', '_index_book'));
+            $this->assertSame(['book'], $this->schemaIndex($database, 'authors', '_index_book')?->columns);
             $this->assertSame(['name'], $this->schemaIndex($database, 'authors', 'by_name')?->columns);
         }
     }

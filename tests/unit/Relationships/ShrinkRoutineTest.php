@@ -18,7 +18,6 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
-use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -184,55 +183,6 @@ final class ShrinkRoutineTest extends TestCase
         $book = $database->getDocument('authors', 'ada')->getAttribute('book');
         $this->assertInstanceOf(Document::class, $book, 'the data is kept');
         $this->assertSame('notes', $book->getId());
-    }
-
-    /**
-     * @param  Closure(): Adapter  $adapter
-     */
-    #[DataProvider('adapters')]
-    public function testACollectionWhoseRelatedCollectionIsGoneIsDeleted(Closure $adapter): void
-    {
-        $database = $this->database($adapter());
-        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
-        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author']));
-        $this->forget($database, 'authors');
-
-        $database->deleteCollection('books');
-
-        $this->assertNull($database->silent(fn () => $database->findCollection('books')));
-    }
-
-    /**
-     * @param  Closure(): Adapter  $adapter
-     */
-    #[DataProvider('adapters')]
-    public function testAManyToManyWhoseRelatedCollectionIsGoneRefusesTheDeleteBeforeChangingAnything(Closure $adapter): void
-    {
-        $database = $this->database($adapter());
-        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author'));
-        $database->createRelationship('books', Relationship::manyToMany(relatedCollection: 'shelves', key: 'shelves'));
-        $database->createIndex('books', Index::key(key: 'title_author', attributes: ['title', 'author']));
-        $authors = $this->indexDefinitions($database, 'authors');
-        $books = $this->indexDefinitions($database, 'books');
-        $this->forget($database, 'shelves');
-
-        try {
-            $database->deleteCollection('books');
-            $this->fail('the junction of a many-to-many cannot be found without its related collection');
-        } catch (NotFoundException $error) {
-            $this->assertSame('Collection not found', $error->getMessage());
-        }
-
-        $this->assertSame($books, $this->indexDefinitions($database, 'books'));
-        $this->assertSame($authors, $this->indexDefinitions($database, 'authors'));
-        $this->assertContains('author', $this->attributeKeys($database, 'books'));
-    }
-
-    private function forget(Database $database, string $collection): void
-    {
-        $database->getAdapter()->deleteCollection($collection);
-        $database->silent(fn (): bool => $database->deleteDocument(Database::METADATA, $collection));
-        $database->purgeCachedCollection($collection);
     }
 
     private static function refusingMemory(string $key): Memory

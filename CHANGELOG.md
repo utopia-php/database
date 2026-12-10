@@ -11,13 +11,21 @@
   `Cannot index relationship "{key}": its value is stored in a junction collection.`,
   `Cannot index relationship "{key}": its value is stored on the related collection.` or
   `Cannot index relationship "{key}": its relationship definition is missing.`
+- `Index::withAttributes()`, `IndexDefinition::isValidStored()`, `IndexDefinition::checkRelationshipIndexes()` and
+  `Adapter::getSharedIndexes()`, the keys of the indexes other tenants' definitions of a collection list.
 
 ### Changed
 
 - A relationship attribute counts toward the maximum index length as `Database::LENGTH_KEY` instead of 1.
 - `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` and a one-way `updateRelationship()` delete each
-  user unique index that names the departing key and shrink every other one, deleting one left empty or a duplicate.
+  unique index that names the departing key and shrink every other one, deleting one left empty or a duplicate. A
+  one-way `updateRelationship()` that keeps the key keeps its generated `_index_` index, as before.
+- Under shared tables that shrink leaves the engine index of a key another tenant's definition still lists on
+  MariaDB, MySQL, MongoDB, Redis and Memory, which name an index by its key alone; only this tenant's list changes.
+- `updateAttribute()` revalidates only the indexes that name the attribute, with `isValidStored()`, so a stored index
+  is not refused for being identical to another.
 - `updateRelationship()` with a new `key` or `twoWayKey` renames it inside the indexes that name it, on every adapter.
+- `Adapter\Redis::renameAttribute()` renames the attribute inside the indexes that name it.
 - A two-way relationship of a collection to itself can be created and deleted; its `key` and `twoWayKey` must differ.
 
 ## 8.1.4

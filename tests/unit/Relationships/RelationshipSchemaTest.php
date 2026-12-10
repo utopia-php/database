@@ -1048,7 +1048,11 @@ final class RelationshipSchemaTest extends TestCase
             $database->deleteRelationship('books', 'author');
             $this->fail('a failed definition write must fail the delete');
         } catch (DatabaseException $error) {
-            $this->assertStringContainsString('rollback incomplete', $error->getMessage());
+            $metadata = "Failed to persist metadata after retries for relationship deletion 'author': the definitions could not be written";
+            $this->assertSame("Failed to restore the indexes of 'books' (rollback incomplete): the index could not be restored | Cause: {$metadata}", $error->getMessage());
+            $this->assertInstanceOf(DatabaseException::class, $error->getPrevious());
+            $this->assertSame($metadata, $error->getPrevious()->getMessage());
+            $this->assertSame($failure, $error->getPrevious()->getPrevious());
         }
 
         /** @var bool $armed */

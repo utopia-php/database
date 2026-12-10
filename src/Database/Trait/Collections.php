@@ -349,12 +349,9 @@ trait Collections
 
         $unshrink = $this->shrinkIndexes(
             $removals !== [] && $this->adapterHasFeature(Feature\Relationships::class)
-                ? $this->indexChanges(
-                    \array_map(static fn (array $keys): array => \array_values(\array_unique($keys)), $removals),
-                    $definition->getId(),
-                )
+                ? \array_map(static fn (array $keys): array => \array_values(\array_unique($keys)), $removals)
                 : [],
-            "collection deletion '{$definition->getId()}'",
+            $definition->getId(),
         );
 
         $dropped = $orphaned;

@@ -227,8 +227,8 @@ trait Attributes
             || ($updated->isSpatial() && ! $this->adapter->supports(Capability::IndexSpatialNull));
 
         $originalIndexes = $definition->indexes();
-        $indexes = $renaming ? self::renameIndexedAttribute($originalIndexes, $key, $newKey, $attributes) : $originalIndexes;
         $attributes = self::replacing($attributes, $key, $updated);
+        $indexes = $renaming ? self::renameIndexedAttribute($originalIndexes, $key, $newKey) : $originalIndexes;
 
         $this->writeAttributes($definition, $attributes);
         if ($renaming) {
@@ -381,30 +381,32 @@ trait Attributes
             }
         }
 
-        $shrinks = $this->indexChanges([$definition->getId() => [$key]]);
-        $unshrink = $this->shrinkIndexes($shrinks, "attribute deletion '{$key}'");
-
+        $restore = $this->shrinkIndexes([$definition->getId() => [$key]]);
         $definition = $this->silent(fn () => $this->getCollection($definition->getId()));
-        $this->writeAttributes($definition, \array_values(\array_filter(
-            $definition->attributes(),
-            static fn (Attribute $stored): bool => $stored->key !== $key,
-        )));
+
+        unset($attributes[$position]);
+        $this->writeAttributes($definition, \array_values($attributes));
 
         try {
             $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
         } catch (Throwable $error) {
-            $unshrink($error);
+            $restore($error);
 
             throw $error;
         }
 
         $this->updateMetadata(
             collection: $definition,
-            rollbackOperation: function () use ($definition, $attribute, $deletedInSchema, $unshrink): void {
-                self::bestEffort($deletedInSchema ? [fn () => $this->adapter->createAttribute($definition->getId(), $attribute)] : []);
-                $unshrink(null);
+            rollbackOperation: function () use ($definition, $attribute, $deletedInSchema, $restore): void {
+                try {
+                    if ($deletedInSchema) {
+                        $this->adapter->createAttribute($definition->getId(), $attribute);
+                    }
+                } finally {
+                    $restore(null);
+                }
             },
-            shouldRollback: $deletedInSchema || $shrinks !== [],
+            shouldRollback: true,
             operationDescription: "attribute deletion '{$key}'",
             silentRollback: true
         );
@@ -455,7 +457,6 @@ trait Attributes
         }
 
         $renamed = $attributes[$position]->apply(new Update(key: $new));
-        $indexes = self::renameIndexedAttribute($indexes, $old, $new, $attributes);
         $attributes = self::replacing($attributes, $old, $renamed);
 
         try {
@@ -471,7 +472,7 @@ trait Attributes
         }
 
         $this->writeAttributes($definition, $attributes);
-        $this->writeIndexList($definition, $indexes);
+        $this->writeIndexList($definition, self::renameIndexedAttribute($indexes, $old, $new));
 
         $this->updateMetadata(
             collection: $definition,
@@ -892,30 +893,19 @@ trait Attributes
 
     /**
      * @param  list<Index>  $indexes
-     * @param  list<Attribute>  $attributes
      * @return list<Index>
      *
      * @throws IndexException
      */
-    private static function renameIndexedAttribute(array $indexes, string $old, string $new, array $attributes = []): array
+    private static function renameIndexedAttribute(array $indexes, string $old, string $new): array
     {
-        $keys = [];
-        $object = false;
-        foreach ($attributes as $attribute) {
-            $keys[$attribute->key] = true;
-            $object = $object || ($attribute->key === $old && $attribute->type === ColumnType::Object);
-        }
-
-        $rename = static fn (string $indexed): string => match (true) {
-            $indexed === $old => $new,
-            $object && \str_starts_with($indexed, $old.'.') && ! isset($keys[$indexed]) => $new.\substr($indexed, \strlen($old)),
-            default => $indexed,
-        };
-
         $renamed = [];
         foreach ($indexes as $index) {
-            $indexed = \array_map($rename, $index->attributes);
-            $renamed[] = $indexed === $index->attributes ? $index : $index->withAttributes($indexed);
+            $attributes = \array_map(
+                static fn (string $attribute): string => \strcasecmp($attribute, $old) === 0 ? $new : $attribute,
+                $index->attributes,
+            );
+            $renamed[] = $attributes === $index->attributes ? $index : $index->withAttributes($attributes);
         }
 
         return $renamed;

@@ -380,11 +380,10 @@ trait Relationships
         try {
             $unshrink = $this->shrinkIndexes(
                 $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay
-                    ? $this->indexChanges($side === RelationshipSide::Parent
+                    ? ($side === RelationshipSide::Parent
                         ? [$relatedCollectionId => [$oldTwoWayKey]]
                         : [$collectionId => [$key]])
                     : [],
-                "relationship update '{$key}'",
             );
         } catch (Throwable $error) {
             self::bestEffort([$reverseAdapter]);
@@ -519,7 +518,7 @@ trait Relationships
             ? [$collection->getId() => [$key, $twoWayKey]]
             : [$collection->getId() => [$key], $relatedCollection->getId() => [$twoWayKey]];
 
-        $unshrink = $this->shrinkIndexes($this->indexChanges($removals, $deleting), "relationship deletion '{$key}'");
+        $unshrink = $this->shrinkIndexes($removals, $deleting);
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];

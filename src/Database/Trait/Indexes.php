@@ -400,9 +400,6 @@ trait Indexes
     }
 
     /**
-     * Takes removed attributes out of the indexes of each collection. An index left on no attribute, a unique
-     * index, and one identical to another are dropped; every other is rebuilt on the attributes it has left.
-     *
      * @param  array<string, list<string>>  $removals  The removed attribute keys, by collection
      * @param  ?string  $deleting  The collection being deleted, whose indexes are dropped and none rebuilt
      * @param  list<string>  $keep  Keys of indexes left as they are

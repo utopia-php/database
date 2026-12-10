@@ -333,10 +333,11 @@ trait Relationships
         [$childCollectionId, $childKey, $newChildKey] = $side === RelationshipSide::Parent
             ? [$relatedCollectionId, $oldTwoWayKey, $newTwoWayKey]
             : [$collectionId, $key, $newKey];
-        $restore = $this->shrinkIndexes(
+        [, $restore] = $this->shrinkIndexes(
             $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay ? [$childCollectionId => [$childKey]] : [],
             // The adapter leaves the column of a one-way child under its old key, so its index cannot follow a rename.
             keep: $childKey === $newChildKey ? [self::RELATIONSHIP_INDEX_PREFIX.$childKey] : [],
+            store: true,
         );
 
         $adapterUpdated = false;
@@ -522,7 +523,7 @@ trait Relationships
 
         $removals = [$collection->getId() => [$key]];
         $removals[$relatedCollection->getId()][] = $twoWayKey;
-        $restore = $this->shrinkIndexes($removals, $deleting);
+        [$shrunk, $restore] = $this->shrinkIndexes($removals, $deleting);
 
         /** @var list<callable(): mixed> $restores */
         $restores = [];
@@ -548,7 +549,9 @@ trait Relationships
         $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
         $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
         $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
+        $this->writeIndexList($collection, $shrunk[$collection->getId()]);
         $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
+        $this->writeIndexList($relatedCollection, $shrunk[$relatedCollection->getId()]);
 
         try {
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);

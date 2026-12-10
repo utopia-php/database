@@ -232,7 +232,7 @@ trait Attributes
 
         $this->writeAttributes($definition, $attributes);
         if ($renaming) {
-            $this->writeIndexList($definition, $indexes);
+            $this->writeIndexes($definition, $indexes);
         }
 
         if (
@@ -381,11 +381,11 @@ trait Attributes
             }
         }
 
-        $restore = $this->shrinkIndexes([$definition->getId() => [$key]]);
-        $definition = $this->silent(fn () => $this->getCollection($definition->getId()));
+        [$shrunk, $restore] = $this->shrinkIndexes([$definition->getId() => [$key]]);
 
         unset($attributes[$position]);
         $this->writeAttributes($definition, \array_values($attributes));
+        $this->writeIndexes($definition, $shrunk[$definition->getId()]);
 
         try {
             $deletedInSchema = $this->deleteAttributeFromSchema($definition->getId(), $key);
@@ -398,12 +398,19 @@ trait Attributes
         $this->updateMetadata(
             collection: $definition,
             rollbackOperation: function () use ($definition, $attribute, $deletedInSchema, $restore): void {
-                try {
-                    if ($deletedInSchema) {
+                $failure = null;
+                if ($deletedInSchema) {
+                    try {
                         $this->adapter->createAttribute($definition->getId(), $attribute);
+                    } catch (Throwable $error) {
+                        $failure = $error;
                     }
-                } finally {
-                    $restore(null);
+                }
+
+                $restore($failure);
+
+                if ($failure !== null) {
+                    throw $failure;
                 }
             },
             shouldRollback: true,
@@ -472,7 +479,7 @@ trait Attributes
         }
 
         $this->writeAttributes($definition, $attributes);
-        $this->writeIndexList($definition, self::renameIndexedAttribute($indexes, $old, $new));
+        $this->writeIndexes($definition, self::renameIndexedAttribute($indexes, $old, $new));
 
         $this->updateMetadata(
             collection: $definition,
@@ -932,6 +939,17 @@ trait Attributes
         $definition->setAttribute(
             self::COLLECTION_ATTRIBUTES,
             \array_map(static fn (Attribute $attribute): Document => $attribute->toDocument(), $attributes),
+        );
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     */
+    private function writeIndexes(Collection $definition, array $indexes): void
+    {
+        $definition->setAttribute(
+            self::COLLECTION_INDEXES,
+            \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes),
         );
     }
 

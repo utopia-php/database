@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Adapter;
 
+use Closure;
 use DateTime as NativeDateTime;
 use DateTimeZone;
 use Exception;
@@ -1259,14 +1260,27 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * Renames the stored relationship fields and rebuilds the user indexes over them. Under shared tables a rename
-     * moves only the documents of the tenant whose definition it is; another tenant's definition, documents and
-     * engine indexes stay as they are. A user index another tenant's definition lists is neither dropped nor rebuilt:
-     * it stays on the old field and keeps serving that tenant, so it does not cover the renamed documents. On failure
-     * the indexes rebuilt are put back and the fields renamed back before the error is rethrown; a rollback step that
-     * fails is reported as an incomplete rollback.
+     * Renames the stored relationship fields and rebuilds the user indexes over them. Each collection the rename
+     * touches, the junction of a many-to-many relationship or else this collection then the related one, has its
+     * fields renamed and then each user index over a renamed field dropped and created on the new field. The
+     * junction's indexes are not rebuilt and relationship indexes are left to renameIndex.
      *
-     * @throws DatabaseException When a step of the rollback fails
+     * The definition of every collection renamed is read once, before any write, as are a many-to-many relationship's
+     * two collections to name its junction. Under shared tables a definition is the row of the adapter's tenant, else
+     * the row without a tenant, else the update fails with "Collection not found" before any write. The definition's
+     * tenant owns its collection's rename: only that tenant's documents move, or every document when the definition
+     * has no tenant. A user index this method would rebuild that another tenant's definition lists is neither dropped
+     * nor rebuilt: it stays on the old field and keeps serving that tenant, so it does not cover the renamed
+     * documents. That does not hold for the relationship index: renameIndex drops and recreates it for every tenant.
+     *
+     * Each write is added to an undo log before it runs: the field rename of a collection, the rebuild of an index. On
+     * failure the log is walked in strict reverse, every step attempted although another fails: an index is dropped
+     * if present and created as the engine held it before, its create skipped when the drop fails; a field rename is
+     * reversed field by field on the owner's documents that hold the new field and not the original. With every step
+     * done the error is rethrown unchanged.
+     *
+     * @throws DatabaseException When a step of the rollback fails, naming the collection ids of the failed steps, with
+     *                           the error as its previous; or under shared tables when a definition is missing
      * @throws Exception
      */
     #[\Override]
@@ -1320,37 +1334,86 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 if ($renamesTwoWayKey) {
                     $junction[$twoWayKey] = $newTwoWayKey;
                 }
+                if ($junction !== []) {
+                    $renames[$this->getJunctionId($collection, $relatedCollection, $side)] = $junction;
+                }
                 break;
         }
 
-        $owner = $this->sharedTables
-            ? $this->getDocument(new Document([Document::ID => Database::METADATA]), $collection)->getTenant()
-            : null;
+        /** @var array<string, Document> $definitions */
+        $definitions = [];
+        foreach (\array_keys($renames) as $collectionId) {
+            $definitions[$collectionId] = $this->getDefinition((string) $collectionId);
+        }
 
-        /** @var list<array{string, array<string, string>}> $renamed */
-        $renamed = [];
-        /** @var list<array{string, Index, array<string, string>}> $rebuilt */
-        $rebuilt = [];
+        /** @var list<array{string, list<Closure(): void>}> $undo */
+        $undo = [];
 
         try {
-            if ($junction !== []) {
-                $name = $this->getJunctionName($collection, $relatedCollection, $side);
-                $renamed[] = [$name, $junction];
-                $this->renameFields($name, $junction, $owner);
-            }
-
             foreach ($renames as $collectionId => $fields) {
                 $collectionId = (string) $collectionId;
+                $definition = $definitions[$collectionId];
+                $owner = $this->sharedTables ? $definition->getTenant() : null;
                 $name = $this->getNamespace().'_'.$this->filter($collectionId);
-                $renamed[] = [$name, $fields];
+
+                $restores = [];
+                foreach ($fields as $original => $renamed) {
+                    $original = (string) $original;
+                    $restores[] = fn () => $this->restoreField($name, $original, $renamed, $owner);
+                }
+                $undo[] = [$collectionId, $restores];
                 $this->renameFields($name, $fields, $owner);
-                $this->rebuildIndexes($collectionId, $fields, $rebuilt);
+
+                if ($junction === []) {
+                    $this->rebuildIndexes($collectionId, $definition, $fields, $owner, $undo);
+                }
             }
         } catch (Throwable $error) {
-            $this->compensateRelationshipUpdate($renamed, $rebuilt, $owner, $error);
+            $this->compensateRelationshipUpdate($undo, $error);
         }
 
         return true;
+    }
+
+    /**
+     * The definition of a collection. Under shared tables it is the row of the adapter's tenant, else the row without a
+     * tenant, whichever order the engine returns them in.
+     *
+     * @throws DatabaseException When tables are shared and neither row exists
+     */
+    private function getDefinition(string $collection): Document
+    {
+        $metadata = new Document([Document::ID => Database::METADATA]);
+        $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
+        $filters = $this->applyTenantFilter([Storage::UID => $collection], Database::METADATA);
+
+        try {
+            /** @var stdClass $cursor */
+            $cursor = $this->client->find($name, $filters, $this->getTransactionOptions())->cursor;
+            /** @var array<mixed> $rows */
+            $rows = $cursor->firstBatch ?? [];
+        } catch (MongoException $exception) {
+            throw $this->processException($exception);
+        }
+
+        $definitions = \array_map(fn (mixed $row): Document => $this->documentFromRow($metadata, $row), $rows);
+
+        if (! $this->sharedTables) {
+            return $definitions[0] ?? new Document([]);
+        }
+
+        $tenant = $this->getTenant();
+        $unowned = null;
+        foreach ($definitions as $definition) {
+            if ($definition->getTenant() === $tenant) {
+                return $definition;
+            }
+            if ($definition->getTenant() === null) {
+                $unowned ??= $definition;
+            }
+        }
+
+        return $unowned ?? throw new DatabaseException('Collection not found');
     }
 
     /**
@@ -1371,20 +1434,20 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * Renames a field back on the owner's documents that have the new field and not the old one, so it can run again
-     * and never overwrites a document the forward rename did not reach.
+     * Renames a field back on the owner's documents that have the renamed field and not the original, so it can run
+     * again and never overwrites a document the forward rename did not reach.
      *
      * @throws Exception
      */
-    private function restoreField(string $name, string $from, string $to, int|string|null $owner): void
+    private function restoreField(string $name, string $original, string $renamed, int|string|null $owner): void
     {
-        $from = $this->escapeMongoFieldName($from);
-        $to = $this->escapeMongoFieldName($to);
+        $original = $this->escapeMongoFieldName($original);
+        $renamed = $this->escapeMongoFieldName($renamed);
 
         $this->getClient()->update(
             $name,
-            [$to => ['$exists' => true], $from => ['$exists' => false]] + self::ownedBy($owner),
-            ['$rename' => [$to => $from]],
+            [$renamed => ['$exists' => true], $original => ['$exists' => false]] + self::ownedBy($owner),
+            ['$rename' => [$renamed => $original]],
             multi: true,
         );
     }
@@ -1398,54 +1461,80 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * The metadata names either side of each rename: the old field going forward, the target when a rename is
-     * reversed after the metadata was restored. Relationship indexes are left to renameIndex. Under shared tables a
-     * user index another tenant's definition lists is neither dropped nor rebuilt: it stays on the old field and keeps
-     * serving that tenant, and therefore does not cover the renaming tenant's renamed documents.
+     * Rebuilds each user index of the definition whose fields the renames move. The metadata may name either side of
+     * a rename: the original field going forward, the renamed one when the Database layer reverses a rename after
+     * restoring the metadata. So the index the engine holds is the one the metadata lists with each renamed field
+     * mapped back to its original, and the index rebuilt is the one with each original mapped to its renamed field;
+     * an index whose two match is left as it is. An index another tenant's definition lists is neither dropped nor
+     * rebuilt.
      *
-     * @param  array<string, string>  $renames
-     * @param  list<array{string, Index, array<string, string>}>  $rebuilt  The collection, index as the metadata lists
-     *                                                                      it and its attribute types of each index
-     *                                                                      dropped for a rebuild, added before the drop
+     * @param  array<string, string>  $renames  The renamed field of each original
+     * @param  list<array{string, list<Closure(): void>}>  $undo  The undo log, which each rebuild is added to before
+     *                                                            its index is dropped
      *
      * @throws Exception
      */
-    private function rebuildIndexes(string $collection, array $renames, array &$rebuilt): void
+    private function rebuildIndexes(string $collection, Document $definition, array $renames, int|string|null $owner, array &$undo): void
     {
-        $metadata = $this->getDocument(new Document([Document::ID => Database::METADATA]), $collection);
-        $shared = $this->getSharedIndexes($collection, $metadata->getTenant());
+        $shared = $this->getSharedIndexes($collection, $owner);
+
+        $originals = [];
+        foreach ($renames as $original => $renamed) {
+            $originals[$renamed] = (string) $original;
+        }
 
         $types = [];
-        $originalTypes = [];
-        foreach (self::collectionAttributes($metadata) as $attribute) {
-            $types[$renames[$attribute->key] ?? $attribute->key] = $attribute->type->value;
-            $originalTypes[$attribute->key] = $attribute->type->value;
+        foreach (self::collectionAttributes($definition) as $attribute) {
+            $types[$attribute->key] = $attribute->type->value;
+        }
+        foreach ($originals as $renamed => $original) {
+            $type = $types[$original] ?? $types[$renamed] ?? null;
+            if ($type !== null) {
+                $types[$original] ??= $type;
+                $types[$renamed] ??= $type;
+            }
         }
 
         $generated = [];
-        foreach ($renames as $from => $to) {
-            $generated[] = Index::RELATIONSHIP_PREFIX.$from;
-            $generated[] = Index::RELATIONSHIP_PREFIX.$to;
+        foreach ($renames as $original => $renamed) {
+            $generated[] = Index::RELATIONSHIP_PREFIX.$original;
+            $generated[] = Index::RELATIONSHIP_PREFIX.$renamed;
         }
 
-        foreach (self::collectionIndexes($metadata) as $index) {
-            $attributes = \array_map(static fn (string $attribute): string => $renames[$attribute] ?? $attribute, $index->attributes);
-
-            if (
-                \in_array($index->key, $generated, true)
-                || ($attributes === $index->attributes && \array_intersect($attributes, $renames) === [])
-            ) {
+        foreach (self::collectionIndexes($definition) as $index) {
+            if (\in_array($index->key, $generated, true) || \in_array(\strtolower($index->key), $shared, true)) {
                 continue;
             }
 
-            if (\in_array(\strtolower($index->key), $shared, true)) {
+            $held = self::renameIndexed($index->attributes, $originals);
+            $rebuilt = self::renameIndexed($index->attributes, $renames);
+            if ($held === $rebuilt) {
                 continue;
             }
 
-            $rebuilt[] = [$collection, $index, self::indexTypes($index->attributes, $originalTypes)];
+            $original = $index->withAttributes($held);
+            $undo[] = [$collection, [fn () => $this->restoreIndex($collection, $original, self::indexTypes($held, $types))]];
             $this->deleteIndex($collection, $index->key);
-            $this->createIndex($collection, $index->withAttributes($attributes), self::indexTypes($attributes, $types));
+            $this->createIndex($collection, $index->withAttributes($rebuilt), self::indexTypes($rebuilt, $types));
         }
+    }
+
+    /**
+     * The indexed attributes with each attribute, or the attribute an object path starts with, renamed.
+     *
+     * @param  list<string>  $attributes
+     * @param  array<string, string>  $renames
+     * @return list<string>
+     */
+    private static function renameIndexed(array $attributes, array $renames): array
+    {
+        return \array_map(static function (string $attribute) use ($renames): string {
+            $parts = \explode('.', $attribute, 2);
+
+            return isset($renames[$parts[0]])
+                ? \implode('.', [$renames[$parts[0]], ...\array_slice($parts, 1)])
+                : $attribute;
+        }, $attributes);
     }
 
     /**
@@ -1469,38 +1558,29 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * Puts back the indexes a relationship update rebuilt, in reverse, then renames its fields back, every step
-     * attempted although another fails.
+     * Walks the undo log of a relationship update in strict reverse, every compensating action attempted although
+     * another fails.
      *
-     * @param  list<array{string, array<string, string>}>  $renamed  The engine collection and renames of each field
-     *                                                               rename attempted
-     * @param  list<array{string, Index, array<string, string>}>  $rebuilt  The collection, original index and its
-     *                                                                      attribute types of each index dropped
+     * @param  list<array{string, list<Closure(): void>}>  $undo  The collection id and compensating actions of each
+     *                                                            step, in the order the steps ran
      *
-     * @throws DatabaseException When a step fails, with the error as its previous
-     * @throws Throwable The error, when every step succeeds
+     * @throws DatabaseException When an action fails, naming the collection ids of the failed steps, with the error as
+     *                           its previous
+     * @throws Throwable The error, when every action succeeds
      */
-    private function compensateRelationshipUpdate(array $renamed, array $rebuilt, int|string|null $owner, Throwable $error): never
+    private function compensateRelationshipUpdate(array $undo, Throwable $error): never
     {
         $failed = [];
         $failure = null;
 
-        foreach (\array_reverse($rebuilt) as [$collection, $index, $types]) {
-            try {
-                $this->dropIndexIfPresent($collection, $index->key);
-                $this->createIndex($collection, $index, $types);
-            } catch (Throwable $exception) {
-                $failed[] = $this->getNamespace().'_'.$this->filter($collection);
-                $failure ??= $exception;
-            }
-        }
-
-        foreach (\array_reverse($renamed) as [$name, $fields]) {
-            foreach ($fields as $from => $to) {
+        foreach (\array_reverse($undo) as [$collection, $actions]) {
+            foreach ($actions as $action) {
                 try {
-                    $this->restoreField($name, (string) $from, $to, $owner);
+                    $action();
                 } catch (Throwable $exception) {
-                    $failed[] = $name;
+                    if (! \in_array($collection, $failed, true)) {
+                        $failed[] = $collection;
+                    }
                     $failure ??= $exception;
                 }
             }
@@ -1510,7 +1590,23 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             throw $error;
         }
 
-        throw new DatabaseException("Failed to restore the fields and indexes of '".\implode("', '", \array_values(\array_unique($failed)))."' (rollback incomplete): ".$failure->getMessage().' | Cause: '.$error->getMessage(), previous: $error);
+        $message = "Failed to restore the fields and indexes of '".\implode("', '", $failed)."' (rollback incomplete): ".$failure->getMessage();
+        $message .= ' | Cause: '.$error->getMessage();
+
+        throw new DatabaseException($message, previous: $error);
+    }
+
+    /**
+     * Drops the index if the engine holds it and creates it as given; a drop that fails otherwise skips the create.
+     *
+     * @param  array<string, string>  $types
+     *
+     * @throws Exception
+     */
+    private function restoreIndex(string $collection, Index $index, array $types): void
+    {
+        $this->dropIndexIfPresent($collection, $index->key);
+        $this->createIndex($collection, $index, $types);
     }
 
     /**
@@ -1583,16 +1679,37 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private function getJunctionName(string $collection, string $relatedCollection, RelationshipSide $side): string
     {
         $metadataCollection = new Document([Document::ID => Database::METADATA]);
-        $collectionDocument = $this->getDocument($metadataCollection, $collection);
-        $relatedCollectionDocument = $this->getDocument($metadataCollection, $relatedCollection);
 
-        if ($collectionDocument->isEmpty() || $relatedCollectionDocument->isEmpty()) {
+        return $this->getNamespace().'_'.$this->filter(self::junctionId(
+            $this->getDocument($metadataCollection, $collection),
+            $this->getDocument($metadataCollection, $relatedCollection),
+            $side,
+        ));
+    }
+
+    /**
+     * The collection id of a many-to-many relationship's junction, from the definitions {@see self::getDefinition()}
+     * reads.
+     *
+     * @throws DatabaseException
+     */
+    private function getJunctionId(string $collection, string $relatedCollection, RelationshipSide $side): string
+    {
+        return self::junctionId($this->getDefinition($collection), $this->getDefinition($relatedCollection), $side);
+    }
+
+    /**
+     * @throws DatabaseException When a definition is empty
+     */
+    private static function junctionId(Document $collection, Document $relatedCollection, RelationshipSide $side): string
+    {
+        if ($collection->isEmpty() || $relatedCollection->isEmpty()) {
             throw new DatabaseException('Collection or related collection not found');
         }
 
         return $side === RelationshipSide::Parent
-            ? $this->getNamespace().'_'.$this->filter('_'.$collectionDocument->getSequence().'_'.$relatedCollectionDocument->getSequence())
-            : $this->getNamespace().'_'.$this->filter('_'.$relatedCollectionDocument->getSequence().'_'.$collectionDocument->getSequence());
+            ? '_'.$collection->getSequence().'_'.$relatedCollection->getSequence()
+            : '_'.$relatedCollection->getSequence().'_'.$collection->getSequence();
     }
 
     /**
@@ -1884,11 +2001,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return new Document([]);
         }
 
-        /** @var array<string, mixed>|null $resultArray */
-        $resultArray = $this->client->toArray($result[0]);
-        $result = $this->replaceCharacters('_', '$', $resultArray ?? []);
-        $document = Document::fromStorage($result);
-        $document = $this->castRead($this->getReadCasts($collection), $this->supports(Capability::DefinedAttributes), $document);
+        $document = $this->documentFromRow($collection, $result[0]);
 
         // Ensure missing relationship attributes are set to null (MongoDB doesn't store null fields)
         if (! $hasProjection) {
@@ -1896,6 +2009,18 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         }
 
         return $document;
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    private function documentFromRow(Document $collection, mixed $row): Document
+    {
+        /** @var array<string, mixed>|null $array */
+        $array = $this->client->toArray($row);
+        $document = Document::fromStorage($this->replaceCharacters('_', '$', $array ?? []));
+
+        return $this->castRead($this->getReadCasts($collection), $this->supports(Capability::DefinedAttributes), $document);
     }
 
     /**

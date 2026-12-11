@@ -540,7 +540,7 @@ final class MongoAdapterPathsTest extends TestCase
             $this->renameAuthor($this->adapter());
             $this->fail('A failed index rebuild must fail the relationship update');
         } catch (DatabaseException $exception) {
-            $this->assertSame("Failed to restore the fields and indexes of '".self::BOOKS."' (rollback incomplete): the rename back failed | Cause: the index build failed", $exception->getMessage());
+            $this->assertSame("Failed to restore the fields and indexes of 'books' (rollback incomplete): the rename back failed | Cause: the index build failed", $exception->getMessage());
             $this->assertSame($failure, $exception->getPrevious());
         }
 
@@ -623,8 +623,227 @@ final class MongoAdapterPathsTest extends TestCase
         $this->assertSame(
             ['update', self::BOOKS, [], ['$rename' => ['author' => 'writer']]],
             self::summarise($this->writes())[0] ?? null,
-            'A definition without a tenant is every tenant\'s, so the rename moves every document',
+            "A definition without a tenant is every tenant's, so the rename moves every document",
         );
+        $this->assertContains([Storage::UID => 'books', Storage::TENANT => ['$ne' => null]], \array_map(self::filterOf(...), $this->argumentsOf('find')), "The indexes kept are those of every tenant's own definition");
+    }
+
+    public function testASharedTablesRenameFailsBeforeAnyWriteWhenTheTenantHasNoDefinition(): void
+    {
+        $this->replies['find'] = static fn (): stdClass => self::batch([]);
+
+        try {
+            $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+            $this->fail('A rename whose definition cannot be read must fail');
+        } catch (DatabaseException $exception) {
+            $this->assertSame('Collection not found', $exception->getMessage());
+        }
+
+        $this->assertSame([], $this->writes(), "A missing definition must not widen the rename to every tenant's documents");
+        $this->assertSame([[Storage::UID => 'books', Storage::TENANT => ['$in' => [1, null]]]], \array_map(self::filterOf(...), $this->argumentsOf('find')));
+    }
+
+    public function testASharedTablesRenamePrefersTheTenantsOwnDefinitionWhicheverRowComesFirst(): void
+    {
+        $this->replies['find'] = static fn (array $arguments): stdClass => self::isSharedIndexLookup($arguments)
+            ? self::batch([])
+            : self::batch([self::booksDefinition(null), self::booksDefinition(1)]);
+        $this->replyReady(self::booksIndexes());
+
+        $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+
+        $this->assertSame([
+            [Storage::UID => 'books', Storage::TENANT => ['$in' => [1, null]]],
+            [Storage::UID => 'books', Storage::TENANT => ['$ne' => 1]],
+        ], \array_map(self::filterOf(...), $this->argumentsOf('find')));
+        $this->assertSame([
+            ['update', self::BOOKS, [Storage::TENANT => 1], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', [Storage::TENANT, 'writer', 'title']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', [Storage::TENANT, 'writer', 'year']],
+        ], self::summarise($this->writes()), "The tenant's own definition owns the rename although the row without a tenant comes first");
+    }
+
+    public function testReversingARenameAfterTheMetadataWasRestoredRecreatesTheIndexTheEngineHeld(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $this->replyWithBooks();
+        $this->replies['createIndexes'] = self::failOnCall(1, $failure);
+
+        try {
+            $this->adapter()->updateRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'writer', twoWayKey: 'books'), RelationshipSide::Parent, new Update(key: 'author'));
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $writes = $this->writes();
+        $this->assertSame([
+            ['update', self::BOOKS, [], ['$rename' => ['writer' => 'author']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['author', 'title']],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['writer', 'title']],
+            ['update', self::BOOKS, ['author' => ['$exists' => true], 'writer' => ['$exists' => false]], ['$rename' => ['author' => 'writer']]],
+        ], self::summarise($writes), 'The metadata already names the target, so the index the engine held is the one on the renamed field');
+        $this->assertSame('string', self::partialFilterType($writes[4][2] ?? null, 'writer'), 'The recreated index types the renamed field by the attribute the metadata names');
+    }
+
+    public function testAFailedSharedIndexLookupAfterTheRenameRenamesTheFieldsBack(): void
+    {
+        $failure = new MongoException('the definitions could not be read', 1);
+        $this->replies['find'] = static fn (array $arguments): stdClass => self::isSharedIndexLookup($arguments)
+            ? throw $failure
+            : self::batch([self::booksDefinition(1)]);
+
+        try {
+            $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+            $this->fail('A failed shared index lookup must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $this->assertSame([
+            ['update', self::BOOKS, [Storage::TENANT => 1], ['$rename' => ['author' => 'writer']]],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false], Storage::TENANT => 1], ['$rename' => ['writer' => 'author']]],
+        ], self::summarise($this->writes()), 'The field renamed before the lookup failed is renamed back');
+    }
+
+    public function testARelatedCollectionRenameUnderSharedTablesIsScopedToItsOwnDefinitionsTenant(): void
+    {
+        $this->replies['find'] = static fn (array $arguments): stdClass => match (true) {
+            self::isSharedIndexLookup($arguments) => self::batch([]),
+            (self::filterOf($arguments)[Storage::UID] ?? null) === 'books' => self::batch([self::booksDefinition(1)]),
+            default => self::batch([(object) [Storage::UID => 'authors', 'indexes' => '[]', 'attributes' => '[]']]),
+        };
+        $this->replyReady(self::booksIndexes());
+
+        $this->adapter()->setSharedTables(true)->setTenant(1)->updateRelationship('authors', Relationship::oneToMany(relatedCollection: 'books', twoWay: true, key: 'books', twoWayKey: 'author'), RelationshipSide::Parent, new Update(twoWayKey: 'writer'));
+
+        $this->assertSame([
+            [Storage::UID => 'books', Storage::TENANT => ['$in' => [1, null]]],
+            [Storage::UID => 'books', Storage::TENANT => ['$ne' => 1]],
+        ], \array_map(self::filterOf(...), $this->argumentsOf('find')), "Only the renamed collection's definition is read, once");
+        $this->assertSame([
+            ['update', self::BOOKS, [Storage::TENANT => 1], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', [Storage::TENANT, 'writer', 'title']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', [Storage::TENANT, 'writer', 'year']],
+        ], self::summarise($this->writes()), "The related collection's rename is scoped to the tenant of its own definition");
+    }
+
+    public function testASelfRelationshipWhoseKeysBothChangeRenamesEachFieldBack(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $mentor = Relationship::oneToOne(relatedCollection: 'people', key: 'mentor', twoWay: true, twoWayKey: 'mentee');
+        $indexes = [
+            Index::key(key: '_index_mentor', attributes: ['mentor']),
+            Index::key(key: '_index_mentee', attributes: ['mentee']),
+            Index::unique(key: 'unique_pair', attributes: ['mentor', 'mentee']),
+        ];
+        $people = self::definition('people', [
+            Attribute::relationship('mentor', $mentor, RelationshipSide::Parent),
+            Attribute::relationship('mentee', $mentor->inverse('people'), RelationshipSide::Child),
+        ], $indexes, 1);
+        $this->replies['find'] = static fn (array $arguments): stdClass => self::batch(self::isSharedIndexLookup($arguments) ? [] : [$people]);
+        $this->replyReady($indexes);
+        $this->replies['createIndexes'] = self::failOnCall(1, $failure);
+
+        try {
+            $this->adapter()->setSharedTables(true)->setTenant(1)->updateRelationship('people', $mentor, RelationshipSide::Parent, new Update(key: 'guide', twoWayKey: 'pupil'));
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $people = self::NAMESPACE.'_people';
+        $this->assertSame([
+            ['update', $people, [Storage::TENANT => 1], ['$rename' => ['mentor' => 'guide', 'mentee' => 'pupil']]],
+            ['dropIndexes', $people, ['unique_pair']],
+            ['createIndexes', $people, 'unique_pair', [Storage::TENANT, 'guide', 'pupil']],
+            ['dropIndexes', $people, ['unique_pair']],
+            ['createIndexes', $people, 'unique_pair', [Storage::TENANT, 'mentor', 'mentee']],
+            ['update', $people, ['guide' => ['$exists' => true], 'mentor' => ['$exists' => false], Storage::TENANT => 1], ['$rename' => ['guide' => 'mentor']]],
+            ['update', $people, ['pupil' => ['$exists' => true], 'mentee' => ['$exists' => false], Storage::TENANT => 1], ['$rename' => ['pupil' => 'mentee']]],
+        ], self::summarise($this->writes()), 'Both keys of one collection are renamed in one write and renamed back field by field');
+    }
+
+    public function testAFailureInTheSecondCollectionIsUndoneBeforeTheFirst(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $book = Relationship::oneToOne(relatedCollection: 'authors', key: 'author', twoWay: true, twoWayKey: 'book');
+        $authorIndexes = [
+            Index::key(key: '_index_book', attributes: ['book']),
+            Index::unique(key: 'unique_book_name', attributes: ['book', 'name']),
+        ];
+        $authors = self::definition('authors', [
+            Attribute::string(key: 'name', size: 64),
+            Attribute::relationship('book', $book->inverse('books'), RelationshipSide::Child),
+        ], $authorIndexes, null);
+        $this->replies['find'] = static fn (array $arguments): stdClass => self::batch(match (self::filterOf($arguments)[Storage::UID] ?? null) {
+            'books' => [self::booksDefinition(null)],
+            'authors' => [$authors],
+            default => [],
+        });
+        $this->replyReady([...self::booksIndexes(), ...$authorIndexes]);
+        $this->replies['createIndexes'] = self::failOnCall(3, $failure);
+
+        try {
+            $this->adapter()->updateRelationship('books', $book, RelationshipSide::Parent, new Update(key: 'writer', twoWayKey: 'work'));
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $authors = self::NAMESPACE.'_authors';
+        $this->assertSame([
+            ['update', self::BOOKS, [], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['writer', 'title']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['writer', 'year']],
+            ['update', $authors, [], ['$rename' => ['book' => 'work']]],
+            ['dropIndexes', $authors, ['unique_book_name']],
+            ['createIndexes', $authors, 'unique_book_name', ['work', 'name']],
+            ['dropIndexes', $authors, ['unique_book_name']],
+            ['createIndexes', $authors, 'unique_book_name', ['book', 'name']],
+            ['update', $authors, ['work' => ['$exists' => true], 'book' => ['$exists' => false]], ['$rename' => ['work' => 'book']]],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['author', 'year']],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['author', 'title']],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false]], ['$rename' => ['writer' => 'author']]],
+        ], self::summarise($this->writes()), 'The undo log is walked in strict reverse, so the related collection is put back whole before this one');
+    }
+
+    public function testAFailedDropDuringTheRollbackSkipsItsCreateAndIsReportedIncomplete(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $this->replyWithBooks();
+        $this->replies['createIndexes'] = self::failOnCall(2, $failure);
+        $this->replies['dropIndexes'] = self::failOnCall(3, new MongoException('not authorized to drop the index', 13));
+
+        try {
+            $this->renameAuthor($this->adapter());
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (DatabaseException $exception) {
+            $this->assertSame("Failed to restore the fields and indexes of 'books' (rollback incomplete): not authorized to drop the index | Cause: the index build failed", $exception->getMessage());
+            $this->assertSame($failure, $exception->getPrevious());
+        }
+
+        $this->assertSame([
+            ['update', self::BOOKS, [], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['writer', 'title']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['writer', 'year']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['author', 'title']],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false]], ['$rename' => ['writer' => 'author']]],
+        ], self::summarise($this->writes()), 'An index whose drop fails is not created over it, and the rollback carries on');
     }
 
     /**
@@ -675,20 +894,66 @@ final class MongoAdapterPathsTest extends TestCase
      */
     private function replyWithBooks(int|string|null $tenant = null, array $shared = []): void
     {
+        $this->replies['find'] = static fn (array $arguments): stdClass => self::isSharedIndexLookup($arguments)
+            ? self::batch($shared === [] ? [] : [(object) ['indexes' => \json_encode(\array_map(static fn (string $key): array => ['$id' => $key], $shared))]])
+            : self::batch([self::booksDefinition($tenant)]);
+        $this->replyReady(self::booksIndexes());
+    }
+
+    /**
+     * @param  list<Index>  $indexes
+     */
+    private function replyReady(array $indexes): void
+    {
+        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => \array_map(
+            static fn (Index $index): object => (object) ['name' => $index->key, 'buildState' => 'ready'],
+            $indexes,
+        )]];
+    }
+
+    /**
+     * @param  array<mixed>  $arguments
+     */
+    private static function isSharedIndexLookup(array $arguments): bool
+    {
+        $tenant = self::filterOf($arguments)[Storage::TENANT] ?? null;
+
+        return \is_array($tenant) && \array_key_exists('$ne', $tenant);
+    }
+
+    private static function booksDefinition(int|string|null $tenant): object
+    {
         $author = Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books');
-        $attributes = [
+
+        return self::definition('books', [
             Attribute::string(key: 'title', size: 64),
             Attribute::integer(key: 'year'),
             Attribute::relationship('author', $author, RelationshipSide::Parent),
-        ];
-        $indexes = [
+        ], self::booksIndexes(), $tenant);
+    }
+
+    /**
+     * @return list<Index>
+     */
+    private static function booksIndexes(): array
+    {
+        return [
             Index::key(key: '_index_author', attributes: ['author']),
             Index::unique(key: 'unique_author_title', attributes: ['author', 'title']),
             Index::key(key: 'by_author_year', attributes: ['author', 'year']),
         ];
+    }
 
+    /**
+     * A metadata row as the engine stores it.
+     *
+     * @param  list<Attribute>  $attributes
+     * @param  list<Index>  $indexes
+     */
+    private static function definition(string $collection, array $attributes, array $indexes, int|string|null $tenant): object
+    {
         $definition = [
-            Storage::UID => 'books',
+            Storage::UID => $collection,
             'indexes' => \json_encode(\array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $indexes)),
             'attributes' => \json_encode(\array_map(static fn (Attribute $attribute): array => $attribute->toDocument()->getArrayCopy(), $attributes)),
         ];
@@ -696,13 +961,7 @@ final class MongoAdapterPathsTest extends TestCase
             $definition[Storage::TENANT] = $tenant;
         }
 
-        $this->replies['find'] = static fn (array $arguments): stdClass => \is_array(self::filterOf($arguments)[Storage::TENANT] ?? null) && \array_key_exists('$ne', self::filterOf($arguments)[Storage::TENANT])
-            ? self::batch($shared === [] ? [] : [(object) ['indexes' => \json_encode(\array_map(static fn (string $key): array => ['$id' => $key], $shared))]])
-            : self::batch([(object) $definition]);
-        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => \array_map(
-            static fn (Index $index): object => (object) ['name' => $index->key, 'buildState' => 'ready'],
-            $indexes,
-        )]];
+        return (object) $definition;
     }
 
     private function renameAuthor(Mongo $adapter): void

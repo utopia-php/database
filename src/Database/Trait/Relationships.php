@@ -935,8 +935,9 @@ trait Relationships
     }
 
     /**
-     * Restore the shrunk indexes, unless the adapter's rename could not be undone: then they are restored best effort
-     * and the rollback is reported incomplete, with the original error as its cause.
+     * Restore the shrunk indexes, unless the adapter's rename could not be undone: then they are still restored, and
+     * the rollback is reported incomplete naming the undo's failure and any restore's, with the original error as its
+     * cause.
      *
      * @param  Closure(?Throwable): void  $restore
      *
@@ -950,9 +951,14 @@ trait Relationships
             return;
         }
 
-        self::bestEffort([static fn () => $restore($error)]);
+        $message = "Failed to restore relationship '{$key}' (rollback incomplete): ".$undoFailure->getMessage();
+        try {
+            $restore(null);
+        } catch (Throwable $restoreFailure) {
+            $message .= ' | '.$restoreFailure->getMessage();
+        }
 
-        throw new DatabaseException("Failed to restore relationship '{$key}' (rollback incomplete): ".$undoFailure->getMessage().' | Cause: '.$error->getMessage(), previous: $error);
+        throw new DatabaseException($message.' | Cause: '.$error->getMessage(), previous: $error);
     }
 
     /**

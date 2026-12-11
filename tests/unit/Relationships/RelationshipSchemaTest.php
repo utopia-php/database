@@ -180,6 +180,40 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertSame(2, $calls);
     }
 
+    public function testAnIndexRestoreThatFailsAfterARefusedUndoIsReportedWithIt(): void
+    {
+        $calls = 0;
+        /** @var bool $armed */
+        $armed = false;
+        $database = $this->database($this->memory([
+            'updateRelationship' => static function () use (&$calls): ?bool {
+                return ++$calls > 1 ? false : null;
+            },
+            'createIndex' => static function (string $collection, Index $index) use (&$armed): ?bool {
+                if ($armed && $index->key === 'name_owner') {
+                    throw new RuntimeException('the unique index could not be rebuilt');
+                }
+
+                return null;
+            },
+        ]));
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'library', twoWayKey: 'owner'));
+        $database->createIndex('authors', Index::unique(key: 'name_owner', attributes: ['name', 'owner']));
+        $database->deleteIndex('books', '_index_library');
+        $armed = true;
+
+        try {
+            $database->updateRelationship('books', 'library', new Update(key: 'shelf', twoWay: false));
+            $this->fail('a flip whose relationship index is gone must fail');
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to restore relationship 'library' (rollback incomplete): Failed to rename relationship 'shelf' back to 'library' | Failed to restore the indexes of 'authors' (rollback incomplete): the unique index could not be rebuilt | Cause: Index not found", $error->getMessage());
+            $this->assertInstanceOf(NotFoundException::class, $error->getPrevious());
+            $this->assertSame('Index not found', $error->getPrevious()->getMessage());
+        }
+
+        $this->assertSame(2, $calls);
+    }
+
     public function testAFailedJunctionDefinitionUpdateRestoresBothSides(): void
     {
         $failure = new RuntimeException('the junction definition could not be written');

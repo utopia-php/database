@@ -1,7 +1,11 @@
 # Upgrading from 10.5.0 to 10.5.1
 
 10.5.1 is a patch release and needs no code change. It fixes how indexes follow a renamed or deleted attribute or
-relationship; see [CHANGELOG.md](CHANGELOG.md#1051).
+relationship and how a failed relationship update is rolled back; see [CHANGELOG.md](CHANGELOG.md#1051).
+
+On MongoDB under shared tables, `updateRelationship()` now renames the fields of the documents of the tenant that owns
+the collection's definition only. A user index that another tenant's definition lists stays on the old field, so it
+does not cover the renamed documents.
 
 # Upgrading from 10.4.1 to 10.5.0
 

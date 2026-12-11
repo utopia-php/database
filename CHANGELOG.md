@@ -2,8 +2,8 @@
 
 ## 10.5.1
 
-10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship. It needs no code change; see
-[Upgrading from 10.5.0 to 10.5.1](UPGRADE.md#upgrading-from-1050-to-1051).
+10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship and how a failed relationship update
+is rolled back. It needs no code change; see [Upgrading from 10.5.0 to 10.5.1](UPGRADE.md#upgrading-from-1050-to-1051).
 
 ### Fixed
 
@@ -18,6 +18,17 @@
 - When deleting an attribute or relationship shrinks an index on MariaDB or MySQL, a full-column index is kept beside
   a prefix-length index on the same column instead of being merged into it.
 - When reading the collection back fails after `deleteRelationship()` shrank its indexes, those indexes are restored.
+- When `updateRelationship()` renames a relationship, the adapter fails the rename and the schema cannot be read back,
+  the adapter's error is reported instead of the read's, and the child collection's indexes that making a two-way
+  one-to-one relationship one-way shrank are restored.
+- On MongoDB under shared tables, `updateRelationship()` renames the fields of the documents of the tenant that owns
+  the collection's definition only, not every tenant's; a definition without a tenant still renames them all. A user
+  index that another tenant's definition lists is left in the engine instead of rebuilt, as a one-way
+  `updateRelationship()` leaves it, so it stays on the old field and does not cover the renamed documents.
+- On MongoDB, when `updateRelationship()` fails partway through renaming the fields or rebuilding the user indexes,
+  the indexes it rebuilt are put back and the fields renamed back, on each document that holds the new field and not
+  the old, before the error is reported; a rollback step that fails is reported as an incomplete rollback with the
+  original error as its cause.
 
 ## 10.5.0
 

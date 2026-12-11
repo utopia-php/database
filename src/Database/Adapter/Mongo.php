@@ -2607,6 +2607,13 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 }
 
                 $filters = [Storage::UID => $document->getId()];
+                $sequence = null;
+                if ($oldDocument->isEmpty()) {
+                    // Every stored document has an id, so the create never matches one: it inserts, seeded with the
+                    // sequence, and fails on the unique id or sequence of a document another writer created first
+                    $sequence = $document->getSequence() ?: $this->client->createUuid();
+                    $filters = [Storage::SEQUENCE => $sequence, Storage::UID => ['$exists' => false]];
+                }
 
                 if ($this->sharedTables) {
                     $tenant = $document->getTenant() ?? $this->getTenant();
@@ -2642,7 +2649,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                     $pipeline = $this->buildOperatorPipeline($record);
                     if ($pipeline !== null) {
                         $set = $pipeline[0]['$set'];
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $set[Storage::SEQUENCE] = ['$ifNull' => ['$' . Storage::SEQUENCE, $this->client->createUuid()]];
                         }
 
@@ -2660,7 +2667,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                             $update['$unset'] = $unsetFields;
                         }
 
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $update['$setOnInsert'] = [
                                 Storage::SEQUENCE => $this->client->createUuid(),
                             ];
@@ -2820,7 +2827,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @throws TimeoutException
      */
     #[\Override]
-    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read): array
+    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read, bool $forUpdate = false): array
     {
         $name = $this->getNamespace().'_'.$this->filter($collection->getId());
         $queries = array_map(fn ($query) => clone $query, $queries);

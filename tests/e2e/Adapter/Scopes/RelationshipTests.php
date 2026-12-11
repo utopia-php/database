@@ -55,6 +55,47 @@ trait RelationshipTests
     use OrphanedTests;
 
     /**
+     * On MySQL and MariaDB a transaction reads from the snapshot its first read fixed. A link to a document created
+     * after that snapshot, by another connection, is stored on the parent's locked row but cannot be read back
+     * through the snapshot, so an upsert leaving the relationship out must keep the stored key rather than the
+     * related document the snapshot fails to find.
+     */
+    public function testAnUpsertInATransactionKeepsALinkCommittedAfterTheTransactionsSnapshot(): void
+    {
+        $database = $this->getDatabase();
+        $other = $this->secondConnection();
+        if ($other === null || ! $database->getAdapter()->hasFeature(Feature\Relationships::class)) {
+            $this->markTestSkipped('Needs relationships and a second connection to the same database.');
+        }
+
+        $permissions = [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ];
+        $database->createCollection(Collection::create(id: 'snapshotTargets', attributes: [Attribute::string(key: 'name', size: 32)], permissions: $permissions));
+        $database->createCollection(Collection::create(id: 'snapshotParents', attributes: [Attribute::string(key: 'name', size: 32)], permissions: $permissions));
+        $database->createRelationship('snapshotParents', Relationship::manyToOne(relatedCollection: 'snapshotTargets', key: 'target'));
+        $database->createDocument('snapshotParents', new Document(['$id' => 'parent', 'name' => 'parent']));
+
+        $targets = $database->getCollection('snapshotTargets');
+        $database->withTransaction(function () use ($database, $other, $targets): void {
+            $database->getAdapter()->find($targets, limit: 1);
+
+            $other->createDocument('snapshotTargets', new Document(['$id' => 'target', 'name' => 'target']));
+            $other->updateDocument('snapshotParents', 'parent', new Document(['target' => 'target']));
+
+            $database->upsertDocuments('snapshotParents', [new Document(['$id' => 'parent', 'name' => 'renamed'])]);
+        });
+
+        $parent = $database->getDocument('snapshotParents', 'parent');
+        $this->assertSame('renamed', $parent->getAttribute('name'));
+        $target = $parent->getAttribute('target');
+        $this->assertInstanceOf(Document::class, $target, 'The upsert keeps the link the other connection committed');
+        $this->assertSame('target', $target->getId());
+    }
+
+    /**
      * @return array<string, array{RelationshipType, string, int}>
      */
     public static function relationshipQueryValueLimitProvider(): array

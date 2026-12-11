@@ -1274,6 +1274,10 @@ class Redis extends Adapter implements
                     continue;
                 }
 
+                if ($change->old->isEmpty()) {
+                    throw new DuplicateException('Document already exists');
+                }
+
                 $existing = $this->decode($existingPayload);
                 if (! empty($relationshipKeys)) {
                     $existing = $this->surfaceRelationshipAttributesUsing($relationshipKeys, $existing);
@@ -1340,7 +1344,9 @@ class Redis extends Adapter implements
                     $document->setAttribute($attr, $value);
                 }
 
-                $redis->set($write->key, $this->encode($document));
+                if ($redis->set($write->key, $this->encode($document), ['nx']) !== true) {
+                    throw new DuplicateException('Document already exists');
+                }
                 $redis->sAdd($idxKey, \strtolower($id));
 
                 $this->writePermissions($col, $id, $document);
@@ -1531,7 +1537,7 @@ class Redis extends Adapter implements
     }
 
     #[\Override]
-    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read): array
+    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read, bool $forUpdate = false): array
     {
         $collectionId = $this->filter($collection->getId());
         $metaKey = $this->key($this->ns(), 'meta', $collectionId);

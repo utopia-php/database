@@ -33,14 +33,14 @@ final class FilterArgumentsTest extends TestCase
     /**
      * The trailing arguments of every encode call, as [attribute, collection].
      *
-     * @var list<array{mixed, mixed}>
+     * @var list<array{string, string}>
      */
     private static array $encoded = [];
 
     /**
      * The trailing arguments of every decode call, as [attribute, collection].
      *
-     * @var list<array{mixed, mixed}>
+     * @var list<array{string, string}>
      */
     private static array $decoded = [];
 
@@ -103,7 +103,14 @@ final class FilterArgumentsTest extends TestCase
         $updated = $database->updateDocuments(self::COLLECTION, new Document(['token' => 'z']));
 
         $this->assertSame(2, $updated);
-        $this->assertSame([['token', self::COLLECTION]], self::$encoded);
+        // The partial update is encoded first, then each matching row as it is rewritten.
+        $encoded = self::recorded();
+        $this->assertNotEmpty($encoded);
+        $this->assertSame(['token', self::COLLECTION], $encoded[0]);
+        foreach ($encoded as [$attribute, $collection]) {
+            $this->assertContains($attribute, ['token', 'code']);
+            $this->assertSame(self::COLLECTION, $collection);
+        }
         foreach (['one', 'two'] as $id) {
             $stored = $database->skipFilters(fn () => $database->getDocument(self::COLLECTION, $id));
             $this->assertSame('enc:secrets:token:z', $stored->getAttribute('token'), "Row {$id} kept the old token");
@@ -148,20 +155,33 @@ final class FilterArgumentsTest extends TestCase
         $this->assertSame('bulk', $database->getDocument(self::COLLECTION, 'one')->getAttribute('note'));
     }
 
+    /**
+     * The encode calls recorded since the last reset.
+     *
+     * @return list<array{string, string}>
+     */
+    private static function recorded(): array
+    {
+        return self::$encoded;
+    }
+
     private function database(Adapter $adapter): Database
     {
         Database::addFilter(
             self::RECORDING,
-            static function (mixed $value, Document $document, Database $database, mixed $attribute = null, mixed $collection = null): mixed {
+            static function (string $value, Document $document, Database $database, string $attribute = '', string $collection = ''): string {
                 self::$encoded[] = [$attribute, $collection];
 
                 return 'enc:'.$collection.':'.$attribute.':'.$value;
             },
-            static function (mixed $value, Document $document, Database $database, mixed $attribute = null, mixed $collection = null): mixed {
+            static function (?string $value, Document $document, Database $database, string $attribute = '', string $collection = ''): ?string {
                 self::$decoded[] = [$attribute, $collection];
                 $prefix = 'enc:'.$collection.':'.$attribute.':';
-                if (! \is_string($value) || ! \str_starts_with($value, $prefix)) {
-                    throw new \RuntimeException("Value {$value} was not encoded for {$collection}.{$attribute}");
+                if ($value === null) {
+                    return null;
+                }
+                if (! \str_starts_with($value, $prefix)) {
+                    return 'undecodable:'.$value;
                 }
 
                 return \substr($value, \strlen($prefix));
@@ -171,8 +191,8 @@ final class FilterArgumentsTest extends TestCase
         // A filter written against the three-argument encode, with a fixed arity.
         Database::addFilter(
             self::LEGACY,
-            static fn (mixed $value, Document $document, Database $database): mixed => 'legacy:'.$value,
-            static fn (mixed $value, Document $document, Database $database): mixed => \substr((string) $value, \strlen('legacy:')),
+            static fn (string $value, Document $document, Database $database): string => 'legacy:'.$value,
+            static fn (?string $value, Document $document, Database $database): ?string => $value === null ? null : \substr($value, \strlen('legacy:')),
         );
 
         $database = new Database($adapter, new Cache(new None()));

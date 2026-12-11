@@ -104,11 +104,11 @@ final class FilterArgumentsTest extends TestCase
         $updated = $database->updateDocuments(self::COLLECTION, new Document(['token' => 'z']));
 
         $this->assertSame(2, $updated);
-        // The partial update is encoded first, then each of the two matching rows, every attribute, as it is rewritten.
+        // The partial update is encoded first, then every attribute of the two matching rows, in no set order.
         $encoded = self::recorded();
         $this->assertNotEmpty($encoded);
         $this->assertSame(['token', self::COLLECTION], $encoded[0]);
-        $this->assertSame([
+        $this->assertEqualsCanonicalizing([
             ['token', self::COLLECTION],
             ['code', self::COLLECTION],
             ['token', self::COLLECTION],

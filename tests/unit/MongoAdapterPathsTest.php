@@ -9,6 +9,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use stdClass;
+use Throwable;
 use Utopia\Database\Adapter\Mongo;
 use Utopia\Database\Attribute;
 use Utopia\Database\Document;
@@ -31,6 +32,8 @@ use Utopia\Query\Schema\ColumnType;
 final class MongoAdapterPathsTest extends TestCase
 {
     private const string NAMESPACE = 'paths';
+
+    private const string BOOKS = self::NAMESPACE.'_books';
 
     /**
      * @var list<array{0: string, 1: list<mixed>}>
@@ -490,6 +493,140 @@ final class MongoAdapterPathsTest extends TestCase
         $this->assertSame($expected, $writes, 'Only the user indexes over a renamed key are rebuilt on the new field; its relationship index is left to renameIndex');
     }
 
+    public function testAFailedIndexRebuildRestoresTheIndexesAndRenamesTheFieldsBack(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $this->replyWithBooks();
+        $this->replies['createIndexes'] = self::failOnCall(2, $failure);
+        $this->replies['dropIndexes'] = self::failOnCall(3, new MongoException('index not found with name [by_author_year]', 27));
+
+        try {
+            $this->renameAuthor($this->adapter());
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception, 'With every rollback step done the original error is rethrown unchanged');
+        }
+
+        $writes = $this->writes();
+        $this->assertSame([
+            ['update', self::BOOKS, [], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['writer', 'title']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['writer', 'year']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['author', 'year']],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['author', 'title']],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false]], ['$rename' => ['writer' => 'author']]],
+        ], self::summarise($writes), 'The rebuilt indexes are put back in reverse, tolerating one the failure left missing, then the field is renamed back');
+        $rebuiltUnique = $writes[2][2] ?? null;
+        $failedKey = $writes[4][2] ?? null;
+        $restoredKey = $writes[6][2] ?? null;
+        $restoredUnique = $writes[8][2] ?? null;
+        $this->assertSame(self::renamedSpecification($failedKey, 'writer', 'author'), $restoredKey, 'The index whose rebuild failed is recreated as it was');
+        $this->assertSame(self::renamedSpecification($rebuiltUnique, 'writer', 'author'), $restoredUnique, 'The rebuilt index is recreated as it was');
+        $this->assertSame('string', self::partialFilterType($restoredUnique, 'author'), 'The recreated index types its fields by the original attribute names');
+    }
+
+    public function testAFailedRestoreIsReportedAsAnIncompleteRollback(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $this->replyWithBooks();
+        $this->replies['createIndexes'] = self::failOnCall(2, $failure);
+        $this->replies['update'] = self::failOnCall(2, new MongoException('the rename back failed', 1));
+
+        try {
+            $this->renameAuthor($this->adapter());
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (DatabaseException $exception) {
+            $this->assertSame("Failed to restore the fields and indexes of '".self::BOOKS."' (rollback incomplete): the rename back failed | Cause: the index build failed", $exception->getMessage());
+            $this->assertSame($failure, $exception->getPrevious());
+        }
+
+        $this->assertSame([
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', ['author', 'year']],
+            ['dropIndexes', self::BOOKS, ['unique_author_title']],
+            ['createIndexes', self::BOOKS, 'unique_author_title', ['author', 'title']],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false]], ['$rename' => ['writer' => 'author']]],
+        ], \array_slice(self::summarise($this->writes()), 5), 'Every rollback step runs although one fails');
+    }
+
+    public function testAFailedJunctionRenameRenamesEachFieldBack(): void
+    {
+        $failure = new MongoException('the junction rename failed', 1);
+        $this->replies['find'] = fn (array $arguments): stdClass => self::batch(match (self::filterOf($arguments)[Storage::UID] ?? null) {
+            'books' => [(object) [Storage::UID => 'books', Storage::SEQUENCE => '11']],
+            'authors' => [(object) [Storage::UID => 'authors', Storage::SEQUENCE => '22']],
+            default => [],
+        });
+        $this->replies['update'] = self::failOnCall(1, $failure);
+
+        try {
+            $this->adapter()->updateRelationship('books', Relationship::manyToMany(relatedCollection: 'authors', twoWay: true, key: 'authors', twoWayKey: 'books'), RelationshipSide::Parent, new Update(key: 'writers', twoWayKey: 'titles'));
+            $this->fail('A failed junction rename must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $this->assertSame([
+            ['update', self::NAMESPACE.'__11_22', [], ['$rename' => ['authors' => 'writers', 'books' => 'titles']]],
+            ['update', self::NAMESPACE.'__11_22', ['writers' => ['$exists' => true], 'authors' => ['$exists' => false]], ['$rename' => ['writers' => 'authors']]],
+            ['update', self::NAMESPACE.'__11_22', ['titles' => ['$exists' => true], 'books' => ['$exists' => false]], ['$rename' => ['titles' => 'books']]],
+        ], self::summarise($this->writes()), 'A rename that may have applied in part is reversed field by field, only where the old field is absent');
+    }
+
+    public function testARelationshipRenameUnderSharedTablesMovesOnlyTheOwnersDocumentsAndKeepsTheIndexAnotherTenantLists(): void
+    {
+        $this->replyWithBooks(tenant: 1, shared: ['Unique_Author_Title']);
+
+        $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+
+        $this->assertContains([Storage::UID => 'books', Storage::TENANT => ['$ne' => 1]], \array_map(self::filterOf(...), $this->argumentsOf('find')));
+        $this->assertSame([
+            ['update', self::BOOKS, [Storage::TENANT => 1], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', [Storage::TENANT, 'writer', 'year']],
+        ], self::summarise($this->writes()), "Only the owner's documents move, and the index another tenant's definition lists stays on the old field");
+    }
+
+    public function testASharedTablesRenameWhoseRebuildFailsRestoresOnlyWhatItRebuilt(): void
+    {
+        $failure = new MongoException('the index build failed', 67);
+        $this->replyWithBooks(tenant: 1, shared: ['Unique_Author_Title']);
+        $this->replies['createIndexes'] = self::failOnCall(1, $failure);
+
+        try {
+            $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+            $this->fail('A failed index rebuild must fail the relationship update');
+        } catch (MongoException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+
+        $this->assertSame([
+            ['update', self::BOOKS, [Storage::TENANT => 1], ['$rename' => ['author' => 'writer']]],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', [Storage::TENANT, 'writer', 'year']],
+            ['dropIndexes', self::BOOKS, ['by_author_year']],
+            ['createIndexes', self::BOOKS, 'by_author_year', [Storage::TENANT, 'author', 'year']],
+            ['update', self::BOOKS, ['writer' => ['$exists' => true], 'author' => ['$exists' => false], Storage::TENANT => 1], ['$rename' => ['writer' => 'author']]],
+        ], self::summarise($this->writes()), "The rollback restores only the owner's documents and the index it rebuilt");
+    }
+
+    public function testARelationshipRenameOfADefinitionWithoutATenantStaysUnscoped(): void
+    {
+        $this->replyWithBooks(tenant: null);
+
+        $this->renameAuthor($this->adapter()->setSharedTables(true)->setTenant(1));
+
+        $this->assertSame(
+            ['update', self::BOOKS, [], ['$rename' => ['author' => 'writer']]],
+            self::summarise($this->writes())[0] ?? null,
+            'A definition without a tenant is every tenant\'s, so the rename moves every document',
+        );
+    }
+
     /**
      * @param  array<mixed>  $arguments
      * @return array<mixed>
@@ -528,6 +665,138 @@ final class MongoAdapterPathsTest extends TestCase
         $reply = $this->replies[$method] ?? null;
 
         return $reply !== null ? $reply($arguments) : null;
+    }
+
+    /**
+     * The books definition, of the given tenant, with a relationship `author` its user indexes cover, and the
+     * definitions of other tenants listing the given index keys.
+     *
+     * @param  list<string>  $shared
+     */
+    private function replyWithBooks(int|string|null $tenant = null, array $shared = []): void
+    {
+        $author = Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books');
+        $attributes = [
+            Attribute::string(key: 'title', size: 64),
+            Attribute::integer(key: 'year'),
+            Attribute::relationship('author', $author, RelationshipSide::Parent),
+        ];
+        $indexes = [
+            Index::key(key: '_index_author', attributes: ['author']),
+            Index::unique(key: 'unique_author_title', attributes: ['author', 'title']),
+            Index::key(key: 'by_author_year', attributes: ['author', 'year']),
+        ];
+
+        $definition = [
+            Storage::UID => 'books',
+            'indexes' => \json_encode(\array_map(static fn (Index $index): array => $index->toDocument()->getArrayCopy(), $indexes)),
+            'attributes' => \json_encode(\array_map(static fn (Attribute $attribute): array => $attribute->toDocument()->getArrayCopy(), $attributes)),
+        ];
+        if ($tenant !== null) {
+            $definition[Storage::TENANT] = $tenant;
+        }
+
+        $this->replies['find'] = static fn (array $arguments): stdClass => \is_array(self::filterOf($arguments)[Storage::TENANT] ?? null) && \array_key_exists('$ne', self::filterOf($arguments)[Storage::TENANT])
+            ? self::batch($shared === [] ? [] : [(object) ['indexes' => \json_encode(\array_map(static fn (string $key): array => ['$id' => $key], $shared))]])
+            : self::batch([(object) $definition]);
+        $this->replies['query'] = static fn (): stdClass => (object) ['cursor' => (object) ['firstBatch' => \array_map(
+            static fn (Index $index): object => (object) ['name' => $index->key, 'buildState' => 'ready'],
+            $indexes,
+        )]];
+    }
+
+    private function renameAuthor(Mongo $adapter): void
+    {
+        $adapter->updateRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', key: 'author', twoWayKey: 'books'), RelationshipSide::Parent, new Update(key: 'writer'));
+    }
+
+    /**
+     * @return Closure(list<mixed>): null
+     */
+    private static function failOnCall(int $call, Throwable $exception): Closure
+    {
+        $calls = 0;
+
+        return static function () use (&$calls, $call, $exception): null {
+            $calls++;
+            if ($calls === $call) {
+                throw $exception;
+            }
+
+            return null;
+        };
+    }
+
+    /**
+     * Each write in order: an update as its collection, filter and update, an index drop as its collection and
+     * names, an index build as its collection and first specification.
+     *
+     * @return list<array{0: string, 1: mixed, 2: mixed, 3?: mixed}>
+     */
+    private function writes(): array
+    {
+        $writes = [];
+        foreach ($this->calls as [$method, $arguments]) {
+            $write = match ($method) {
+                'update' => [$method, $arguments[0] ?? null, $arguments[1] ?? null, $arguments[2] ?? null],
+                'dropIndexes' => [$method, $arguments[0] ?? null, $arguments[1] ?? null],
+                'createIndexes' => [$method, $arguments[0] ?? null, \is_array($arguments[1] ?? null) ? ($arguments[1][0] ?? null) : null],
+                default => null,
+            };
+            if ($write !== null) {
+                $writes[] = $write;
+            }
+        }
+
+        return $writes;
+    }
+
+    /**
+     * The writes with each index build reduced to its name and key fields.
+     *
+     * @param  list<array{0: string, 1: mixed, 2: mixed, 3?: mixed}>  $writes
+     * @return list<list<mixed>>
+     */
+    private static function summarise(array $writes): array
+    {
+        return \array_map(static function (array $write): array {
+            if ($write[0] !== 'createIndexes') {
+                return $write;
+            }
+
+            $specification = \is_array($write[2]) ? $write[2] : [];
+
+            return [$write[0], $write[1], $specification['name'] ?? null, \array_keys(\is_array($specification['key'] ?? null) ? $specification['key'] : [])];
+        }, $writes);
+    }
+
+    /**
+     * @return array<mixed>
+     */
+    private static function renamedSpecification(mixed $specification, string $from, string $to): array
+    {
+        $specification = \is_array($specification) ? $specification : [];
+        foreach (['key', 'partialFilterExpression'] as $part) {
+            if (! \is_array($specification[$part] ?? null)) {
+                continue;
+            }
+
+            $renamed = [];
+            foreach ($specification[$part] as $field => $value) {
+                $renamed[$field === $from ? $to : $field] = $value;
+            }
+            $specification[$part] = $renamed;
+        }
+
+        return $specification;
+    }
+
+    private static function partialFilterType(mixed $specification, string $field): mixed
+    {
+        $filter = \is_array($specification) && \is_array($specification['partialFilterExpression'] ?? null) ? $specification['partialFilterExpression'] : [];
+        $condition = $filter[$field] ?? null;
+
+        return \is_array($condition) ? ($condition['$type'] ?? null) : null;
     }
 
     private function replyWithIndexMetadata(): void

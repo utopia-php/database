@@ -99,8 +99,9 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private const int DEFAULT_BATCH_SIZE = 1000;
 
     /**
-     * How many times a transaction that lost a write conflict (112) runs again. Concurrent writes to one document,
-     * such as counters, conflict on every attempt but one, and 7.x's increments did not fail under that load.
+     * How many times a transaction that lost a write conflict ({@see self::WRITE_CONFLICT}) runs again. Concurrent
+     * writes to one document, such as counters, conflict on every attempt but one, and 7.x's increments did not fail
+     * under that load.
      */
     private const int WRITE_CONFLICT_RETRIES = 20;
 
@@ -131,10 +132,32 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      */
     private const array COMMIT_RETRY_WRITE_CONCERN = ['w' => 'majority', 'wtimeout' => 10_000];
 
-    /**
-     * The error code of dropping an index the collection does not have.
-     */
+    private const int TYPE_MISMATCH = 14;
+
     private const int INDEX_NOT_FOUND = 27;
+
+    private const int NAMESPACE_EXISTS = 48;
+
+    private const int MAXIMUM_TIME_EXPIRED = 50;
+
+    private const int INDEX_OPTIONS_CONFLICT = 85;
+
+    private const int WRITE_CONFLICT = 112;
+
+    private const int NO_SUCH_TRANSACTION = 251;
+
+    private const int EXCEEDED_TIME_LIMIT = 262;
+
+    private const int DUPLICATE_KEY = 11000;
+
+    /**
+     * The duplicate key error of an update on servers before 2.6.
+     */
+    private const int DUPLICATE_KEY_ON_UPDATE = 11001;
+
+    private const int VALUE_OUT_OF_RANGE = 28764;
+
+    private const int INVALID_REGULAR_EXPRESSION = 51091;
 
     /**
      * @var array<mixed>|null
@@ -594,7 +617,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return $callback();
         }
 
-        // An upsert with $setOnInsert hits WriteConflict (112) under the transaction's snapshot isolation.
+        // An upsert with $setOnInsert hits a write conflict under the transaction's snapshot isolation.
         if ($this->isIgnoringDuplicates()) {
             return $callback();
         }
@@ -643,7 +666,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private static function isWriteConflict(Throwable $failure): bool
     {
         for ($error = $failure; $error !== null; $error = $error->getPrevious()) {
-            if ($error->getCode() === 112) {
+            if ($error->getCode() === self::WRITE_CONFLICT) {
                 return true;
             }
         }
@@ -1068,8 +1091,8 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * An index the collection's indexes conflict with, such as one under the same name with other options (code
-     * 85), is an index error of the create, not the collection already existing.
+     * An index the collection's indexes conflict with, such as one under the same name with other options
+     * ({@see self::INDEX_OPTIONS_CONFLICT}), is an index error of the create, not the collection already existing.
      */
     private function indexCreationError(Exception $error): Throwable
     {
@@ -1714,7 +1737,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
             return $result;
         } catch (Exception $error) {
-            if ($error->getCode() === 11000 || $error->getCode() === 11001) {
+            if ($error->getCode() === self::DUPLICATE_KEY || $error->getCode() === self::DUPLICATE_KEY_ON_UPDATE) {
                 throw new UniqueException(UniqueException::MESSAGE, $error->getCode(), $error);
             }
 
@@ -4126,11 +4149,11 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
     protected function processException(Throwable $e): Throwable
     {
-        if ($e->getCode() === 50 || $e->getCode() === 262) {
+        if ($e->getCode() === self::MAXIMUM_TIME_EXPIRED || $e->getCode() === self::EXCEEDED_TIME_LIMIT) {
             return new TimeoutException('Query timed out', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 11000 || $e->getCode() === 11001) {
+        if ($e->getCode() === self::DUPLICATE_KEY || $e->getCode() === self::DUPLICATE_KEY_ON_UPDATE) {
             $index = $this->getViolatedIndex($e->getMessage());
             if ($index !== null && $index !== Storage::UID && $index !== '_id_') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
@@ -4139,31 +4162,31 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return new DuplicateException('Document already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 48) {
+        if ($e->getCode() === self::NAMESPACE_EXISTS) {
             return new DuplicateException('Collection already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 85) {
+        if ($e->getCode() === self::INDEX_OPTIONS_CONFLICT) {
             return new DuplicateException('Index already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 251) {
+        if ($e->getCode() === self::NO_SUCH_TRANSACTION) {
             return new TransactionException('No active transaction', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 112) {
+        if ($e->getCode() === self::WRITE_CONFLICT) {
             return new TransactionException('Transaction aborted', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 14) {
+        if ($e->getCode() === self::TYPE_MISMATCH) {
             return new TypeException('Invalid operation', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 51091) {
+        if ($e->getCode() === self::INVALID_REGULAR_EXPRESSION) {
             return new QueryException('Invalid regular expression', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 28764) {
+        if ($e->getCode() === self::VALUE_OUT_OF_RANGE) {
             return new LimitException('Value out of range', $e->getCode(), $e);
         }
 

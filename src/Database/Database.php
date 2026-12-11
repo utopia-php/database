@@ -1811,6 +1811,10 @@ class Database
     /**
      * Register a global attribute filter with encode and decode callbacks for data transformation.
      *
+     * Both callbacks are called as fn (mixed $value, Document $document, Database $database, string $attribute,
+     * string $collection): the value, the document it belongs to, this database, the key of the attribute and the id
+     * of its collection. A user-defined callback declaring fewer parameters ignores the rest.
+     *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
      * @param callable $decode Callback to transform the value after retrieval.
@@ -1954,7 +1958,7 @@ class Database
                 foreach ($value as $index => $node) {
                     if ($node !== null) {
                         foreach ($filters as $filter) {
-                            $node = $this->encodeAttribute($filter, $node, $document);
+                            $node = $this->encodeAttribute($filter, $node, $document, $key, $collection->getId());
                         }
                         $value[$index] = $node;
                     }
@@ -2144,7 +2148,7 @@ class Database
                     foreach ($value as $index => $node) {
                         for ($i = $filterCount - 1; $i >= 0; $i--) {
                             if (! isset($disabledFilters[$filters[$i]])) {
-                                $node = $this->decodeAttribute($filters[$i], $node, $document, $key);
+                                $node = $this->decodeAttribute($filters[$i], $node, $document, $key, $collection->getId());
                             }
                         }
                         $value[$index] = $node;
@@ -3253,9 +3257,17 @@ class Database
     }
 
     /**
+     * Run filter $name's encode on one value of $attribute in $collection.
+     *
+     * A filter registered with addFilter() is called as fn ($value, $document, $database, $attribute, $collection),
+     * the same arguments decode gets. A user-defined callback declaring fewer parameters ignores the rest.
+     *
+     * @param  string  $attribute  Key of the attribute the value belongs to
+     * @param  string  $collection  Id of the collection the attribute belongs to
+     *
      * @throws DatabaseException
      */
-    protected function encodeAttribute(string $name, mixed $value, Document $document): mixed
+    protected function encodeAttribute(string $name, mixed $value, Document $document, string $attribute = '', string $collection = ''): mixed
     {
         try {
             $codec = $this->codecs?->get($name);
@@ -3264,7 +3276,7 @@ class Database
             }
 
             if (\array_key_exists($name, self::$filters)) {
-                return self::$filters[$name]['encode']($value, $document, $this);
+                return self::$filters[$name]['encode']($value, $document, $this, $attribute, $collection);
             }
         } catch (Throwable $th) {
             throw new DatabaseException($th->getMessage(), $th->getCode(), $th);
@@ -3274,9 +3286,15 @@ class Database
     }
 
     /**
+     * Run filter $filter's decode on one stored value of $attribute in $collection.
+     *
+     * A filter registered with addFilter() is called as fn ($value, $document, $database, $attribute, $collection).
+     *
+     * @param  string  $collection  Id of the collection the attribute belongs to
+     *
      * @throws NotFoundException
      */
-    protected function decodeAttribute(string $filter, mixed $value, Document $document, string $attribute): mixed
+    protected function decodeAttribute(string $filter, mixed $value, Document $document, string $attribute, string $collection = ''): mixed
     {
         $codec = $this->codecs?->get($filter);
         if ($codec !== null) {
@@ -3284,7 +3302,7 @@ class Database
         }
 
         if (\array_key_exists($filter, self::$filters)) {
-            return self::$filters[$filter]['decode']($value, $document, $this, $attribute);
+            return self::$filters[$filter]['decode']($value, $document, $this, $attribute, $collection);
         }
 
         throw new NotFoundException("Filter \"{$filter}\" not found for attribute \"{$attribute}\"");

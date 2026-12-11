@@ -46,6 +46,28 @@ final class FilterArgumentsTest extends TestCase
     private static array $decoded = [];
 
     /**
+     * The global filters registered before the test, restored after it.
+     *
+     * @var array<string, array{encode: callable, decode: callable, signature: string}>
+     */
+    private array $registered = [];
+
+    private bool $defaultsRegistered = false;
+
+    #[\Override]
+    protected function setUp(): void
+    {
+        $this->registered = FilterRegistry::filters();
+        $this->defaultsRegistered = FilterRegistry::defaultsRegistered();
+    }
+
+    #[\Override]
+    protected function tearDown(): void
+    {
+        FilterRegistry::restore($this->registered, $this->defaultsRegistered);
+    }
+
+    /**
      * @return array<string, array{\Closure(): Adapter}>
      */
     public static function adapters(): array

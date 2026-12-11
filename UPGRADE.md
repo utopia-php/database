@@ -1,9 +1,20 @@
+# Upgrading from 10.5.0 to 10.5.1
+
+10.5.1 is a patch release and needs no code change. It fixes how indexes follow a renamed or deleted attribute or
+relationship and how a failed relationship update is rolled back; see [CHANGELOG.md](CHANGELOG.md#1051).
+
+On MongoDB under shared tables, `updateRelationship()` now renames the fields of each collection only on the documents
+of the tenant that owns that collection's definition, and fails before renaming anything when the tenant has neither
+its own definition nor one without a tenant. A user index that another tenant's definition lists stays on the old
+field, so it does not cover the renamed documents.
+
 # Upgrading from 10.4.1 to 10.5.0
 
 [CHANGELOG.md](CHANGELOG.md#1050) lists every change. A caller changes two things:
 
 - A unique index that loses a column, through `deleteAttribute()`, `deleteRelationship()`, `deleteCollection()` or a
-  one-way `updateRelationship()`, is deleted, not shrunk. Create the constraint you want on the columns left again.
+  one-way `updateRelationship()`, is deleted, not shrunk. Rows that differed only in the deleted column can now
+  collide, so check the columns left for duplicates and resolve them before you create a unique index on them again.
 - No index event is dispatched for these changes. A caller that keeps a copy of the indexes reads
   `getCollection(...)->indexes()` again after `deleteAttribute()`, `deleteRelationship()` (both collections),
   `deleteCollection()` (every related collection) and `updateRelationship()`.

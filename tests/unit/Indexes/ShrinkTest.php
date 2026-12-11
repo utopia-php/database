@@ -188,6 +188,22 @@ final class ShrinkTest extends TestCase
     }
 
     #[DataProvider('adapters')]
+    public function testAShrunkFullColumnIndexIsKeptBesideAPrefixIndexWhereIdenticalIndexesAreAllowed(Adapter $adapter, bool $shared): void
+    {
+        $database = $this->database($adapter, $shared, ['a', 'b'], [
+            Index::key(key: 'pair', attributes: ['a', 'b']),
+            Index::key(key: 'prefix', attributes: ['b'], lengths: [8]),
+        ]);
+
+        $database->deleteAttribute(self::COLLECTION, 'a');
+
+        $expected = $adapter->supports(Capability::IndexIdentical) ? ['pair' => ['b'], 'prefix' => ['b']] : ['prefix' => ['b']];
+        $this->assertSame($expected, $this->indexes($database), 'a full column index differs from a prefix index only where the engine tells them apart');
+        $this->assertSame([8], $this->index($database, 'prefix')->lengths);
+        $this->assertSchema($database, $expected);
+    }
+
+    #[DataProvider('adapters')]
     public function testAUniqueIndexLosingAnAttributeIsDroppedOverDuplicateDataWhileAKeyIndexShrinks(Adapter $adapter, bool $shared): void
     {
         $database = $this->database($adapter, $shared, ['a', 'b'], [

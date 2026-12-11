@@ -1,5 +1,42 @@
 # Changelog
 
+## 10.5.1
+
+10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship and how a failed relationship update
+is rolled back. It needs no code change; see [Upgrading from 10.5.0 to 10.5.1](UPGRADE.md#upgrading-from-1050-to-1051).
+
+### Fixed
+
+- On Memory, the indexes of a declared attribute whose key contains a dot, such as `a.b`, follow a rename of it, also
+  when an attribute named `a` is declared beside it.
+- On MongoDB, renaming a relationship rebuilds a compound index over an object path, such as `meta.colour`, with the
+  path intact instead of a flattened field.
+- A user index whose key starts with `_index_` follows a relationship rename like any other index; only the index
+  generated for the relationship is treated as generated.
+- `updateAttribute()` refuses renaming an object attribute while an index still names a path under it, as before
+  10.5.0.
+- When deleting an attribute or relationship shrinks an index on MariaDB or MySQL, a full-column index is kept beside
+  a prefix-length index on the same column instead of being merged into it.
+- When reading the collection back fails after `deleteRelationship()` shrank its indexes, those indexes are restored.
+- When `updateRelationship()` renames a relationship, the adapter fails the rename and the schema cannot be read back,
+  the adapter's error is reported instead of the read's, and the child collection's indexes that making a two-way
+  one-to-one relationship one-way shrank are restored.
+- When `updateRelationship()` fails after the adapter renamed the relationship and renaming it back fails too, the
+  failure is reported as an incomplete rollback with the original error as its cause instead of being ignored. When
+  making a two-way one-to-one relationship one-way while renaming both keys fails, only the field the update renamed
+  is renamed back.
+- On MongoDB under shared tables, `updateRelationship()` renames the fields of each collection only on the documents
+  of the tenant that owns that collection's definition, not every tenant's; a definition without a tenant still
+  renames them all, and when the tenant has neither its own definition nor one without a tenant the update fails
+  before renaming anything. A user index that another tenant's definition lists is left in the engine instead of
+  rebuilt, as a one-way `updateRelationship()` leaves it, so it stays on the old field and does not cover the renamed
+  documents.
+- On MongoDB, when `updateRelationship()` fails partway through renaming the fields or rebuilding the user indexes,
+  the steps it took are undone in reverse order: the indexes it rebuilt are put back as the engine held them and the
+  fields renamed back, on each document that holds the new field and not the old, before the error is reported; a
+  rollback step that fails is reported as an incomplete rollback naming the collections, with the original error as
+  its cause.
+
 ## 10.5.0
 
 10.5.0 lets indexes name relationship attributes; see [UPGRADE.md](UPGRADE.md#upgrading-from-1041-to-1050).

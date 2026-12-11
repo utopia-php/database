@@ -240,6 +240,27 @@ final class UpdateAttributeTest extends TestCase
         $this->assertSame(64, $this->stored($database, 'name')->size, 'the refused update must leave the attribute as it was');
     }
 
+    public function testRenamingAnObjectAttributeUnderAnIndexedPathIsRefused(): void
+    {
+        $database = $this->database();
+        $database->createAttribute('items', Attribute::object('meta'));
+        $database->createIndex('items', Index::key('by_city', ['meta.city']));
+
+        try {
+            $database->updateAttribute('items', 'meta', new Update(key: 'details'));
+            $this->fail('renaming an object attribute must be refused while an index still names a path under it');
+        } catch (IndexException $error) {
+            $this->assertSame('Invalid index attribute "meta.city" not found', $error->getMessage());
+        }
+
+        $this->assertSame('meta', $this->stored($database, 'meta')->key, 'the refused rename must leave the attribute as it was');
+        $this->assertSame(
+            [['by_city', ['meta.city']]],
+            \array_map(static fn (Index $index): array => [$index->key, $index->attributes], $database->getCollection('items')->indexes()),
+            'the refused rename must leave the index path as it was',
+        );
+    }
+
     public function testTheMirrorReplicatesAnUpdate(): void
     {
         $destination = new Database(new Memory(), new Cache(new None()));

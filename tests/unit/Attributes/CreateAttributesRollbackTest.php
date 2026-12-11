@@ -43,6 +43,11 @@ final class CreateAttributesRollbackTest extends TestCase
 
     private ?RuntimeException $recreateFailure = null;
 
+    /**
+     * @var list<array{string, list<string>}>
+     */
+    private array $createdIndexes = [];
+
     public function testCleanupErrorsForEveryColumnThatCouldNotBeDroppedFollowTheMetadataError(): void
     {
         $database = $this->database();
@@ -148,6 +153,7 @@ final class CreateAttributesRollbackTest extends TestCase
         $this->metadataFailure = new RuntimeException('metadata store is read-only');
         $this->deletedColumn = 'nick';
         $this->recreateFailure = new RuntimeException("Column 'nick' cannot be recreated");
+        $this->createdIndexes = [];
 
         try {
             $database->deleteAttribute(self::COLLECTION, 'nick');
@@ -159,6 +165,7 @@ final class CreateAttributesRollbackTest extends TestCase
 
         $this->assertSame(['title', 'nick'], $this->storedKeys($database));
         $this->assertSame(['title', 'nick'], $database->getCollection(self::COLLECTION)->indexes()[0]->attributes, 'the index is restored though the column is not');
+        $this->assertSame([['pair', ['title']], ['pair', ['title', 'nick']]], $this->createdIndexes, 'the delete shrinks the engine index and the rollback rebuilds it on both columns');
     }
 
     /**
@@ -197,6 +204,9 @@ final class CreateAttributesRollbackTest extends TestCase
                 ? $this->metadataFailure
                 : null;
         $recreateFailure = fn (): ?RuntimeException => $this->recreateFailure;
+        $createIndex = function (Index $index): void {
+            $this->createdIndexes[] = [$index->key, $index->attributes];
+        };
         $drop = function (string $id): void {
             if (\in_array($id, $this->lockedColumns, true)) {
                 throw $this->dropError ?? ($this->driverErrors
@@ -207,8 +217,8 @@ final class CreateAttributesRollbackTest extends TestCase
             $this->dropped[] = $id;
         };
 
-        return new class ($metadataFailure, $drop, $recreateFailure) extends Memory {
-            public function __construct(private readonly \Closure $metadataFailure, private readonly \Closure $drop, private readonly \Closure $recreateFailure)
+        return new class ($metadataFailure, $drop, $recreateFailure, $createIndex) extends Memory {
+            public function __construct(private readonly \Closure $metadataFailure, private readonly \Closure $drop, private readonly \Closure $recreateFailure, private readonly \Closure $createIndex)
             {
                 parent::__construct();
             }
@@ -241,6 +251,14 @@ final class CreateAttributesRollbackTest extends TestCase
                 }
 
                 return parent::createAttribute($collection, $attribute);
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+            {
+                ($this->createIndex)($index);
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
             }
         };
     }

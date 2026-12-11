@@ -130,6 +130,90 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertSame('author', $this->relationship($database, 'authors', 'books')->twoWayKey);
     }
 
+    public function testAFailedIndexRenameAfterAOneWayFlipUndoesExactlyTheSchemaRename(): void
+    {
+        $calls = [];
+        $adapter = $this->memory([
+            'updateRelationship' => static function (Relationship $relationship, ?string $newKey, ?string $newTwoWayKey, ?bool $twoWay) use (&$calls): ?bool {
+                $calls[] = [$relationship->key, $relationship->twoWayKey, $newKey, $newTwoWayKey, $twoWay];
+
+                return null;
+            },
+        ]);
+        $database = $this->database($adapter);
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'library', twoWayKey: 'owner'));
+        $database->deleteIndex('books', '_index_library');
+
+        try {
+            $database->updateRelationship('books', 'library', new Update(key: 'shelf', twoWayKey: 'keeper', twoWay: false));
+            $this->fail('a flip whose relationship index is gone must fail');
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to update relationship indexes for 'library': Index not found", $error->getMessage());
+        }
+
+        $this->assertSame([
+            ['library', 'owner', 'shelf', 'keeper', false],
+            ['shelf', 'keeper', 'library', 'owner', false],
+        ], $calls, 'the undo reverses the forward rename with the same direction, so it moves no field the forward call left');
+        $this->assertTrue($this->relationship($database, 'books', 'library')->twoWay);
+    }
+
+    public function testASchemaRenameTheAdapterRefusesToReverseIsAnIncompleteRollback(): void
+    {
+        $calls = 0;
+        $database = $this->database($this->memory([
+            'updateRelationship' => static function () use (&$calls): ?bool {
+                return ++$calls > 1 ? false : null;
+            },
+        ]));
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'library', twoWayKey: 'owner'));
+        $database->deleteIndex('books', '_index_library');
+
+        try {
+            $database->updateRelationship('books', 'library', new Update(key: 'shelf'));
+            $this->fail('a rename whose relationship index is gone must fail');
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to restore relationship 'library' (rollback incomplete): Failed to rename relationship 'shelf' back to 'library' | Cause: Index not found", $error->getMessage());
+            $this->assertInstanceOf(NotFoundException::class, $error->getPrevious());
+        }
+
+        $this->assertSame(2, $calls);
+    }
+
+    public function testAnIndexRestoreThatFailsAfterARefusedUndoIsReportedWithIt(): void
+    {
+        $calls = 0;
+        /** @var bool $armed */
+        $armed = false;
+        $database = $this->database($this->memory([
+            'updateRelationship' => static function () use (&$calls): ?bool {
+                return ++$calls > 1 ? false : null;
+            },
+            'createIndex' => static function (string $collection, Index $index) use (&$armed): ?bool {
+                if ($armed && $index->key === 'name_owner') {
+                    throw new RuntimeException('the unique index could not be rebuilt');
+                }
+
+                return null;
+            },
+        ]));
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', twoWay: true, key: 'library', twoWayKey: 'owner'));
+        $database->createIndex('authors', Index::unique(key: 'name_owner', attributes: ['name', 'owner']));
+        $database->deleteIndex('books', '_index_library');
+        $armed = true;
+
+        try {
+            $database->updateRelationship('books', 'library', new Update(key: 'shelf', twoWay: false));
+            $this->fail('a flip whose relationship index is gone must fail');
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to restore relationship 'library' (rollback incomplete): Failed to rename relationship 'shelf' back to 'library' | Failed to restore the indexes of 'authors' (rollback incomplete): the unique index could not be rebuilt | Cause: Index not found", $error->getMessage());
+            $this->assertInstanceOf(NotFoundException::class, $error->getPrevious());
+            $this->assertSame('Index not found', $error->getPrevious()->getMessage());
+        }
+
+        $this->assertSame(2, $calls);
+    }
+
     public function testAFailedJunctionDefinitionUpdateRestoresBothSides(): void
     {
         $failure = new RuntimeException('the junction definition could not be written');
@@ -1048,7 +1132,11 @@ final class RelationshipSchemaTest extends TestCase
             $database->deleteRelationship('books', 'author');
             $this->fail('a failed definition write must fail the delete');
         } catch (DatabaseException $error) {
-            $this->assertStringContainsString('rollback incomplete', $error->getMessage());
+            $metadata = "Failed to persist metadata after retries for relationship deletion 'author': the definitions could not be written";
+            $this->assertSame("Failed to restore the indexes of 'books' (rollback incomplete): the index could not be restored | Cause: {$metadata}", $error->getMessage());
+            $this->assertInstanceOf(DatabaseException::class, $error->getPrevious());
+            $this->assertSame($metadata, $error->getPrevious()->getMessage());
+            $this->assertSame($failure, $error->getPrevious()->getPrevious());
         }
 
         /** @var bool $armed */
@@ -1056,7 +1144,7 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertContains('author', $this->attributeKeys($database, 'books'));
     }
 
-    public function testAFailedJunctionPurgeRestoresEveryDefinitionItCanAndReversesTheSchemaRename(): void
+    public function testAFailedJunctionPurgeWhoseSchemaRenameCannotBeReversedIsAnIncompleteRollback(): void
     {
         $renames = [];
         $adapter = $this->memory([
@@ -1105,19 +1193,20 @@ final class RelationshipSchemaTest extends TestCase
         try {
             $database->updateRelationship('books', 'writers', new Update(key: 'authors_of', twoWayKey: 'written'));
             $this->fail('a failed junction purge must fail the rename');
-        } catch (RuntimeException $error) {
-            $this->assertSame($failure, $error);
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to restore relationship 'writers' (rollback incomplete): the schema rename could not be reversed | Cause: the junction cache could not be purged", $error->getMessage());
+            $this->assertSame($failure, $error->getPrevious());
         }
 
         $database->armed = false;
-        $this->assertSame(['writers->authors_of', 'authors_of->writers'], $renames, 'the schema rename is reversed, and its failure is not reported over the purge failure');
+        $this->assertSame(['writers->authors_of', 'authors_of->writers'], $renames, 'the schema rename is undone once, and its failure is reported with the purge failure as its cause');
         $this->assertEqualsCanonicalizing(['writers', 'works'], $this->attributeKeys($database, $junction));
         $this->assertContains('works', $this->attributeKeys($database, 'authors'));
         $this->assertNotContains('written', $this->attributeKeys($database, 'authors'));
         $this->assertContains('authors_of', $this->attributeKeys($database, 'books'), 'the one restore that failed leaves its definition; the others still run');
     }
 
-    public function testAFailedJunctionIndexRenameKeepsItsErrorWhenEveryRollbackStepFails(): void
+    public function testAFailedJunctionIndexRenameIsAnIncompleteRollbackWhenEveryRollbackStepFails(): void
     {
         $renames = [];
         $adapter = $this->memory([
@@ -1170,7 +1259,7 @@ final class RelationshipSchemaTest extends TestCase
             $database->updateRelationship('books', 'writers', new Update(key: 'authors_of', twoWayKey: 'written'));
             $this->fail('a rename whose second junction index is gone must fail');
         } catch (DatabaseException $error) {
-            $this->assertSame("Failed to update relationship indexes for 'writers': Index not found", $error->getMessage());
+            $this->assertSame("Failed to restore relationship 'writers' (rollback incomplete): the schema rename could not be reversed | Cause: Index not found", $error->getMessage());
             $this->assertInstanceOf(NotFoundException::class, $error->getPrevious());
         }
 
@@ -1182,6 +1271,84 @@ final class RelationshipSchemaTest extends TestCase
             'junction authors_of',
             'junction written',
         ], $database->rollbacks, 'every rollback step runs although each one fails');
+    }
+
+    /**
+     * @param  Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testAUserIndexWithTheRelationshipPrefixFollowsARename(Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::key(key: '_index_custom', attributes: ['author', 'title']));
+
+        $database->updateRelationship('books', 'author', new Update(key: 'writer'));
+
+        $this->assertSame(['writer', 'title'], $this->indexAttributes($database, 'books', '_index_custom'));
+        $this->assertSame(['writer'], $this->indexAttributes($database, 'books', '_index_writer'));
+
+        $database->deleteRelationship('books', 'writer');
+        $this->assertNotContains('writer', $this->attributeKeys($database, 'books'));
+    }
+
+    public function testAFailedRereadOnDeleteRestoresTheShrunkIndexes(): void
+    {
+        $failure = new RuntimeException('the definition could not be reread');
+        /** @var bool $armed */
+        $armed = false;
+        $adapter = new VerdictMemory();
+        $database = new class ($adapter, new Cache(new None()), $failure) extends Database {
+            public bool $armed = false;
+
+            public function __construct(Adapter $adapter, Cache $cache, private readonly RuntimeException $failure)
+            {
+                parent::__construct($adapter, $cache);
+            }
+
+            #[\Override]
+            public function getCollection(string $collection): Collection
+            {
+                if ($this->armed && $collection === 'books') {
+                    $this->armed = false;
+
+                    throw $this->failure;
+                }
+
+                return parent::getCollection($collection);
+            }
+        };
+        $adapter->verdicts['deleteIndex'] = static function () use (&$armed, $database): ?bool {
+            if ($armed) {
+                $armed = false;
+                $database->armed = true;
+            }
+
+            return null;
+        };
+        $this->prepare($database);
+        $database->createRelationship('books', Relationship::manyToOne(relatedCollection: 'authors', twoWay: true, key: 'author', twoWayKey: 'books'));
+        $database->createIndex('books', Index::unique(key: 'title_author', attributes: ['title', 'author']));
+        $this->seedAuthors($database);
+        $database->createDocument('books', new Document([Document::ID => 'notes', 'title' => 'Notes', 'author' => 'ada']));
+        $database->createDocument('books', new Document([Document::ID => 'letters', 'title' => 'Notes', 'author' => 'grace']));
+        $indexes = $this->indexDefinitions($database, 'books');
+        $armed = true;
+
+        try {
+            $database->deleteRelationship('books', 'author');
+            $this->fail('a delete whose reread fails must fail');
+        } catch (\Throwable $error) {
+            $this->assertSame($failure, $error);
+        }
+
+        /** @var bool $armed */
+        $this->assertFalse($armed, 'an index was dropped before the reread');
+        $this->assertFalse($database->armed, 'the reread failed');
+        $this->assertContains('author', $this->attributeKeys($database, 'books'));
+        $this->assertContains('books', $this->attributeKeys($database, 'authors'));
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'books'));
+        $this->assertDuplicateRefused(fn (): Document => $database->createDocument('books', new Document([Document::ID => 'copy', 'title' => 'Notes', 'author' => 'ada'])));
     }
 
     /**
@@ -1392,7 +1559,7 @@ final class RelationshipSchemaTest extends TestCase
             #[\Override]
             public function updateRelationship(string $collection, Relationship $relationship, RelationshipSide $side, Update $update): bool
             {
-                return $this->intercept(__FUNCTION__, [$relationship, $update->key, $update->twoWayKey]) ?? parent::updateRelationship($collection, $relationship, $side, $update);
+                return $this->intercept(__FUNCTION__, [$relationship, $update->key, $update->twoWayKey, $update->twoWay]) ?? parent::updateRelationship($collection, $relationship, $side, $update);
             }
 
             #[\Override]
@@ -1628,6 +1795,57 @@ final class RelationshipSchemaTest extends TestCase
             $this->fail('a rename the adapter refuses must fail the flip');
         } catch (RefusedException $error) {
             $this->assertSame("Failed to update relationship 'author'", $error->getMessage());
+        }
+
+        $this->assertTrue($this->relationship($database, 'authors', 'book')->twoWay);
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'authors'));
+        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'authors'));
+    }
+
+    public function testAOneWayFlipWhoseFailedRenameCannotBeInspectedRestoresTheChildIndexes(): void
+    {
+        $cause = new RuntimeException('the engine failed the rename');
+        $adapter = new class (new PDO('sqlite::memory:'), $cause) extends SQLite {
+            private bool $unreadable = false;
+
+            public function __construct(PDO $pdo, private readonly RuntimeException $cause)
+            {
+                parent::__construct($pdo);
+            }
+
+            #[\Override]
+            public function updateRelationship(string $collection, Relationship $relationship, RelationshipSide $side, Update $update): bool
+            {
+                $this->unreadable = true;
+
+                throw $this->cause;
+            }
+
+            #[\Override]
+            public function getSchemaAttributes(string $collection): array
+            {
+                if ($this->unreadable) {
+                    $this->unreadable = false;
+
+                    throw new RuntimeException('the schema could not be read');
+                }
+
+                return parent::getSchemaAttributes($collection);
+            }
+        };
+        $database = $this->database($adapter);
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', key: 'author', twoWay: true, twoWayKey: 'book'));
+        $database->createIndex('authors', Index::unique(key: 'unique_name_book', attributes: ['name', 'book']));
+        $indexes = $this->indexDefinitions($database, 'authors');
+        $schemaIndexes = $this->schemaIndexIds($database, 'authors');
+
+        try {
+            $database->updateRelationship('books', 'author', new Update(key: 'writer', twoWay: false));
+            $this->fail('a rename the adapter fails must fail the flip');
+        } catch (DatabaseException $error) {
+            $this->assertNotInstanceOf(RefusedException::class, $error);
+            $this->assertSame("Failed to update relationship 'author': the engine failed the rename", $error->getMessage());
+            $this->assertSame($cause, $error->getPrevious());
         }
 
         $this->assertTrue($this->relationship($database, 'authors', 'book')->twoWay);

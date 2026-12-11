@@ -622,7 +622,7 @@ class Memory extends Adapter implements Feature\Relationships
 
         $id = $this->filter($key);
         if ($attribute->key !== $key) {
-            $this->renameAttribute($collection, $id, $attribute->key);
+            $this->renameAttribute($collection, $key, $attribute->key);
             $id = $this->filter($attribute->key);
         }
 
@@ -753,6 +753,7 @@ class Memory extends Adapter implements Feature\Relationships
             throw new NotFoundException('Collection not found');
         }
 
+        $declared = $old;
         $old = $this->filter($old);
         $new = $this->filter($new);
 
@@ -773,9 +774,9 @@ class Memory extends Adapter implements Feature\Relationships
         }
         unset($document);
 
-        $touchedIndexes = $this->renameIndexedField($key, \array_keys($this->data[$key]['indexes']), $old, $new);
+        $previousIndexes = $this->renameIndexedField($key, $declared, $new);
 
-        $this->journal(function () use ($key, $old, $new, $touchedDocs, $touchedIndexes): void {
+        $this->journal(function () use ($key, $old, $new, $touchedDocs, $previousIndexes): void {
             if (! isset($this->data[$key])) {
                 return;
             }
@@ -792,7 +793,7 @@ class Memory extends Adapter implements Feature\Relationships
                 unset($document);
             }
             unset($entry);
-            $this->renameIndexedField($key, $touchedIndexes, $new, $old);
+            $this->restoreIndexedFields($key, $previousIndexes);
         });
 
         return true;
@@ -986,8 +987,8 @@ class Memory extends Adapter implements Feature\Relationships
             $this->data[$key]['documents'][$storageKey] = $document;
             $touched[] = $storageKey;
         }
-        $touchedIndexes = $this->renameIndexedField($key, \array_keys($this->data[$key]['indexes']), $oldKey, $newKey);
-        $this->journal(function () use ($key, $oldKey, $newKey, $hadAttribute, $touched, $touchedIndexes): void {
+        $previousIndexes = $this->renameIndexedField($key, $oldKey, $newKey);
+        $this->journal(function () use ($key, $oldKey, $newKey, $hadAttribute, $touched, $previousIndexes): void {
             if (! isset($this->data[$key])) {
                 return;
             }
@@ -995,7 +996,7 @@ class Memory extends Adapter implements Feature\Relationships
                 $this->data[$key]['attributes'][$oldKey] = $this->data[$key]['attributes'][$newKey];
                 unset($this->data[$key]['attributes'][$newKey]);
             }
-            $this->renameIndexedField($key, $touchedIndexes, $newKey, $oldKey);
+            $this->restoreIndexedFields($key, $previousIndexes);
             foreach ($touched as $storageKey) {
                 if (! isset($this->data[$key]['documents'][$storageKey])) {
                     continue;
@@ -1009,31 +1010,61 @@ class Memory extends Adapter implements Feature\Relationships
     }
 
     /**
-     * @param  array<string>  $indexIds
-     * @return list<string>
+     * @return array<string, array<mixed>>
      */
-    private function renameIndexedField(string $key, array $indexIds, string $from, string $to): array
+    private function renameIndexedField(string $key, string $from, string $to): array
     {
-        $touched = [];
-        foreach ($indexIds as $indexId) {
-            $attributes = $this->data[$key]['indexes'][$indexId]['attributes'] ?? null;
+        $previous = [];
+        foreach ($this->data[$key]['indexes'] as $indexId => $index) {
+            $attributes = $index['attributes'] ?? null;
             if (! \is_array($attributes)) {
                 continue;
             }
-            $changed = false;
+            $renamed = $attributes;
             foreach ($attributes as $position => $attribute) {
-                if (\is_string($attribute) && ! \str_contains($attribute, '.') && $this->filter($attribute) === $from) {
-                    $attributes[$position] = $to;
-                    $changed = true;
+                if (\is_string($attribute) && $this->namesField($key, $attribute, $from)) {
+                    $renamed[$position] = $to;
                 }
             }
-            if ($changed) {
-                $this->data[$key]['indexes'][$indexId]['attributes'] = $attributes;
-                $touched[] = $indexId;
+            if ($renamed !== $attributes) {
+                $previous[$indexId] = $attributes;
+                $this->data[$key]['indexes'][$indexId]['attributes'] = $renamed;
             }
         }
 
-        return $touched;
+        return $previous;
+    }
+
+    /**
+     * @param  array<string, array<mixed>>  $previous
+     */
+    private function restoreIndexedFields(string $key, array $previous): void
+    {
+        foreach ($previous as $indexId => $attributes) {
+            if (isset($this->data[$key]['indexes'][$indexId])) {
+                $this->data[$key]['indexes'][$indexId]['attributes'] = $attributes;
+            }
+        }
+    }
+
+    private function namesField(string $key, string $attribute, string $field): bool
+    {
+        if (\strcasecmp($attribute, $field) === 0) {
+            return true;
+        }
+
+        return $this->filter($attribute) === $this->filter($field) && ! $this->isObjectPath($key, $attribute);
+    }
+
+    private function isObjectPath(string $key, string $attribute): bool
+    {
+        if (! \str_contains($attribute, '.')) {
+            return false;
+        }
+
+        $head = $this->filter(\explode('.', $attribute, 2)[0]);
+
+        return ($this->data[$key]['attributes'][$head]['type'] ?? null) === ColumnType::Object->value;
     }
 
     protected function dropDocumentField(string $collection, string $field): void

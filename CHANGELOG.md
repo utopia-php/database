@@ -21,6 +21,10 @@ is rolled back. It needs no code change; see [Upgrading from 10.5.0 to 10.5.1](U
 - When `updateRelationship()` renames a relationship, the adapter fails the rename and the schema cannot be read back,
   the adapter's error is reported instead of the read's, and the child collection's indexes that making a two-way
   one-to-one relationship one-way shrank are restored.
+- When `updateRelationship()` fails after the adapter renamed the relationship and renaming it back fails too, the
+  failure is reported as an incomplete rollback with the original error as its cause instead of being ignored. When
+  making a two-way one-to-one relationship one-way while renaming both keys fails, only the field the update renamed
+  is renamed back.
 - On MongoDB under shared tables, `updateRelationship()` renames the fields of each collection only on the documents
   of the tenant that owns that collection's definition, not every tenant's; a definition without a tenant still
   renames them all, and when the tenant has neither its own definition nor one without a tenant the update fails

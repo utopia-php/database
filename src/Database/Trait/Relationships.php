@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Trait;
 
+use Closure;
 use Exception;
 use Throwable;
 use Utopia\Console;
@@ -410,17 +411,8 @@ trait Relationships
             }
         } catch (Throwable $error) {
             self::bestEffort($restores);
-
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
-                )]);
-            }
-
-            $restore($error);
+            $undoFailure = $adapterUpdated ? self::undoAdapterRename($adapter, $collectionId, $renamed, $side, $key, $oldTwoWayKey) : null;
+            self::completeRollback($key, $undoFailure, $restore, $error);
 
             throw $error;
         }
@@ -433,21 +425,13 @@ trait Relationships
                 $indexRenamesCompleted[] = [$indexedCollection, $to, $from];
             }
         } catch (Throwable $error) {
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $current->twoWay),
-                )]);
-            }
-
+            $undoFailure = $adapterUpdated ? self::undoAdapterRename($adapter, $collectionId, $renamed, $side, $key, $oldTwoWayKey) : null;
             self::bestEffort(\array_map(
                 fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
                 \array_reverse($indexRenamesCompleted),
             ));
             self::bestEffort($restores);
-            $restore($error);
+            self::completeRollback($key, $undoFailure, $restore, $error);
 
             throw new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
         }
@@ -928,6 +912,47 @@ trait Relationships
         }
 
         return false;
+    }
+
+    /**
+     * Rename the fields the adapter moved to the keys of $renamed back to $key and $twoWayKey, with the same direction
+     * the forward rename was made in, and return the failure that left them moved.
+     */
+    private static function undoAdapterRename(Feature\Relationships $adapter, string $collection, Relationship $renamed, RelationshipSide $side, string $key, string $twoWayKey): ?Throwable
+    {
+        try {
+            $undone = $adapter->updateRelationship(
+                $collection,
+                $renamed,
+                $side,
+                new RelationshipUpdate(key: $key, twoWayKey: $twoWayKey, twoWay: $renamed->twoWay),
+            );
+        } catch (Throwable $failure) {
+            return $failure;
+        }
+
+        return $undone ? null : new RefusedException("Failed to rename relationship '{$renamed->key}' back to '{$key}'");
+    }
+
+    /**
+     * Restore the shrunk indexes, unless the adapter's rename could not be undone: then they are restored best effort
+     * and the rollback is reported incomplete, with the original error as its cause.
+     *
+     * @param  Closure(?Throwable): void  $restore
+     *
+     * @throws DatabaseException
+     */
+    private static function completeRollback(string $key, ?Throwable $undoFailure, Closure $restore, Throwable $error): void
+    {
+        if ($undoFailure === null) {
+            $restore($error);
+
+            return;
+        }
+
+        self::bestEffort([static fn () => $restore($error)]);
+
+        throw new DatabaseException("Failed to restore relationship '{$key}' (rollback incomplete): ".$undoFailure->getMessage().' | Cause: '.$error->getMessage(), previous: $error);
     }
 
     /**

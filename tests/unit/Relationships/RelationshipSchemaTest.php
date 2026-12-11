@@ -1717,6 +1717,57 @@ final class RelationshipSchemaTest extends TestCase
         $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'authors'));
     }
 
+    public function testAOneWayFlipWhoseFailedRenameCannotBeInspectedRestoresTheChildIndexes(): void
+    {
+        $cause = new RuntimeException('the engine failed the rename');
+        $adapter = new class (new PDO('sqlite::memory:'), $cause) extends SQLite {
+            private bool $unreadable = false;
+
+            public function __construct(PDO $pdo, private readonly RuntimeException $cause)
+            {
+                parent::__construct($pdo);
+            }
+
+            #[\Override]
+            public function updateRelationship(string $collection, Relationship $relationship, RelationshipSide $side, Update $update): bool
+            {
+                $this->unreadable = true;
+
+                throw $this->cause;
+            }
+
+            #[\Override]
+            public function getSchemaAttributes(string $collection): array
+            {
+                if ($this->unreadable) {
+                    $this->unreadable = false;
+
+                    throw new RuntimeException('the schema could not be read');
+                }
+
+                return parent::getSchemaAttributes($collection);
+            }
+        };
+        $database = $this->database($adapter);
+        $database->createRelationship('books', Relationship::oneToOne(relatedCollection: 'authors', key: 'author', twoWay: true, twoWayKey: 'book'));
+        $database->createIndex('authors', Index::unique(key: 'unique_name_book', attributes: ['name', 'book']));
+        $indexes = $this->indexDefinitions($database, 'authors');
+        $schemaIndexes = $this->schemaIndexIds($database, 'authors');
+
+        try {
+            $database->updateRelationship('books', 'author', new Update(key: 'writer', twoWay: false));
+            $this->fail('a rename the adapter fails must fail the flip');
+        } catch (DatabaseException $error) {
+            $this->assertNotInstanceOf(RefusedException::class, $error);
+            $this->assertSame("Failed to update relationship 'author': the engine failed the rename", $error->getMessage());
+            $this->assertSame($cause, $error->getPrevious());
+        }
+
+        $this->assertTrue($this->relationship($database, 'authors', 'book')->twoWay);
+        $this->assertSame($indexes, $this->indexDefinitions($database, 'authors'));
+        $this->assertSame($schemaIndexes, $this->schemaIndexIds($database, 'authors'));
+    }
+
     /**
      * @param  Closure(): Adapter  $adapter
      */

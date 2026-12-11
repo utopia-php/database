@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Trait;
 
+use Exception;
 use Throwable;
 use Utopia\Console;
 use Utopia\Database\Adapter\Feature;
@@ -348,9 +349,9 @@ trait Relationships
                     new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey, twoWay: $updated->twoWay),
                 );
             } catch (Throwable $error) {
-                $columnRenames = self::relationshipIndexRenames($current->type, $side, $updated->twoWay, $collectionId, $relatedCollectionId, $junction, $key, $newKey, $oldTwoWayKey, $newTwoWayKey);
-                $remaining = $this->relationshipColumnsLeft($columnRenames);
                 try {
+                    $columnRenames = self::relationshipIndexRenames($current->type, $side, $updated->twoWay, $collectionId, $relatedCollectionId, $junction, $key, $newKey, $oldTwoWayKey, $newTwoWayKey);
+                    $remaining = $this->relationshipColumnsLeft($columnRenames);
                     if ($remaining === null || \count($remaining) === \count($columnRenames)) {
                         throw $error;
                     }
@@ -382,15 +383,15 @@ trait Relationships
             }
         }
 
-        $parentAfter = Attribute::relationship($newKey, $renamed, $side);
-        $inverseAfter = Attribute::relationship($newTwoWayKey, $renamed->inverse($collectionId), $inverse->side);
-
         /** @var list<array{string, Attribute}> $updatedAttributes */
         $updatedAttributes = [];
         /** @var list<callable(): mixed> $restores */
         $restores = [];
 
         try {
+            $parentAfter = Attribute::relationship($newKey, $renamed, $side);
+            $inverseAfter = Attribute::relationship($newTwoWayKey, $renamed->inverse($collectionId), $inverse->side);
+
             $this->replaceAttribute($collectionId, $key, $parentAfter);
             $updatedAttributes[] = [$collectionId, $parentAfter];
             $restores[] = fn () => $this->replaceAttribute($collectionId, $newKey, $attribute);
@@ -891,15 +892,19 @@ trait Relationships
         }
 
         $left = [];
-        foreach ($renames as $rename) {
-            [$renamedCollection, $from, $to] = $rename;
-            $moved = $this->hasSchemaColumn($renamedCollection, $to);
-            if ($moved === $this->hasSchemaColumn($renamedCollection, $from)) {
-                return null;
+        try {
+            foreach ($renames as $rename) {
+                [$renamedCollection, $from, $to] = $rename;
+                $moved = $this->hasSchemaColumn($renamedCollection, $to);
+                if ($moved === $this->hasSchemaColumn($renamedCollection, $from)) {
+                    return null;
+                }
+                if (! $moved) {
+                    $left[] = $rename;
+                }
             }
-            if (! $moved) {
-                $left[] = $rename;
-            }
+        } catch (Exception) {
+            return null;
         }
 
         return $left;

@@ -16,6 +16,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Permission;
+use Utopia\Database\Query;
 use Utopia\Database\Role;
 
 /**
@@ -138,6 +139,34 @@ final class FilterArgumentsTest extends TestCase
         $this->assertNotContains(['', ''], self::$encoded);
         $stored = $database->skipFilters(fn () => $database->getDocument(self::COLLECTION, 'one'));
         $this->assertSame('enc:secrets:token:x', $stored->getAttribute('token'));
+    }
+
+    /**
+     * Groups are decoded through a collection built for the aggregation; the filter is still told the collection each
+     * group is read from, the joined one included.
+     */
+    public function testAggregateDecodesGroupsWithTheirCollection(): void
+    {
+        $database = $this->database(new SQLite(new PDO('sqlite::memory:')));
+        $database->createCollection(Collection::create(
+            id: 'vaults',
+            attributes: [Attribute::string(key: 'label', size: 128, filters: [self::RECORDING])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'one', 'token' => 'a', 'code' => 'b']));
+        $database->createDocument('vaults', new Document([Document::ID => 'one', 'label' => 'L']));
+
+        self::$decoded = [];
+        $rows = $database->aggregate(self::COLLECTION, [
+            Query::count('*', 'rows'),
+            Query::join('vaults', 'v', [Query::on('$id', '$id')]),
+            Query::groupBy(['token', 'v.label']),
+        ]);
+
+        $this->assertEqualsCanonicalizing([['token', self::COLLECTION], ['label', 'vaults']], self::$decoded);
+        $this->assertCount(1, $rows);
+        $this->assertSame('a', $rows[0]['token']);
+        $this->assertSame('L', $rows[0]['v.label']);
     }
 
     /**

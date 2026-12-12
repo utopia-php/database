@@ -641,6 +641,23 @@ trait Documents
         return \strcmp($a, $b);
     }
 
+    /** Return whether any subscriber still needs the rows after the budget checks. */
+    private function checkBatchPreimageBudgets(string $collectionId, int $size): bool
+    {
+        foreach ($this->preimageHooks as $hook) {
+            if ($hook instanceof \Utopia\Database\Hook\BudgetedPreimages) {
+                try {
+                    $hook->beforeBatch($collectionId, $size);
+                } catch (Throwable) {
+                    // A broken observer must not abort the write. Keep the usual reads for hooks still attached.
+                    Console::warning('Warning: Failed to check the pre-image budget.');
+                }
+            }
+        }
+
+        return $this->preimageHooks !== [];
+    }
+
     /**
      * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
      * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
@@ -661,19 +678,7 @@ trait Documents
             $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
         }
 
-        foreach ($this->preimageHooks as $hook) {
-            if ($hook instanceof \Utopia\Database\Hook\BudgetedPreimages) {
-                try {
-                    $hook->beforeBatch($collection->getId(), \count($documents));
-                } catch (Throwable) {
-                    // A broken observer must not abort the write. Keep the usual reads for hooks still attached.
-                    Console::warning('Warning: Failed to check the pre-image budget.');
-                }
-            }
-        }
-
-        // A subscriber may have detached itself. Another may still need every row.
-        if ($this->preimageHooks === []) {
+        if (! $this->checkBatchPreimageBudgets($collection->getId(), \count($documents))) {
             return;
         }
 

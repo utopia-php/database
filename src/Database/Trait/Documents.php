@@ -75,6 +75,9 @@ use WeakMap;
 
 trait Documents
 {
+    /** Batch preimage subscribers can reserve reads before the first row lock. */
+    public const bool SUPPORTS_PREIMAGE_BATCH_BUDGET = true;
+
     private const array FLOATING_AGGREGATES = [
         Method::Sum,
         Method::Avg,
@@ -656,6 +659,22 @@ trait Documents
         if ($this->hasSharedTables() && $this->isTenantPerDocument()) {
             // Without its tenant a found document cannot be told from another tenant's row under the same id.
             $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
+        }
+
+        foreach ($this->preimageHooks as $hook) {
+            if ($hook instanceof \Utopia\Database\Hook\BudgetedPreimages) {
+                try {
+                    $hook->beforeBatch($collection->getId(), \count($documents));
+                } catch (Throwable) {
+                    // A broken observer must not abort the write. Keep the usual reads for hooks still attached.
+                    Console::warning('Warning: Failed to check the pre-image budget.');
+                }
+            }
+        }
+
+        // A subscriber may have detached itself. Another may still need every row.
+        if ($this->preimageHooks === []) {
+            return;
         }
 
         \usort($documents, static fn (Document $a, Document $b): int => self::compareSequences((string) $a->getSequence(), (string) $b->getSequence()));

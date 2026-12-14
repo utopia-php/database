@@ -1816,6 +1816,64 @@ trait ColumnPermissionTests
         $this->assertNotContains('read("any", "backlink")', $right);
     }
 
+    /**
+     * A row's own grant admits the row. It does not widen what may be read of it.
+     *
+     * The two axes meet only under documentSecurity, and only for a caller who holds both a
+     * column-scoped collection grant and an unscoped grant on the row. Letting the row win
+     * would put the gate in reach of anyone who can write one: a create carrying read("any")
+     * would undo every column restriction the collection declared. So the collection decides
+     * the columns and the row decides the row.
+     */
+    public function testARowGrantDoesNotWidenAColumnScopedRead(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        $authorization = $database->getAuthorization();
+
+        $database->withColumnPermissions(fn () => $database->createCollection(Collection::create(
+            id: 'columnGrantsRowGrant',
+            attributes: [
+                Attribute::string(key: 'name', size: 64),
+                Attribute::integer(key: 'salary'),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any(), 'name'),
+            ],
+            documentSecurity: true,
+        )));
+
+        $authorization->skip(fn () => $database->createDocument('columnGrantsRowGrant', new Document([
+            '$id' => 'r1',
+            'name' => 'Ada',
+            'salary' => 120000,
+            // Whole-row read, naming no column, which is the only shape a row may carry.
+            '$permissions' => [Permission::read(Role::any())],
+        ])));
+
+        $this->asRole($authorization, Role::any()->toString(), function () use ($database): void {
+            $document = $database->getDocument('columnGrantsRowGrant', 'r1');
+
+            $this->assertSame('Ada', $document->getAttribute('name'));
+            $this->assertNull($document->getAttribute('salary'), 'the row grant widened a column-scoped read');
+
+            // The same through find(), so the rule does not depend on the entry point.
+            $found = $database->find('columnGrantsRowGrant');
+            $this->assertCount(1, $found);
+            $this->assertNull($found[0]->getAttribute('salary'));
+
+            // And the query gate still refuses the column the mask removed, rather than
+            // letting the row grant answer for it.
+            try {
+                $database->find('columnGrantsRowGrant', [Query::greaterThan('salary', 1)]);
+                $this->fail('a row grant was allowed to answer for an ungranted column');
+            } catch (AuthorizationException $e) {
+                $this->assertStringContainsString('Missing "read" permission for column "salary"', $e->getMessage());
+            }
+        });
+    }
+
     public function testADocumentPermissionNamingNoColumnIsUnaffected(): void
     {
         /** @var Database $database */

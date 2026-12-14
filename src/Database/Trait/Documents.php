@@ -1593,8 +1593,14 @@ trait Documents
      * a column is simply unreachable until something grants it.
      *
      * Null means "do not narrow", which covers the ordinary collection where no grant names a
-     * column at all, and the caller who holds a whole-row grant. A document's own permissions
-     * never name a column, so a row-level grant is whole-row and reaches everything.
+     * column at all, and the caller who holds a whole-row grant on the collection.
+     *
+     * Column reach is the collection's to decide and only the collection's. A document's own
+     * permissions never name a column, so a row-level grant admits the row without widening
+     * what may be read of it: a caller holding a column-scoped collection grant reaches that
+     * column and no further, whatever the row's own permissions say. Reading it the other way
+     * would hand the gate to anyone who can write a row -- under documentSecurity a create
+     * carrying read("any") would expose every column the collection restricted.
      *
      * @return list<string>|null
      *

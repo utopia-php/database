@@ -684,6 +684,7 @@ trait Documents
      *
      * @param  array<Query>  $queries
      *
+     * @throws AuthorizationException
      * @throws DatabaseException
      * @throws QueryException
      */
@@ -712,6 +713,14 @@ trait Documents
                 throw new QueryException($validator->getDescription());
             }
         }
+
+        // getDocument() reaches the adapter through here with the caller's own queries, and
+        // maskColumns() only empties fields out of the answer. A filter still decides whether
+        // the row comes back at all, which answers a question about the column it names, so
+        // the same gate find() uses has to run before the read rather than after it. Placed
+        // after the validation above for the reason fetch() gives: a malformed query is
+        // reported as malformed rather than reaching this.
+        $this->assertQueryColumns($collection, $queries, $joinedCollections);
 
         $relationships = self::relationshipAttributes($collection);
 

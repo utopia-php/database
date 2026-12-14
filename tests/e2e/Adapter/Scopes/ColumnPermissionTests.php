@@ -775,6 +775,142 @@ trait ColumnPermissionTests
     }
 
     /**
+     * getDocument() takes queries too, and masking the answer is not a gate.
+     *
+     * The row comes back or it does not, and a filter naming a column decides which, so a
+     * caller holding row access could ask about a column it may not read one comparison at a
+     * time. That is a binary search, not a single bit. The gate find() uses has to run here
+     * as well, before the adapter is reached rather than on the way out.
+     */
+    public function testGetDocumentRefusesAQueryNamingAnUngrantedColumn(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        $authorization = $database->getAuthorization();
+
+        $database->withColumnPermissions(fn () => $database->createCollection(Collection::create(
+            id: 'columnGrantsGetDocument',
+            attributes: [
+                Attribute::string(key: 'name', size: 64),
+                Attribute::integer(key: 'salary'),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any(), 'name'),
+                Permission::read(Role::team('hr'), 'salary'),
+            ],
+        )));
+
+        $authorization->skip(fn () => $database->createDocument('columnGrantsGetDocument', new Document([
+            '$id' => 'e1',
+            'name' => 'Ada',
+            'salary' => 120000,
+        ])));
+
+        $refused = [
+            'filter' => [Query::equal('salary', [120000])],
+            'range filter' => [Query::greaterThan('salary', 1)],
+            'select' => [Query::select(['salary'])],
+        ];
+
+        $this->asRole($authorization, Role::any()->toString(), function () use ($refused, $database): void {
+            foreach ($refused as $what => $queries) {
+                try {
+                    $database->getDocument('columnGrantsGetDocument', 'e1', $queries);
+                    $this->fail($what.' on an ungranted column was allowed through getDocument()');
+                } catch (AuthorizationException $e) {
+                    $this->assertStringContainsString('Missing "read" permission for column "salary"', $e->getMessage(), $what);
+                }
+            }
+
+            // A filter the grant does reach is answered as usual, and the answer is still masked.
+            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::equal('name', ['Ada'])]);
+            $this->assertSame('Ada', $document->getAttribute('name'));
+            $this->assertNull($document->getAttribute('salary'));
+
+            // As is a read that names nothing at all, which the gate leaves alone.
+            $this->assertNull($database->getDocument('columnGrantsGetDocument', 'e1')->getAttribute('salary'));
+        });
+
+        // The grant decides it and not the method: hr reaches salary through the same call.
+        $this->asRole($authorization, Role::team('hr')->toString(), function () use ($database): void {
+            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::greaterThan('salary', 1)]);
+            $this->assertSame(120000, $document->getAttribute('salary'));
+        });
+    }
+
+    /**
+     * And the join half of the same gate.
+     *
+     * maskColumns() masks against the base collection, so a joined collection's columns would
+     * come back whole. rejectRestrictedJoins() is reached only through the same guard, which
+     * means getDocument() refused nothing until it ran here.
+     */
+    public function testGetDocumentRefusesAJoinWhileAColumnGrantApplies(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->markTestSkipped('Adapter does not support joins');
+        }
+
+        $authorization = $database->getAuthorization();
+
+        $database->createCollection(Collection::create(
+            id: 'columnGrantsGetJoined',
+            attributes: [
+                Attribute::string(key: 'mainId', size: 64),
+                Attribute::string(key: 'note', size: 64),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any()),
+                // asRole() replaces the role list, so exec holds nothing that "any" would cover.
+                Permission::read(Role::team('exec')),
+            ],
+        ));
+
+        $database->withColumnPermissions(fn () => $database->createCollection(Collection::create(
+            id: 'columnGrantsGetJoinBase',
+            attributes: [
+                Attribute::string(key: 'name', size: 64),
+                Attribute::integer(key: 'salary'),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any(), 'name'),
+                Permission::read(Role::team('exec')),
+            ],
+        )));
+
+        $authorization->skip(function () use ($database): void {
+            $database->createDocument('columnGrantsGetJoinBase', new Document(['$id' => 'm1', 'name' => 'Ada', 'salary' => 120000]));
+            $database->createDocument('columnGrantsGetJoined', new Document(['$id' => 's1', 'mainId' => 'm1', 'note' => 'hi']));
+        });
+
+        $this->asRole($authorization, Role::any()->toString(), function () use ($database): void {
+            try {
+                $database->getDocument('columnGrantsGetJoinBase', 'm1', [
+                    Query::join('columnGrantsGetJoined', 'entry', [Query::on('$id', 'mainId')]),
+                ]);
+                $this->fail('a column-restricted role was allowed to join through getDocument()');
+            } catch (QueryException $e) {
+                $this->assertStringContainsString('Join queries are not supported', $e->getMessage());
+            }
+        });
+
+        // A whole-row grant is not restricted, so the same read joins as it always did.
+        $this->asRole($authorization, Role::team('exec')->toString(), function () use ($database): void {
+            $document = $database->getDocument('columnGrantsGetJoinBase', 'm1', [
+                Query::join('columnGrantsGetJoined', 'entry', [Query::on('$id', 'mainId')]),
+            ]);
+
+            $this->assertSame(120000, $document->getAttribute('salary'));
+        });
+    }
+
+    /**
      * A write touching a column the caller may not change is refused, and refused whole.
      *
      * Applying the part they are allowed and dropping the rest would leave a document neither

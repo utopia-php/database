@@ -6,6 +6,7 @@ use PDO;
 use PHPUnit\Framework\TestCase;
 use Tests\E2E\Adapter\Scopes\AggregationTests;
 use Tests\E2E\Adapter\Scopes\AttributeTests;
+use Tests\E2E\Adapter\Scopes\CaseVariantUpsertTests;
 use Tests\E2E\Adapter\Scopes\CollectionTests;
 use Tests\E2E\Adapter\Scopes\ColumnPermissionTests;
 use Tests\E2E\Adapter\Scopes\CursorTests;
@@ -26,6 +27,7 @@ use Tests\E2E\Adapter\Scopes\MetadataCacheTests;
 use Tests\E2E\Adapter\Scopes\ObjectAttributeTests;
 use Tests\E2E\Adapter\Scopes\OperatorTests;
 use Tests\E2E\Adapter\Scopes\PermissionTests;
+use Tests\E2E\Adapter\Scopes\PreimageTests;
 use Tests\E2E\Adapter\Scopes\RelationshipTests;
 use Tests\E2E\Adapter\Scopes\SchemalessTests;
 use Tests\E2E\Adapter\Scopes\SchemaReconciliationTests;
@@ -52,6 +54,7 @@ abstract class Base extends TestCase
 {
     use AggregationTests;
     use AttributeTests;
+    use CaseVariantUpsertTests;
     use CollectionTests;
     use CursorTests;
     use ColumnPermissionTests;
@@ -72,6 +75,7 @@ abstract class Base extends TestCase
     use ObjectAttributeTests;
     use OperatorTests;
     use PermissionTests;
+    use PreimageTests;
     use RelationshipTests;
     use SchemaReconciliationTests;
     use SchemalessTests;

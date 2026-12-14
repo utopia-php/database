@@ -14,6 +14,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Builder\MariaDB as MariaDBBuilder;
 use Utopia\Database\Builder\Scoping;
 use Utopia\Database\Capability;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
@@ -594,6 +595,41 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
     }
 
     /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $statement = $this->prepareStatement(
+            'SELECT '.$this->quote(Collection::INDEXES).' FROM '.$this->getTable(Database::METADATA).' WHERE '.$this->quote(Storage::UID).' = ? AND NOT ('.$this->quote(Storage::TENANT).' <=> ?)',
+            Event::IndexDelete,
+        );
+        $statement->bindValue(1, $collection);
+        $statement->bindValue(2, $owner);
+
+        try {
+            $this->execute($statement);
+            $definitions = $statement->fetchAll(PDO::FETCH_COLUMN);
+            $statement->closeCursor();
+        } catch (PDOException $e) {
+            throw $this->processException($e);
+        }
+
+        $keys = [];
+        foreach ($definitions as $indexes) {
+            \array_push($keys, ...self::indexKeys($indexes));
+        }
+
+        return $keys;
+    }
+
+    /**
      * @throws Exception
      */
     #[\Override]
@@ -1054,6 +1090,19 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
      * ER_REGEXP_ERROR, for a pattern PCRE cannot compile or run.
      */
     protected const array INVALID_REGEX_ERRORS = [1139];
+
+    /**
+     * ER_TOO_MANY_KEYS, ER_TOO_MANY_KEY_PARTS, ER_TOO_BIG_FIELDLENGTH, ER_TOO_MANY_FIELDS and ER_TOO_BIG_ROWSIZE: a
+     * table definition the engine refuses for exceeding one of its own limits. InnoDB's row size ceiling (8126
+     * bytes inline) sits below the 65535 bytes the width check counts against, so these reach the engine.
+     */
+    private const array SCHEMA_LIMIT_ERRORS = [
+        1069 => 'Index limit reached',
+        1070 => 'Index attribute limit reached',
+        1074 => 'Attribute size limit reached',
+        1117 => 'Column limit reached',
+        1118 => 'Row width limit reached',
+    ];
 
     /** The session timeout last set, in milliseconds. */
     private int $appliedTimeout = 0;
@@ -1588,6 +1637,11 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
 
         if ($e->getCode() === '42000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1061) {
             return new DuplicateException('Index already exists', $e->getCode(), $e);
+        }
+
+        $limit = \is_int($e->errorInfo[1] ?? null) ? self::SCHEMA_LIMIT_ERRORS[$e->errorInfo[1]] ?? null : null;
+        if ($limit !== null) {
+            return new LimitException($limit, $e->getCode(), $e);
         }
 
         if ($e->getCode() === '42000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1071) {

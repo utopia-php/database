@@ -410,6 +410,62 @@ trait DocumentTests
         }
     }
 
+    public function testAllDigitAttributeKeysKeepTheirValues(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'allDigitKeys';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'title', size: 64, required: false),
+            Attribute::string(key: '0', size: 64, required: false),
+            Attribute::string(key: '333', size: 64, required: false),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        $digits = static fn (Document $document): array => [
+            'title' => $document->getAttribute('title'),
+            '0' => $document->getAttribute('0'),
+            '333' => $document->getAttribute('333'),
+        ];
+
+        try {
+            $database->createDocument($collection, (new Document(['$id' => 'one', 'title' => 'first']))->setAttribute('0', 'zero')->setAttribute('333', 'three'));
+            $database->createDocuments($collection, [(new Document(['$id' => 'two', 'title' => 'second']))->setAttribute('0', 'nought')->setAttribute('333', 'thirty')]);
+
+            $this->assertSame(['title' => 'first', '0' => 'zero', '333' => 'three'], $digits($database->getDocument($collection, 'one')));
+            $this->assertSame(
+                [['title' => 'first', '0' => 'zero', '333' => 'three'], ['title' => 'second', '0' => 'nought', '333' => 'thirty']],
+                \array_map($digits, $database->find($collection, [Query::orderAsc('title')])),
+            );
+
+            $database->updateDocument($collection, 'one', new Document(['title' => 'renamed']));
+            $this->assertSame(['title' => 'renamed', '0' => 'zero', '333' => 'three'], $digits($database->getDocument($collection, 'one')), 'An update of another attribute keeps the all-digit ones');
+
+            $database->updateDocument($collection, 'one', (new Document())->setAttribute('333', 'changed'));
+            $this->assertSame(['title' => 'renamed', '0' => 'zero', '333' => 'changed'], $digits($database->getDocument($collection, 'one')), 'An update of 333 lands on 333, not on 0');
+
+            $database->updateDocuments($collection, (new Document())->setAttribute('333', 'bulk'), [Query::equal('$id', ['two'])]);
+            $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'bulk'], $digits($database->getDocument($collection, 'two')));
+
+            // The utopia extension's query builder drops integer column names from the conflict update list.
+            if ($database->getAdapter()->hasFeature(Feature\Upserts::class) && ! \extension_loaded('utopia')) {
+                $database->upsertDocuments($collection, [(new Document(['$id' => 'two', 'title' => 'second']))->setAttribute('0', 'nought')->setAttribute('333', 'upserted')]);
+                $this->assertSame(['title' => 'second', '0' => 'nought', '333' => 'upserted'], $digits($database->getDocument($collection, 'two')), 'An upsert of an existing document keeps the all-digit keys');
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testBigintSequence(): void
     {
         /** @var Database $database */
@@ -5848,18 +5904,6 @@ trait DocumentTests
         $this->assertEquals('second', $newDocument->getAttribute('first'));
         $this->assertEquals('', $newDocument->getAttribute('last'));
 
-        try {
-            $database->upsertDocuments(__FUNCTION__, [
-                $existingDocument->removeAttribute('first'),
-                $newDocument
-            ]);
-            $this->fail('Failed to throw exception');
-        } catch (Throwable $e) {
-            if ($database->getAdapter()->supports(Capability::DefinedAttributes)) {
-                $this->assertTrue($e instanceof StructureException, $e->getMessage());
-            }
-        }
-
         // Ensure missing optionals on existing document is allowed
         $docs = $database->upsertDocuments(__FUNCTION__, [
             $existingDocument
@@ -5923,6 +5967,95 @@ trait DocumentTests
         $this->assertEquals('last', $doc4->getAttribute('last'));
     }
 
+    public function testUpsertKeepsStoredRequired(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (!($database->getAdapter()->hasFeature(Feature\Upserts::class))) {
+            $this->expectNotToPerformAssertions();
+            return;
+        }
+
+        $database->createCollection(Collection::create(id: __FUNCTION__, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+            Permission::delete(Role::any()),
+        ], documentSecurity: false));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'source', size: 128, required: true));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'name', size: 128, required: true));
+        $database->createAttribute(__FUNCTION__, Attribute::string(key: 'milestones', size: 128));
+
+        $database->createDocument(__FUNCTION__, new Document([
+            '$id' => 'existing',
+            'source' => 'github',
+            'name' => 'Existing',
+            'milestones' => 'none',
+        ]));
+
+        $count = $database->upsertDocuments(__FUNCTION__, [
+            new Document([
+                '$id' => 'existing',
+                'milestones' => 'first',
+            ]),
+            new Document([
+                '$id' => 'created',
+                'source' => 'gitlab',
+                'name' => 'Created',
+            ]),
+        ]);
+
+        $this->assertSame(2, $count);
+
+        $existing = $database->getDocument(__FUNCTION__, 'existing');
+        $this->assertSame('github', $existing->getAttribute('source'));
+        $this->assertSame('Existing', $existing->getAttribute('name'));
+        $this->assertSame('first', $existing->getAttribute('milestones'));
+
+        $created = $database->getDocument(__FUNCTION__, 'created');
+        $this->assertSame('gitlab', $created->getAttribute('source'));
+        $this->assertSame('Created', $created->getAttribute('name'));
+
+        $database->upsertDocument(__FUNCTION__, new Document([
+            '$id' => 'existing',
+            'name' => 'Renamed',
+        ]));
+
+        $existing = $database->getDocument(__FUNCTION__, 'existing');
+        $this->assertSame('github', $existing->getAttribute('source'));
+        $this->assertSame('Renamed', $existing->getAttribute('name'));
+        $this->assertSame('first', $existing->getAttribute('milestones'));
+
+        $count = $database->upsertDocuments(__FUNCTION__, [
+            new Document([
+                '$id' => 'existing',
+                'name' => 'Renamed',
+            ]),
+        ]);
+
+        $this->assertSame(0, $count);
+        $this->assertSame($existing->getUpdatedAt(), $database->getDocument(__FUNCTION__, 'existing')->getUpdatedAt());
+
+        if (!$database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            return;
+        }
+
+        try {
+            $database->upsertDocuments(__FUNCTION__, [
+                new Document([
+                    '$id' => 'missing',
+                    'milestones' => 'first',
+                ]),
+            ]);
+            $this->fail('Upserting a new document without its required attributes should throw');
+        } catch (StructureException $e) {
+            $this->assertStringContainsString('Missing required attribute', $e->getMessage());
+        }
+
+        $this->assertTrue($database->getDocument(__FUNCTION__, 'missing')->isEmpty());
+    }
+
     public function testUpsertDocumentsNoop(): void
     {
         if (!($this->getDatabase()->getAdapter()->hasFeature(Feature\Upserts::class))) {
@@ -5950,6 +6083,66 @@ trait DocumentTests
         // No changes, should return 0
         $count = $this->getDatabase()->upsertDocuments(__FUNCTION__, [$document]);
         $this->assertEquals(0, $count);
+    }
+
+    public function testUpsertDocumentsNoopStillRequiresPermission(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! ($database->getAdapter()->hasFeature(Feature\Upserts::class))) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $auth = $database->getAuthorization();
+        $collection = 'upsertNoopPermission';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+        ], documentSecurity: true));
+        $database->createAttribute($collection, Attribute::string(key: 'secret', size: 128, required: true));
+
+        $document = new Document([
+            '$id' => 'private',
+            'secret' => 'hunter2',
+            '$permissions' => [
+                Permission::read(Role::user('owner')),
+                Permission::update(Role::user('owner')),
+            ],
+        ]);
+        $database->upsertDocuments($collection, [$document]);
+        $updatedAt = $auth->skip(fn () => $database->getDocument($collection, 'private'))->getUpdatedAt();
+
+        try {
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+            $auth->addRole(Role::user('intruder')->toString());
+
+            // An unchanged copy must be refused like any other payload, or the refusal tells a guess apart
+            foreach (['hunter2', 'guess'] as $secret) {
+                try {
+                    $database->upsertDocuments($collection, [new Document([
+                        '$id' => 'private',
+                        'secret' => $secret,
+                        '$permissions' => $document->getPermissions(),
+                    ])]);
+                    $this->fail('An upsert of a document the caller cannot update must be refused, changed or not');
+                } catch (AuthorizationException) {
+                }
+            }
+
+            $this->assertSame($updatedAt, $auth->skip(fn () => $database->getDocument($collection, 'private'))->getUpdatedAt(), 'A refused upsert must not touch the document');
+
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+            $auth->addRole(Role::user('owner')->toString());
+
+            $this->assertSame(0, $database->upsertDocuments($collection, [$document]), 'The owner\'s unchanged upsert is still a no-op');
+        } finally {
+            $auth->cleanRoles();
+            $auth->addRole(Role::any()->toString());
+        }
     }
 
     public function testUpsertDocumentsReadsStoredRowsInOneBatch(): void

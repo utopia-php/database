@@ -17,6 +17,7 @@ use Utopia\Database\Adapter\Memory as DatabaseMemory;
 use Utopia\Database\Adapter\SQLite;
 use Utopia\Database\Attribute;
 use Utopia\Database\Cache\Query as ResultCache;
+use Utopia\Database\Cache\Unfinished;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
@@ -99,10 +100,11 @@ final class DocumentCacheEpochTest extends TestCase
         $cache->failActivations();
 
         $this->assertSame(1, $this->renameDocument($database, 'webhooks', 'hook', 'updated'), 'A stored write must not be reported as failed because its cache activation failed');
+        Unfinished::reset();
 
         $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
         UncachedTwin::of($database)->updateDocument('webhooks', 'hook', new Document(['name' => 'changed']));
-        $this->assertSame('changed', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A collection whose activation failed stays uncached');
+        $this->assertSame('changed', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A collection whose activation failed stays uncached for a reader that cannot tell the write finished');
     }
 
     public function testActivationFailureDoesNotStrandOtherCollectionEpochs(): void
@@ -133,6 +135,7 @@ final class DocumentCacheEpochTest extends TestCase
             $this->renameDocument($database, 'webhooks', 'hook', 'updated');
             $this->renameDocument($database, 'logs', 'log', 'updated');
         });
+        Unfinished::reset();
 
         $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
         UncachedTwin::of($database)->updateDocument('webhooks', 'hook', new Document(['name' => 'changed']));
@@ -312,6 +315,25 @@ final class DocumentCacheEpochTest extends TestCase
         $this->assertSame('changed', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A collection whose owner release failed stays uncached');
     }
 
+    public function testAnOwnerWhoseReleaseFailedStopsBlockingOnceTheCacheRecovers(): void
+    {
+        Unfinished::reset();
+        $cache = new RedisLeasableCache();
+        $database = $this->createDatabaseWithCache($cache);
+        $database->createDocument('webhooks', new Document([
+            '$id' => 'hook',
+            'name' => 'original',
+        ]));
+        $cache->failCompletions();
+        $this->renameDocument($database, 'webhooks', 'hook', 'updated');
+        $cache->recoverCompletions();
+
+        $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        UncachedTwin::of($database)->updateDocument('webhooks', 'hook', new Document(['name' => 'changed']));
+        $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A recovered cache must serve the collection again instead of blocking it until the writer times out');
+    }
+
     private function renameDocument(Database $database, string $collection, string $id, string $name): int
     {
         return $database->updateDocuments($collection, new Document(['name' => $name]), [Query::equal('$id', [$id])]);
@@ -403,6 +425,7 @@ final class DocumentCacheEpochTest extends TestCase
         $cache->failActivations();
 
         $this->renameDocument($database, 'webhooks', 'hook', 'updated');
+        Unfinished::reset();
 
         $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
         UncachedTwin::of($database)->updateDocument('webhooks', 'hook', new Document(['name' => 'changed']));
@@ -425,6 +448,7 @@ final class DocumentCacheEpochTest extends TestCase
         $cache->abandonNextWrite();
 
         $this->renameDocument($database, 'webhooks', 'hook', 'abandoned');
+        Unfinished::reset();
 
         $this->renameDocument($database, 'webhooks', 'hook', 'second');
         $this->assertSame('second', $database->getDocument('webhooks', 'hook')->getAttribute('name'));

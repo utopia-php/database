@@ -197,6 +197,23 @@ trait ObjectAttributeTests
         $this->assertCount(1, $results);
         $this->assertEquals('doc1', $results[0]->getId());
 
+        // Test 10a: a multi-field contains needs every field, so notContains keeps documents missing any of them
+        $results = $database->find($collectionId, [
+            Query::containsAny('meta', [['skills' => ['typescript'], 'user' => ['info' => ['country' => 'US']]]]),
+        ]);
+        $this->assertCount(0, $results);
+
+        $results = $database->find($collectionId, [
+            Query::containsAny('meta', [['skills' => ['typescript'], 'user' => ['info' => ['country' => 'CA']]]]),
+        ]);
+        $this->assertCount(1, $results);
+        $this->assertSame('doc1', $results[0]->getId());
+
+        $results = $database->find($collectionId, [
+            Query::notContains('meta', [['skills' => ['typescript'], 'user' => ['info' => ['country' => 'US']]]]),
+        ]);
+        $this->assertCount(2, $results);
+
         // Test 11: Negative test - query that shouldn't match
         $results = $database->find($collectionId, [
             Query::equal('meta', [['age' => 99]]),
@@ -234,6 +251,23 @@ trait ObjectAttributeTests
         // Should return doc2 only
         $this->assertCount(1, $results);
         $this->assertEquals('doc2', $results[0]->getId());
+
+        // Test 11f: a multi-field object matches only documents where every field matches
+        $results = $database->find($collectionId, [
+            Query::equal('meta', [['age' => 26, 'user' => ['info' => ['country' => 'US']]]]),
+        ]);
+        $this->assertCount(0, $results);
+
+        $results = $database->find($collectionId, [
+            Query::equal('meta', [['age' => 26, 'user' => ['info' => ['country' => 'CA']]]]),
+        ]);
+        $this->assertCount(1, $results);
+        $this->assertSame('doc1', $results[0]->getId());
+
+        $results = $database->find($collectionId, [
+            Query::notEqual('meta', ['age' => 26, 'user' => ['info' => ['country' => 'US']]]),
+        ]);
+        $this->assertCount(2, $results);
 
         // Test 11a: Test getDocument by ID
         $fetchedDoc = $database->getDocument($collectionId, 'doc1');

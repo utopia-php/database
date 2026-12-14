@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "5658aeb8a6bdb6a8e2b42214def072d1",
+    "content-hash": "6752f09d34d6d5a06f6931364eb717dd",
     "packages": [
         {
             "name": "brick/math",
@@ -1378,16 +1378,16 @@
         },
         {
             "name": "symfony/http-client",
-            "version": "v7.4.21",
+            "version": "v7.4.25",
             "source": {
                 "type": "git",
                 "url": "https://github.com/symfony/http-client.git",
-                "reference": "121bf3a973bfd852db85ec32d0d64e9fbed4449b"
+                "reference": "fe047cdc68aee54b315b2f142ab4c0e9c705cefc"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/symfony/http-client/zipball/121bf3a973bfd852db85ec32d0d64e9fbed4449b",
-                "reference": "121bf3a973bfd852db85ec32d0d64e9fbed4449b",
+                "url": "https://api.github.com/repos/symfony/http-client/zipball/fe047cdc68aee54b315b2f142ab4c0e9c705cefc",
+                "reference": "fe047cdc68aee54b315b2f142ab4c0e9c705cefc",
                 "shasum": ""
             },
             "require": {
@@ -1420,6 +1420,7 @@
                 "symfony/amphp-http-client-meta": "^1.0|^2.0",
                 "symfony/cache": "^6.4|^7.0|^8.0",
                 "symfony/dependency-injection": "^6.4|^7.0|^8.0",
+                "symfony/http-foundation": "^6.4.50|^7.4.23|^8.1.11",
                 "symfony/http-kernel": "^6.4|^7.0|^8.0",
                 "symfony/messenger": "^6.4|^7.0|^8.0",
                 "symfony/process": "^6.4|^7.0|^8.0",
@@ -1455,7 +1456,7 @@
                 "http"
             ],
             "support": {
-                "source": "https://github.com/symfony/http-client/tree/v7.4.21"
+                "source": "https://github.com/symfony/http-client/tree/v7.4.25"
             },
             "funding": [
                 {
@@ -1475,7 +1476,8 @@
                     "type": "tidelift"
                 }
             ],
-            "time": "2026-10-13T15:31:38+00:00"
+            "time": "2026-11-27T13:02:26+00:00",
+            "published-time": "2026-11-27T14:42:41+00:00"
         },
         {
             "name": "symfony/http-client-contracts",
@@ -2176,16 +2178,16 @@
         },
         {
             "name": "utopia-php/mongo",
-            "version": "1.5.4",
+            "version": "1.6.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/utopia-php/mongo.git",
-                "reference": "34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88"
+                "reference": "135413e43d08f18030490d8d4f51acf856261101"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/utopia-php/mongo/zipball/34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88",
-                "reference": "34ccfd6e81d76fd6ee9f26313bfad42c95b9ce88",
+                "url": "https://api.github.com/repos/utopia-php/mongo/zipball/135413e43d08f18030490d8d4f51acf856261101",
+                "reference": "135413e43d08f18030490d8d4f51acf856261101",
                 "shasum": ""
             },
             "require": {
@@ -2230,9 +2232,10 @@
             ],
             "support": {
                 "issues": "https://github.com/utopia-php/mongo/issues",
-                "source": "https://github.com/utopia-php/mongo/tree/1.5.4"
+                "source": "https://github.com/utopia-php/mongo/tree/1.6.1"
             },
-            "time": "2026-09-09T05:42:37+00:00"
+            "time": "2026-12-04T20:07:16+00:00",
+            "published-time": "2026-12-04T20:07:23+00:00"
         },
         {
             "name": "utopia-php/pools",
@@ -2292,16 +2295,16 @@
         },
         {
             "name": "utopia-php/query",
-            "version": "0.7.2",
+            "version": "0.8.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/utopia-php/query.git",
-                "reference": "945ef1c9f1c863b0e6e8bbac4c81c1b667dbfc9c"
+                "reference": "8ff24d006c864392a51b1ff14d39c964fe7de184"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/utopia-php/query/zipball/945ef1c9f1c863b0e6e8bbac4c81c1b667dbfc9c",
-                "reference": "945ef1c9f1c863b0e6e8bbac4c81c1b667dbfc9c",
+                "url": "https://api.github.com/repos/utopia-php/query/zipball/8ff24d006c864392a51b1ff14d39c964fe7de184",
+                "reference": "8ff24d006c864392a51b1ff14d39c964fe7de184",
                 "shasum": ""
             },
             "require": {
@@ -2312,6 +2315,9 @@
             },
             "type": "library",
             "autoload": {
+                "files": [
+                    "src/extension.php"
+                ],
                 "psr-4": {
                     "Utopia\\Query\\": "src/"
                 }
@@ -2330,9 +2336,10 @@
             ],
             "support": {
                 "issues": "https://github.com/utopia-php/query/issues",
-                "source": "https://github.com/utopia-php/query/tree/0.7.2"
+                "source": "https://github.com/utopia-php/query/tree/0.8.1"
             },
-            "time": "2026-10-16T10:52:31+00:00"
+            "time": "2026-12-01T01:16:26+00:00",
+            "published-time": "2026-12-01T01:16:38+00:00"
         },
         {
             "name": "utopia-php/telemetry",
@@ -3062,7 +3069,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-04-29T13:31:09+00:00"
+            "time": "2026-04-29T13:31:09+00:00",
+            "published-time": "2026-04-29T13:31:23+00:00"
         },
         {
             "name": "phpstan/phpstan-phpunit",
@@ -5239,5 +5247,5 @@
         "ext-redis": "*"
     },
     "platform-dev": {},
-    "plugin-api-version": "2.9.0"
+    "plugin-api-version": "2.11.0"
 }

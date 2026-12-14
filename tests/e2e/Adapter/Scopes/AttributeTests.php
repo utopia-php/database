@@ -407,6 +407,15 @@ trait AttributeTests
         $this->assertSame(3, $database->count($collection, $ordered));
         $this->assertSame(10, $database->sum($collection, 'dots.score', $ordered));
 
+        $selected = $database->find($collection, [Query::select(['dots.name']), Query::equal('$id', ['c'])]);
+        $this->assertCount(1, $selected);
+        $this->assertSame('w', $selected[0]->getAttribute('dots.name'));
+        $this->assertFalse($selected[0]->offsetExists('dots.score'));
+
+        $document = $database->getDocument($collection, 'c', [Query::select(['dots.name'])]);
+        $this->assertSame('w', $document->getAttribute('dots.name'));
+        $this->assertFalse($document->offsetExists('dots.score'));
+
         $database->deleteCollection($collection);
     }
 

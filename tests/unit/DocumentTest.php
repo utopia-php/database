@@ -107,20 +107,20 @@ class DocumentTest extends TestCase
         $this->assertSame('unmatched', $document->getAttribute('name'));
     }
 
-    public function testFromRowDropsPdoColumnIndexes(): void
+    public function testFromRowKeepsAllDigitColumnNames(): void
     {
         $document = Document::fromRow([
-            0 => 1,
-            1 => 'migration',
+            0 => 'zero',
+            333 => 'three',
             Document::ID => 'migration',
             'state' => 'pending',
             Document::SEQUENCE => '1',
         ]);
 
-        $this->assertSame(['$id', 'state', '$sequence'], \array_keys($document->getArrayCopy()));
         $this->assertSame('migration', $document->getId());
         $this->assertSame('pending', $document->getAttribute('state'));
-        $this->assertNull($document->getAttribute('0'));
+        $this->assertSame('zero', $document->getAttribute('0'));
+        $this->assertSame('three', $document->getAttribute('333'));
     }
 
     public function test_id_and_collection_accessors(): void

@@ -42,7 +42,7 @@ docker compose exec tests vendor/bin/phpunit --configuration phpunit.xml tests/u
   - `Mirror.php`, `Mirror/` -- database mirroring/replication, its write `Filter` and `Failure`
   - `Query.php` -- query builder extension
   - `Trait/` -- Database.php composition: Attributes, Collections, Databases, Documents, Indexes, Relationships, Transactions
-  - `Hook/` -- hook interfaces (Lifecycle, Named, Selective, Attachable, Decorator, Transform, Write, WriteContext) and hooks (Permissions, Relationships, Tenancy, Interceptor); `Hook/Mongo/` holds the MongoDB read hooks
+  - `Hook/` -- hook interfaces (Lifecycle, Named, Selective, Attachable, Decorator, Transform, Write, WriteContext, Preimages) and hooks (Permissions, Relationships, Tenancy, Interceptor); `Hook/Mongo/` holds the MongoDB read hooks
   - `Event.php`, `Event/` -- the event enum, one typed event class per event under Database/, Collection/, Attribute/, Index/, Document/, Permission/, plus Domain and DispatcherHook
   - `Filter.php`, `Filter/` -- built-in filter names, and the Codec, Callback and Registry for instance filters
   - `Cache/` -- `find()` query cache (`Query`, `Invalidator`) and cache bookkeeping

@@ -141,7 +141,8 @@ final class RedisUniqueIndexTest extends TestCase
             new Document(['$id' => 'fifth', 'email' => 'fifth@example.test']),
         ]));
 
-        $this->assertSame($single, $this->memberReads, 'The unique checks must read the collection once per batch, not once per document');
+        // A batch that both updates and creates reads its missed ids once more, to find stored case or accent variants
+        $this->assertSame($single + 1, $this->memberReads, 'The unique checks must read the collection a fixed number of times per batch, not once per document');
         $this->assertSame(['fifth@example.test', 'first-moved@example.test', 'fourth@example.test', 'moved@example.test', 'renamed@example.test'], $this->emails($database));
     }
 

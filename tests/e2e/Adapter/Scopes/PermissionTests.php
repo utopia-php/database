@@ -1882,11 +1882,24 @@ trait PermissionTests
                 '$id' => 'child2',
             ],
         ]);
+
+        // Replacing child1 unlinks it, which writes child1's parent key: that needs update permission on child1
+        try {
+            $database->updateDocument('parentRelationTest', 'parent1', $parent);
+            $this->fail('Unlinking a child the caller cannot update must be refused');
+        } catch (AuthorizationException) {
+        }
+
+        $children = $database->getDocument('parentRelationTest', 'parent1')->getDocuments('children');
+        $this->assertSame(['child1'], \array_map(fn (Document $child) => $child->getId(), $children));
+
+        // Adding a child without removing one only creates it, which the collection's create permission allows
+        $parent->setAttribute('children', ['child1', ['$id' => 'child2']]);
         $updatedParent = $database->updateDocument('parentRelationTest', 'parent1', $parent);
 
-        $updatedChildren = $updatedParent->getDocuments('children');
-        $this->assertNotEmpty($updatedChildren);
-        $this->assertEquals('child2', $updatedChildren[0]->getId());
+        $updatedChildren = \array_map(fn (Document $child) => $child->getId(), $updatedParent->getDocuments('children'));
+        \sort($updatedChildren);
+        $this->assertSame(['child1', 'child2'], $updatedChildren);
 
         $database->deleteCollection('parentRelationTest');
         $database->deleteCollection('childRelationTest');

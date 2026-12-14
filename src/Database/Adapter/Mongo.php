@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Adapter;
 
+use Closure;
 use DateTime as NativeDateTime;
 use DateTimeZone;
 use Exception;
@@ -15,6 +16,7 @@ use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -86,6 +88,11 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     protected Client $client;
 
     /**
+     * The database the client was built for.
+     */
+    private string $default = '';
+
+    /**
      * @var list<Read>
      */
     protected array $readHooks = [];
@@ -93,8 +100,9 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private const int DEFAULT_BATCH_SIZE = 1000;
 
     /**
-     * How many times a transaction that lost a write conflict (112) runs again. Concurrent writes to one document,
-     * such as counters, conflict on every attempt but one, and 7.x's increments did not fail under that load.
+     * How many times a transaction that lost a write conflict ({@see self::WRITE_CONFLICT}) runs again. Concurrent
+     * writes to one document, such as counters, conflict on every attempt but one, and 7.x's increments did not fail
+     * under that load.
      */
     private const int WRITE_CONFLICT_RETRIES = 20;
 
@@ -124,6 +132,33 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * The write concern a commit retry must carry, per the MongoDB transactions specification.
      */
     private const array COMMIT_RETRY_WRITE_CONCERN = ['w' => 'majority', 'wtimeout' => 10_000];
+
+    private const int TYPE_MISMATCH = 14;
+
+    private const int INDEX_NOT_FOUND = 27;
+
+    private const int NAMESPACE_EXISTS = 48;
+
+    private const int MAXIMUM_TIME_EXPIRED = 50;
+
+    private const int INDEX_OPTIONS_CONFLICT = 85;
+
+    private const int WRITE_CONFLICT = 112;
+
+    private const int NO_SUCH_TRANSACTION = 251;
+
+    private const int EXCEEDED_TIME_LIMIT = 262;
+
+    private const int DUPLICATE_KEY = 11000;
+
+    /**
+     * The duplicate key error of an update on servers before 2.6.
+     */
+    private const int DUPLICATE_KEY_ON_UPDATE = 11001;
+
+    private const int VALUE_OUT_OF_RANGE = 28764;
+
+    private const int INVALID_REGULAR_EXPRESSION = 51091;
 
     /**
      * @var array<mixed>|null
@@ -165,7 +200,25 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     public function __construct(Client $client)
     {
         $this->client = $client;
+        $this->database = $this->default = $client->getDatabase();
         $this->client->connect();
+    }
+
+    /**
+     * Points the client at the database too, so operations follow it like every other adapter's. A name the client
+     * refuses as empty points it back at the database it was built for.
+     */
+    #[\Override]
+    public function setDatabase(string $name): static
+    {
+        parent::setDatabase($name);
+
+        $database = $this->getDatabase() ?: $this->default;
+        if ($database !== '') {
+            $this->client->setDatabase($database);
+        }
+
+        return $this;
     }
 
     #[\Override]
@@ -565,7 +618,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return $callback();
         }
 
-        // An upsert with $setOnInsert hits WriteConflict (112) under the transaction's snapshot isolation.
+        // An upsert with $setOnInsert hits a write conflict under the transaction's snapshot isolation.
         if ($this->isIgnoringDuplicates()) {
             return $callback();
         }
@@ -614,7 +667,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private static function isWriteConflict(Throwable $failure): bool
     {
         for ($error = $failure; $error !== null; $error = $error->getPrevious()) {
-            if ($error->getCode() === 112) {
+            if ($error->getCode() === self::WRITE_CONFLICT) {
                 return true;
             }
         }
@@ -664,8 +717,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * Moves every collection into the new database with `renameCollection`, then drops the emptied one. A failure
      * part way moves the collections already moved back, newest first, and is thrown. A sharded cluster cannot move
      * a collection between databases, so it refuses the rename, as do shared tables, whose database other tenants
-     * share. The client stays bound to the database it was built for: address the renamed one with a client built
-     * for it.
+     * share. {@see Database::update()} then points this adapter, and so its client, at the new name.
      *
      * @throws DatabaseException
      */
@@ -778,7 +830,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * An empty database name asks the database the client was built for.
+     * An empty database name asks the current database.
      */
     #[\Override]
     public function collectionExists(string $database, string $collection): bool
@@ -1040,8 +1092,8 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * An index the collection's indexes conflict with, such as one under the same name with other options (code
-     * 85), is an index error of the create, not the collection already existing.
+     * An index the collection's indexes conflict with, such as one under the same name with other options
+     * ({@see self::INDEX_OPTIONS_CONFLICT}), is an index error of the create, not the collection already existing.
      */
     private function indexCreationError(Exception $error): Throwable
     {
@@ -1208,72 +1260,367 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     }
 
     /**
-     * @throws DatabaseException
-     * @throws MongoException
+     * Renames the stored relationship fields and rebuilds the user indexes over them. Each collection the rename
+     * touches, the junction of a many-to-many relationship or else this collection then the related one, has its
+     * fields renamed and then each user index over a renamed field dropped and created on the new field. The
+     * junction's indexes are not rebuilt and relationship indexes are left to renameIndex.
+     *
+     * The definition of every collection renamed is read once, before any write, as are a many-to-many relationship's
+     * two collections to name its junction. Under shared tables a definition is the row of the adapter's tenant, else
+     * the row without a tenant, else the update fails with "Collection not found" before any write. The definition's
+     * tenant owns its collection's rename: only that tenant's documents move, or every document when the definition
+     * has no tenant. A user index this method would rebuild that another tenant's definition lists is neither dropped
+     * nor rebuilt: it stays on the old field and keeps serving that tenant, so it does not cover the renamed
+     * documents. That does not hold for the relationship index: renameIndex drops and recreates it for every tenant.
+     *
+     * Each write is added to an undo log before it runs: the field rename of a collection, the rebuild of an index. On
+     * failure the log is walked in strict reverse, every step attempted although another fails: an index is dropped
+     * if present and created as the engine held it before, its create skipped when the drop fails; a field rename is
+     * reversed field by field on the owner's documents that hold the new field and not the original. With every step
+     * done the error is rethrown unchanged.
+     *
+     * @throws DatabaseException When a step of the rollback fails, naming the collection ids of the failed steps, with
+     *                           the error as its previous; or under shared tables when a definition is missing
+     * @throws Exception
      */
     #[\Override]
     public function updateRelationship(string $collection, Relationship $relationship, RelationshipSide $side, Update $update): bool
     {
-        $collectionName = $this->getNamespace().'_'.$this->filter($collection);
-        $relatedCollectionName = $this->getNamespace().'_'.$this->filter($relationship->relatedCollection);
+        $relatedCollection = $relationship->relatedCollection;
         $key = $relationship->key ?? '';
         $twoWayKey = $relationship->twoWayKey ?? '';
         $newKey = $update->key;
         $newTwoWayKey = $update->twoWayKey;
         $twoWay = $update->twoWay ?? $relationship->twoWay;
+        $renamesKey = $newKey !== null && $key !== $newKey;
+        $renamesTwoWayKey = $newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey;
 
-        $renameKey = [
-            '$rename' => [
-                $this->escapeMongoFieldName($key) => $newKey === null ? null : $this->escapeMongoFieldName($newKey),
-            ],
-        ];
-
-        $renameTwoWayKey = [
-            '$rename' => [
-                $this->escapeMongoFieldName($twoWayKey) => $newTwoWayKey === null ? null : $this->escapeMongoFieldName($newTwoWayKey),
-            ],
-        ];
+        /** @var array<string, array<string, string>> $renames */
+        $renames = [];
+        /** @var array<string, string> $junction */
+        $junction = [];
 
         switch ($relationship->type) {
             case RelationshipType::OneToOne:
-                if (($twoWay || $side === RelationshipSide::Parent) && $newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                if (($twoWay || $side === RelationshipSide::Parent) && $renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
-                if (($twoWay || $side === RelationshipSide::Child) && $newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                    $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                if (($twoWay || $side === RelationshipSide::Child) && $renamesTwoWayKey) {
+                    $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                 }
                 break;
             case RelationshipType::OneToMany:
                 if ($side === RelationshipSide::Parent) {
-                    if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                        $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                    if ($renamesTwoWayKey) {
+                        $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                     }
-                } elseif ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                } elseif ($renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
                 break;
             case RelationshipType::ManyToOne:
                 if ($side === RelationshipSide::Child) {
-                    if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                        $this->getClient()->update($relatedCollectionName, updates: $renameTwoWayKey, multi: true);
+                    if ($renamesTwoWayKey) {
+                        $renames[$relatedCollection][$twoWayKey] = $newTwoWayKey;
                     }
-                } elseif ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($collectionName, updates: $renameKey, multi: true);
+                } elseif ($renamesKey) {
+                    $renames[$collection][$key] = $newKey;
                 }
                 break;
             case RelationshipType::ManyToMany:
-                $junction = $this->getJunctionName($collection, $relationship->relatedCollection, $side);
-
-                if ($newKey !== null && $key !== $newKey) {
-                    $this->getClient()->update($junction, updates: $renameKey, multi: true);
+                if ($renamesKey) {
+                    $junction[$key] = $newKey;
                 }
-                if ($newTwoWayKey !== null && $twoWayKey !== $newTwoWayKey) {
-                    $this->getClient()->update($junction, updates: $renameTwoWayKey, multi: true);
+                if ($renamesTwoWayKey) {
+                    $junction[$twoWayKey] = $newTwoWayKey;
+                }
+                if ($junction !== []) {
+                    $renames[$this->getJunctionId($collection, $relatedCollection, $side)] = $junction;
                 }
                 break;
         }
 
+        /** @var array<string, Document> $definitions */
+        $definitions = [];
+        foreach (\array_keys($renames) as $collectionId) {
+            $definitions[$collectionId] = $this->getDefinition((string) $collectionId);
+        }
+
+        /** @var list<array{string, list<Closure(): void>}> $undo */
+        $undo = [];
+
+        try {
+            foreach ($renames as $collectionId => $fields) {
+                $collectionId = (string) $collectionId;
+                $definition = $definitions[$collectionId];
+                $owner = $this->sharedTables ? $definition->getTenant() : null;
+                $name = $this->getNamespace().'_'.$this->filter($collectionId);
+
+                $restores = [];
+                foreach ($fields as $original => $renamed) {
+                    $original = (string) $original;
+                    $restores[] = fn () => $this->restoreField($name, $original, $renamed, $owner);
+                }
+                $undo[] = [$collectionId, $restores];
+                $this->renameFields($name, $fields, $owner);
+
+                if ($junction === []) {
+                    $this->rebuildIndexes($collectionId, $definition, $fields, $owner, $undo);
+                }
+            }
+        } catch (Throwable $error) {
+            $this->compensateRelationshipUpdate($undo, $error);
+        }
+
         return true;
+    }
+
+    /**
+     * The definition of a collection. Under shared tables it is the row of the adapter's tenant, else the row without a
+     * tenant, whichever order the engine returns them in.
+     *
+     * @throws DatabaseException When tables are shared and neither row exists
+     */
+    private function getDefinition(string $collection): Document
+    {
+        $metadata = new Document([Document::ID => Database::METADATA]);
+        $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
+        $filters = $this->applyTenantFilter([Storage::UID => $collection], Database::METADATA);
+
+        try {
+            /** @var stdClass $cursor */
+            $cursor = $this->client->find($name, $filters, $this->getTransactionOptions())->cursor;
+            /** @var array<mixed> $rows */
+            $rows = $cursor->firstBatch ?? [];
+        } catch (MongoException $exception) {
+            throw $this->processException($exception);
+        }
+
+        $definitions = \array_map(fn (mixed $row): Document => $this->documentFromRow($metadata, $row), $rows);
+
+        if (! $this->sharedTables) {
+            return $definitions[0] ?? new Document([]);
+        }
+
+        $tenant = $this->getTenant();
+        $unowned = null;
+        foreach ($definitions as $definition) {
+            if ($definition->getTenant() === $tenant) {
+                return $definition;
+            }
+            if ($definition->getTenant() === null) {
+                $unowned ??= $definition;
+            }
+        }
+
+        return $unowned ?? throw new DatabaseException('Collection not found');
+    }
+
+    /**
+     * Renames the fields of the owner's documents, or of every document when the owner is null.
+     *
+     * @param  array<string, string>  $renames
+     *
+     * @throws Exception
+     */
+    private function renameFields(string $name, array $renames, int|string|null $owner): void
+    {
+        $fields = [];
+        foreach ($renames as $from => $to) {
+            $fields[$this->escapeMongoFieldName((string) $from)] = $this->escapeMongoFieldName($to);
+        }
+
+        $this->getClient()->update($name, self::ownedBy($owner), ['$rename' => $fields], multi: true);
+    }
+
+    /**
+     * Renames a field back on the owner's documents that have the renamed field and not the original, so it can run
+     * again and never overwrites a document the forward rename did not reach.
+     *
+     * @throws Exception
+     */
+    private function restoreField(string $name, string $original, string $renamed, int|string|null $owner): void
+    {
+        $original = $this->escapeMongoFieldName($original);
+        $renamed = $this->escapeMongoFieldName($renamed);
+
+        $this->getClient()->update(
+            $name,
+            [$renamed => ['$exists' => true], $original => ['$exists' => false]] + self::ownedBy($owner),
+            ['$rename' => [$renamed => $original]],
+            multi: true,
+        );
+    }
+
+    /**
+     * @return array<string, int|string>
+     */
+    private static function ownedBy(int|string|null $owner): array
+    {
+        return $owner === null ? [] : [Storage::TENANT => $owner];
+    }
+
+    /**
+     * Rebuilds each user index of the definition whose fields the renames move. The metadata may name either side of
+     * a rename: the original field going forward, the renamed one when the Database layer reverses a rename after
+     * restoring the metadata. So the index the engine holds is the one the metadata lists with each renamed field
+     * mapped back to its original, and the index rebuilt is the one with each original mapped to its renamed field;
+     * an index whose two match is left as it is. An index another tenant's definition lists is neither dropped nor
+     * rebuilt.
+     *
+     * @param  array<string, string>  $renames  The renamed field of each original
+     * @param  list<array{string, list<Closure(): void>}>  $undo  The undo log, which each rebuild is added to before
+     *                                                            its index is dropped
+     *
+     * @throws Exception
+     */
+    private function rebuildIndexes(string $collection, Document $definition, array $renames, int|string|null $owner, array &$undo): void
+    {
+        $shared = $this->getSharedIndexes($collection, $owner);
+
+        $originals = [];
+        foreach ($renames as $original => $renamed) {
+            $originals[$renamed] = (string) $original;
+        }
+
+        $types = [];
+        foreach (self::collectionAttributes($definition) as $attribute) {
+            $types[$attribute->key] = $attribute->type->value;
+        }
+        foreach ($originals as $renamed => $original) {
+            $type = $types[$original] ?? $types[$renamed] ?? null;
+            if ($type !== null) {
+                $types[$original] ??= $type;
+                $types[$renamed] ??= $type;
+            }
+        }
+
+        $generated = [];
+        foreach ($renames as $original => $renamed) {
+            $generated[] = Index::RELATIONSHIP_PREFIX.$original;
+            $generated[] = Index::RELATIONSHIP_PREFIX.$renamed;
+        }
+
+        foreach (self::collectionIndexes($definition) as $index) {
+            if (\in_array($index->key, $generated, true) || \in_array(\strtolower($index->key), $shared, true)) {
+                continue;
+            }
+
+            $held = self::renameIndexed($index->attributes, $originals);
+            $rebuilt = self::renameIndexed($index->attributes, $renames);
+            if ($held === $rebuilt) {
+                continue;
+            }
+
+            $original = $index->withAttributes($held);
+            $undo[] = [$collection, [fn () => $this->restoreIndex($collection, $original, self::indexTypes($held, $types))]];
+            $this->deleteIndex($collection, $index->key);
+            $this->createIndex($collection, $index->withAttributes($rebuilt), self::indexTypes($rebuilt, $types));
+        }
+    }
+
+    /**
+     * The indexed attributes with each attribute, or the attribute an object path starts with, renamed.
+     *
+     * @param  list<string>  $attributes
+     * @param  array<string, string>  $renames
+     * @return list<string>
+     */
+    private static function renameIndexed(array $attributes, array $renames): array
+    {
+        return \array_map(static function (string $attribute) use ($renames): string {
+            $parts = \explode('.', $attribute, 2);
+
+            return isset($renames[$parts[0]])
+                ? \implode('.', [$renames[$parts[0]], ...\array_slice($parts, 1)])
+                : $attribute;
+        }, $attributes);
+    }
+
+    /**
+     * The type of each indexed attribute, by the attribute or object path it indexes.
+     *
+     * @param  list<string>  $attributes
+     * @param  array<string, string>  $types  The type of each attribute, by key
+     * @return array<string, string>
+     */
+    private static function indexTypes(array $attributes, array $types): array
+    {
+        $indexTypes = [];
+        foreach ($attributes as $attribute) {
+            $base = \explode('.', $attribute, 2)[0];
+            if (isset($types[$base])) {
+                $indexTypes[$attribute] = $types[$base];
+            }
+        }
+
+        return $indexTypes;
+    }
+
+    /**
+     * Walks the undo log of a relationship update in strict reverse, every compensating action attempted although
+     * another fails.
+     *
+     * @param  list<array{string, list<Closure(): void>}>  $undo  The collection id and compensating actions of each
+     *                                                            step, in the order the steps ran
+     *
+     * @throws DatabaseException When an action fails, naming the collection ids of the failed steps, with the error as
+     *                           its previous
+     * @throws Throwable The error, when every action succeeds
+     */
+    private function compensateRelationshipUpdate(array $undo, Throwable $error): never
+    {
+        $failed = [];
+        $failure = null;
+
+        foreach (\array_reverse($undo) as [$collection, $actions]) {
+            foreach ($actions as $action) {
+                try {
+                    $action();
+                } catch (Throwable $exception) {
+                    if (! \in_array($collection, $failed, true)) {
+                        $failed[] = $collection;
+                    }
+                    $failure ??= $exception;
+                }
+            }
+        }
+
+        if ($failure === null) {
+            throw $error;
+        }
+
+        $message = "Failed to restore the fields and indexes of '".\implode("', '", $failed)."' (rollback incomplete): ".$failure->getMessage();
+        $message .= ' | Cause: '.$error->getMessage();
+
+        throw new DatabaseException($message, previous: $error);
+    }
+
+    /**
+     * Drops the index if the engine holds it and creates it as given; a drop that fails otherwise skips the create.
+     *
+     * @param  array<string, string>  $types
+     *
+     * @throws Exception
+     */
+    private function restoreIndex(string $collection, Index $index, array $types): void
+    {
+        $this->dropIndexIfPresent($collection, $index->key);
+        $this->createIndex($collection, $index, $types);
+    }
+
+    /**
+     * @throws Exception
+     */
+    private function dropIndexIfPresent(string $collection, string $key): void
+    {
+        try {
+            $this->deleteIndex($collection, $key);
+        } catch (MongoException $exception) {
+            if ($exception->getCode() !== self::INDEX_NOT_FOUND) {
+                throw $exception;
+            }
+        }
     }
 
     /**
@@ -1332,16 +1679,37 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
     private function getJunctionName(string $collection, string $relatedCollection, RelationshipSide $side): string
     {
         $metadataCollection = new Document([Document::ID => Database::METADATA]);
-        $collectionDocument = $this->getDocument($metadataCollection, $collection);
-        $relatedCollectionDocument = $this->getDocument($metadataCollection, $relatedCollection);
 
-        if ($collectionDocument->isEmpty() || $relatedCollectionDocument->isEmpty()) {
+        return $this->getNamespace().'_'.$this->filter(self::junctionId(
+            $this->getDocument($metadataCollection, $collection),
+            $this->getDocument($metadataCollection, $relatedCollection),
+            $side,
+        ));
+    }
+
+    /**
+     * The collection id of a many-to-many relationship's junction, from the definitions {@see self::getDefinition()}
+     * reads.
+     *
+     * @throws DatabaseException
+     */
+    private function getJunctionId(string $collection, string $relatedCollection, RelationshipSide $side): string
+    {
+        return self::junctionId($this->getDefinition($collection), $this->getDefinition($relatedCollection), $side);
+    }
+
+    /**
+     * @throws DatabaseException When a definition is empty
+     */
+    private static function junctionId(Document $collection, Document $relatedCollection, RelationshipSide $side): string
+    {
+        if ($collection->isEmpty() || $relatedCollection->isEmpty()) {
             throw new DatabaseException('Collection or related collection not found');
         }
 
         return $side === RelationshipSide::Parent
-            ? $this->getNamespace().'_'.$this->filter('_'.$collectionDocument->getSequence().'_'.$relatedCollectionDocument->getSequence())
-            : $this->getNamespace().'_'.$this->filter('_'.$relatedCollectionDocument->getSequence().'_'.$collectionDocument->getSequence());
+            ? '_'.$collection->getSequence().'_'.$relatedCollection->getSequence()
+            : '_'.$relatedCollection->getSequence().'_'.$collection->getSequence();
     }
 
     /**
@@ -1486,7 +1854,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
             return $result;
         } catch (Exception $error) {
-            if ($error->getCode() === 11000 || $error->getCode() === 11001) {
+            if ($error->getCode() === self::DUPLICATE_KEY || $error->getCode() === self::DUPLICATE_KEY_ON_UPDATE) {
                 throw new UniqueException(UniqueException::MESSAGE, $error->getCode(), $error);
             }
 
@@ -1505,6 +1873,51 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $this->getClient()->dropIndexes($name, [$id]);
 
         return true;
+    }
+
+    /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $name = $this->getNamespace().'_'.$this->filter(Database::METADATA);
+        $filters = [Storage::UID => $collection, Storage::TENANT => ['$ne' => $owner]];
+        $options = $this->getTransactionOptions(['projection' => [Collection::INDEXES => 1], 'batchSize' => self::DEFAULT_BATCH_SIZE]);
+
+        $keys = [];
+        try {
+            /** @var stdClass $cursor */
+            $cursor = $this->client->find($name, $filters, $options)->cursor;
+            /** @var array<stdClass> $rows */
+            $rows = $cursor->firstBatch ?? [];
+            while (true) {
+                foreach ($rows as $row) {
+                    \array_push($keys, ...self::indexKeys($row->{Collection::INDEXES} ?? null));
+                }
+
+                $cursorId = $cursor->id ?? 0;
+                $cursorId = \is_scalar($cursorId) ? (int) $cursorId : 0;
+                if ($cursorId === 0 || $rows === []) {
+                    break;
+                }
+
+                /** @var stdClass $cursor */
+                $cursor = $this->client->getMore($cursorId, $name, self::DEFAULT_BATCH_SIZE)->cursor;
+                /** @var array<stdClass> $rows */
+                $rows = $cursor->nextBatch ?? [];
+            }
+        } catch (MongoException $e) {
+            throw $this->processException($e);
+        }
+
+        return $keys;
     }
 
     /**
@@ -1571,7 +1984,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $hasProjection = ! empty($selections) && ! \in_array('*', $selections);
 
         if ($hasProjection) {
-            $options['projection'] = $this->getAttributeProjection($selections);
+            $options['projection'] = $this->getAttributeProjection($collection, $selections);
         }
 
         try {
@@ -1588,11 +2001,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return new Document([]);
         }
 
-        /** @var array<string, mixed>|null $resultArray */
-        $resultArray = $this->client->toArray($result[0]);
-        $result = $this->replaceCharacters('_', '$', $resultArray ?? []);
-        $document = Document::fromStorage($result);
-        $document = $this->castRead($this->getReadCasts($collection), $this->supports(Capability::DefinedAttributes), $document);
+        $document = $this->documentFromRow($collection, $result[0]);
 
         // Ensure missing relationship attributes are set to null (MongoDB doesn't store null fields)
         if (! $hasProjection) {
@@ -1600,6 +2009,18 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         }
 
         return $document;
+    }
+
+    /**
+     * @throws DatabaseException
+     */
+    private function documentFromRow(Document $collection, mixed $row): Document
+    {
+        /** @var array<string, mixed>|null $array */
+        $array = $this->client->toArray($row);
+        $document = Document::fromStorage($this->replaceCharacters('_', '$', $array ?? []));
+
+        return $this->castRead($this->getReadCasts($collection), $this->supports(Capability::DefinedAttributes), $document);
     }
 
     /**
@@ -2428,7 +2849,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $selections = $this->getAttributeSelections($queries);
         $hasProjection = ! empty($selections) && ! \in_array('*', $selections);
         if ($hasProjection) {
-            $options['projection'] = $this->getAttributeProjection($selections);
+            $options['projection'] = $this->getAttributeProjection($collection, $selections);
         }
 
         $options = $this->getTransactionOptions($options);
@@ -3785,9 +4206,10 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @param  array<string>  $selections
      * @return array<string, int>
      */
-    private function getAttributeProjection(array $selections): array
+    private function getAttributeProjection(Document $collection, array $selections): array
     {
         $projection = [];
+        $escaped = $this->getEscapedAttributes($collection);
 
         $internalKeys = \array_map(
             static fn (Attribute $attribute): string => $attribute->key,
@@ -3800,7 +4222,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 continue;
             }
 
-            $projection[$selection] = 1;
+            $projection[$escaped[$selection] ?? $selection] = 1;
         }
 
         $projection[Storage::UID] = 1;
@@ -3852,11 +4274,11 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
 
     protected function processException(Throwable $e): Throwable
     {
-        if ($e->getCode() === 50 || $e->getCode() === 262) {
+        if ($e->getCode() === self::MAXIMUM_TIME_EXPIRED || $e->getCode() === self::EXCEEDED_TIME_LIMIT) {
             return new TimeoutException('Query timed out', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 11000 || $e->getCode() === 11001) {
+        if ($e->getCode() === self::DUPLICATE_KEY || $e->getCode() === self::DUPLICATE_KEY_ON_UPDATE) {
             $index = $this->getViolatedIndex($e->getMessage());
             if ($index !== null && $index !== Storage::UID && $index !== '_id_') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
@@ -3865,31 +4287,31 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             return new DuplicateException('Document already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 48) {
+        if ($e->getCode() === self::NAMESPACE_EXISTS) {
             return new DuplicateException('Collection already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 85) {
+        if ($e->getCode() === self::INDEX_OPTIONS_CONFLICT) {
             return new DuplicateException('Index already exists', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 251) {
+        if ($e->getCode() === self::NO_SUCH_TRANSACTION) {
             return new TransactionException('No active transaction', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 112) {
+        if ($e->getCode() === self::WRITE_CONFLICT) {
             return new TransactionException('Transaction aborted', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 14) {
+        if ($e->getCode() === self::TYPE_MISMATCH) {
             return new TypeException('Invalid operation', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 51091) {
+        if ($e->getCode() === self::INVALID_REGULAR_EXPRESSION) {
             return new QueryException('Invalid regular expression', $e->getCode(), $e);
         }
 
-        if ($e->getCode() === 28764) {
+        if ($e->getCode() === self::VALUE_OUT_OF_RANGE) {
             return new LimitException('Value out of range', $e->getCode(), $e);
         }
 
@@ -4185,38 +4607,35 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         $isNot = in_array($query->getMethod(), [Method::NotContains, Method::NotEqual]);
         $values = $query->getValues();
         foreach ($values as $attribute => $value) {
-            $flattendQuery = $this->flattenWithDotNotation(is_string($attribute) ? $attribute : '', $value);
-            $flattenedObjectKey = array_key_first($flattendQuery);
-            if ($flattenedObjectKey === null) {
-                continue;
+            $flattened = $this->flattenWithDotNotation(is_string($attribute) ? $attribute : '', $value);
+            $leaves = [];
+            foreach ($flattened as $field => $queryValue) {
+                $key = $field === '' ? $query->getAttribute() : $query->getAttribute().'.'.$field;
+                switch ($query->getMethod()) {
+                    case Method::Contains:
+                    case Method::ContainsAny:
+                    case Method::ContainsAll:
+                    case Method::NotContains:
+                        $arrayValue = \is_array($queryValue) ? $queryValue : [$queryValue];
+                        $leaves[] = [$key => [$isNot ? '$nin' : '$in' => $arrayValue]];
+                        break;
+
+                    case Method::Equal:
+                    case Method::NotEqual:
+                        if (\is_array($queryValue)) {
+                            $leaves[] = [$key => [$isNot ? '$nin' : '$in' => $queryValue]];
+                        } else {
+                            $leaves[] = [$key => [$isNot ? '$ne' : '$eq' => $queryValue]];
+                        }
+                        break;
+                }
             }
-            $queryValue = $flattendQuery[$flattenedObjectKey];
-            $queryAttribute = $query->getAttribute();
-            $flattenedQueryField = array_key_first($flattendQuery);
-            $flattenedObjectKey = $flattenedQueryField === '' ? $queryAttribute : $queryAttribute.'.'.array_key_first($flattendQuery);
-            switch ($query->getMethod()) {
 
-                case Method::Contains:
-                case Method::ContainsAny:
-                case Method::ContainsAll:
-                case Method::NotContains:
-                    $arrayValue = \is_array($queryValue) ? $queryValue : [$queryValue];
-                    $operator = $isNot ? '$nin' : '$in';
-                    $conditions[] = [$flattenedObjectKey => [$operator => $arrayValue]];
-                    break;
-
-                case Method::Equal:
-                case Method::NotEqual:
-                    if (\is_array($queryValue)) {
-                        $operator = $isNot ? '$nin' : '$in';
-                        $conditions[] = [$flattenedObjectKey => [$operator => $queryValue]];
-                    } else {
-                        $operator = $isNot ? '$ne' : '$eq';
-                        $conditions[] = [$flattenedObjectKey => [$operator => $queryValue]];
-                    }
-
-                    break;
-
+            if (count($leaves) === 1) {
+                $conditions[] = $leaves[0];
+            } elseif (count($leaves) > 1) {
+                // An object matches when every field matches, so a negated one needs only one field to differ
+                $conditions[] = [$isNot ? '$or' : '$and' => $leaves];
             }
         }
 

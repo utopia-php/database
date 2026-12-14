@@ -185,8 +185,6 @@ class Database
 
     private const string COLLECTION_COLUMN_PERMISSIONS = Collection::COLUMN_PERMISSIONS;
 
-    private const string INDEX_ATTRIBUTES = 'attributes';
-
     /**
      * Keys of a collection definition that createCollection() sets itself rather than carrying over as metadata.
      */
@@ -246,6 +244,11 @@ class Database
      * @var list<Hook\Queries>
      */
     protected array $queryHooks = [];
+
+    /**
+     * @var list<Hook\Preimages>
+     */
+    protected array $preimageHooks = [];
 
     /** @var Value<bool>|null Whether every lifecycle hook is silenced. */
     private ?Value $silenced = null;
@@ -635,6 +638,10 @@ class Database
     {
         if ($value instanceof \stdClass && $old instanceof \stdClass) {
             return self::valuesEqual((array)$value, (array)$old);
+        }
+
+        if ($value instanceof Document && $old instanceof Document) {
+            return self::valuesEqual($value->getArrayCopy(), $old->getArrayCopy());
         }
 
         if (is_array($value) && is_array($old)) {
@@ -1418,6 +1425,7 @@ class Database
      * - {@see Hook\Relationships} — relationship resolution and mutation
      * - {@see Hook\Nested} — preparation of each nested related document before a write relates it, run in registration order
      * - {@see Hook\Queries} — rewriting of a read's queries before it validates, resolves or authorizes them, run in registration order
+     * - {@see Hook\Preimages} — the rows a committed transaction's writes started from, run in registration order
      * - {@see Hook\Write} — row-level write interception (permissions, tenant)
      * - {@see Hook\Transform} — raw SQL transformation before execution
      * - {@see Invalidator} — the query cache invalidation, replacing the one setQueryCache() made
@@ -1435,6 +1443,7 @@ class Database
             && ! $hook instanceof Relationships
             && ! $hook instanceof Hook\Nested
             && ! $hook instanceof Hook\Queries
+            && ! $hook instanceof Hook\Preimages
             && ! $hook instanceof Hook\Write
             && ! $hook instanceof Transform
         ) {
@@ -1469,6 +1478,10 @@ class Database
             $this->queryHooks[] = $hook;
         }
 
+        if ($hook instanceof Hook\Preimages && ! \in_array($hook, $this->preimageHooks, true)) {
+            $this->preimageHooks[] = $hook;
+        }
+
         if ($hook instanceof Hook\Write) {
             $this->adapter->addWriteHook($hook);
         }
@@ -1499,6 +1512,7 @@ class Database
         $this->decorators = \array_values(\array_filter($this->decorators, $kept));
         $this->nestedHooks = \array_values(\array_filter($this->nestedHooks, $kept));
         $this->queryHooks = \array_values(\array_filter($this->queryHooks, $kept));
+        $this->preimageHooks = \array_values(\array_filter($this->preimageHooks, $kept));
 
         if ($this->invalidator !== null && ! $kept($this->invalidator)) {
             $this->invalidator = null;
@@ -1583,7 +1597,8 @@ class Database
     /**
      * Silence lifecycle hooks for calls inside the callback: every hook, or only the
      * {@see Named} hooks listed. A nested silence never narrows the one around it, and
-     * silences are scoped to the calling coroutine and the coroutines it starts.
+     * silences are scoped to the calling coroutine and the coroutines it starts. A
+     * {@see Hook\Preimages} hook is not a lifecycle hook and is not silenced.
      *
      * @template T
      *
@@ -2223,7 +2238,7 @@ class Database
             $collection = $collections[$alias];
             $keys = \array_map(\strval(...), \array_keys($row));
 
-            $joined = Document::fromRow([...$row, Document::COLLECTION => $collection->getId()]);
+            $joined = Document::fromRow(\array_replace($row, [Document::COLLECTION => $collection->getId()]));
             $joined = $this->castAfterDocument($collection, $joined);
             $joined = $this->casting($collection, $joined);
             $joined = $this->decode($collection, $joined, $keys);
@@ -2257,7 +2272,7 @@ class Database
             $collection = $collections[$alias];
             $keys = \array_map(\strval(...), \array_keys($row));
 
-            $joined = Document::fromRow([...$row, Document::COLLECTION => $collection->getId()]);
+            $joined = Document::fromRow(\array_replace($row, [Document::COLLECTION => $collection->getId()]));
             $joined = $this->encode($collection, $joined, applyDefaults: false);
             $joined = $this->castBefore($collection, $joined);
 
@@ -2833,12 +2848,27 @@ class Database
             $sortedSelects = $selects;
             \sort($sortedSelects);
 
-            $payload = \json_encode([
-                'selects' => $sortedSelects,
-                'relationships' => $collectionId !== self::METADATA && ($this->relationshipHook?->isEnabled() ?? false),
-                'filters' => $this->getActiveFilterSignatures(),
-            ]) ?: '';
-            $documentHashKey = $documentKey . ':' . \md5($payload);
+            $relationships = $collectionId !== self::METADATA && ($this->relationshipHook?->isEnabled() ?? false);
+            $filters = $this->getActiveFilterSignatures();
+            $memoKey = ($filters === [] ? '-' : '+')
+                .($relationships ? '1' : '0')
+                .($sortedSelects === [] ? '' : (\json_encode($sortedSelects) ?: "\0"));
+
+            $hash = self::$documentKeyHashes[$memoKey] ?? null;
+            if ($hash === null) {
+                $payload = \json_encode([
+                    'selects' => $sortedSelects,
+                    'relationships' => $relationships,
+                    'filters' => $filters,
+                ]) ?: '';
+                $hash = \md5($payload);
+
+                if (\count(self::$documentKeyHashes) >= self::DOCUMENT_KEY_HASHES_LIMIT) {
+                    self::$documentKeyHashes = [];
+                }
+                self::$documentKeyHashes[$memoKey] = $hash;
+            }
+            $documentHashKey = $documentKey . ':' . $hash;
         }
 
         return [
@@ -2987,6 +3017,24 @@ class Database
     }
 
     /**
+     * The filter signatures last built and the inputs they were built from, kept because cache keys need them on
+     * every read. An input that has not changed is the same array, which compares in constant time.
+     *
+     * @var array{filters: array<string, mixed>, codecs: array<string, string>, exclusions: array<string, bool>, signatures: array<string, string>}|null
+     */
+    private static ?array $filterSignatures = null;
+
+    /**
+     * Document cache key hashes under the filter signatures last built, by whether filters apply, the relationships
+     * flag and the sorted selects.
+     *
+     * @var array<string, string>
+     */
+    private static array $documentKeyHashes = [];
+
+    private const int DOCUMENT_KEY_HASHES_LIMIT = 1024;
+
+    /**
      * @return array<string, string>
      */
     private function getActiveFilterSignatures(): array
@@ -2995,14 +3043,37 @@ class Database
             return [];
         }
 
+        $codecs = $this->codecs?->signatures() ?? [];
+        $exclusions = $this->filterExclusions()->get() ?? [];
+
+        $built = self::$filterSignatures;
+        if (
+            $built !== null
+            && $built['filters'] === self::$filters
+            && $built['codecs'] === $codecs
+            && $built['exclusions'] === $exclusions
+        ) {
+            return $built['signatures'];
+        }
+
         $signatures = [];
 
         foreach (self::$filters as $name => $callbacks) {
             $signatures[$name] = $callbacks['signature'];
         }
 
-        $signatures = \array_diff_key(($this->codecs?->signatures() ?? []) + $signatures, $this->filterExclusions()->get() ?? []);
+        $signatures = \array_diff_key($codecs + $signatures, $exclusions);
         \ksort($signatures);
+
+        if ($built === null || $built['signatures'] !== $signatures) {
+            self::$documentKeyHashes = [];
+        }
+        self::$filterSignatures = [
+            'filters' => self::$filters,
+            'codecs' => $codecs,
+            'exclusions' => $exclusions,
+            'signatures' => $signatures,
+        ];
 
         return $signatures;
     }

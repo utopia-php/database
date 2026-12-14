@@ -47,6 +47,7 @@ use Utopia\Database\OperatorType;
 use Utopia\Database\ParsedQuery;
 use Utopia\Database\Permission;
 use Utopia\Database\PermissionType;
+use Utopia\Database\Preimage;
 use Utopia\Database\Query;
 use Utopia\Database\RelationshipSide;
 use Utopia\Database\RelationshipType;
@@ -595,6 +596,89 @@ trait Documents
     }
 
     /**
+     * Queue a pre-image for the {@see Hook\Preimages} hooks, to be given once the outermost transaction of the write
+     * that is running has committed. Nothing is copied or queued without a hook, outside a write, or for
+     * {@see self::METADATA}. The pre-image carries the adapter's tenant, so a tenant-per-document caller runs this
+     * under the document's tenant.
+     *
+     * @param  Document|null  $before  The adapter's row, which is copied; null when none was stored
+     */
+    private function capturePreimage(Document $collection, string $id, ?Document $before, int|string|null $sequence = null): void
+    {
+        if ($this->preimageHooks === [] || $collection->getId() === self::METADATA) {
+            return;
+        }
+
+        $context = $this->getEventContext();
+        if (! isset($this->afterCommit[$context])) {
+            return;
+        }
+
+        $collection = $collection->getId();
+        $before = $before === null ? null : clone $before;
+        $tenant = $this->adapter->getTenant();
+        $hooks = $this->preimageHooks;
+
+        $this->afterCommit[$context][] = static function (bool $confirmed) use ($hooks, $collection, $id, $before, $tenant, $sequence): void {
+            foreach ($hooks as $hook) {
+                try {
+                    $hook->capture(new Preimage($collection, $id, $before === null ? null : clone $before, $tenant, $sequence, $confirmed));
+                } catch (Throwable $error) {
+                    Console::warning('Warning: Failed to give a pre-image to '.$hook::class.': '.$error->getMessage());
+                }
+            }
+        };
+    }
+
+    /**
+     * Orders two sequences as the adapter assigns them: an integer sequence by its value, at
+     * any length, and any other, such as MongoDB's fixed-length hexadecimal ObjectIds, by its
+     * characters.
+     */
+    private static function compareSequences(string $a, string $b): int
+    {
+        if (\ctype_digit($a) && \ctype_digit($b)) {
+            return \strlen($a) <=> \strlen($b) ?: \strcmp($a, $b);
+        }
+
+        return \strcmp($a, $b);
+    }
+
+    /**
+     * Queue the pre-images of a batch a write found before its transaction started: with a hook registered, each
+     * row is read again, for update, in the transaction the caller runs this in. The rows are locked in the order of
+     * their sequences, whatever order the batch was found in, so two batches over the same rows lock them alike. A
+     * row gone since, or replaced by another row under its id, is not the row the batch writes, so it has no
+     * pre-image.
+     *
+     * @param  array<Document>  $documents
+     */
+    private function captureBatchPreimages(Collection $collection, array $documents): void
+    {
+        if ($this->preimageHooks === [] || $collection->getId() === self::METADATA) {
+            return;
+        }
+
+        if ($this->hasSharedTables() && $this->isTenantPerDocument()) {
+            // Without its tenant a found document cannot be told from another tenant's row under the same id.
+            $documents = \array_filter($documents, static fn (Document $document): bool => $document->getTenant() !== null);
+        }
+
+        \usort($documents, static fn (Document $a, Document $b): int => self::compareSequences((string) $a->getSequence(), (string) $b->getSequence()));
+
+        foreach ($documents as $document) {
+            $this->withDocumentTenant($document, function () use ($collection, $document): void {
+                $row = $this->authorization->skip(
+                    fn (): Document => $this->adapter->getDocument($collection, $document->getId(), [], true)
+                );
+                if (! $row->isEmpty() && (string) $row->getSequence() === (string) $document->getSequence()) {
+                    $this->capturePreimage($collection, $document->getId(), $row);
+                }
+            });
+        }
+    }
+
+    /**
      * getDocument() under a definition the caller already resolved, as a write locking the row it writes does: the
      * row is cast and decoded under the definition the write validates and encodes with.
      *
@@ -783,6 +867,9 @@ trait Documents
         );
 
         $document = $skipAuth ? $this->authorization->skip($getDocument) : $getDocument();
+        if ($forUpdate && $queries === [] && empty($joins) && $this->preimageHooks !== [] && ! $document->isEmpty()) {
+            $this->capturePreimage($collection, $document->getId(), $document);
+        }
         $fillEpoch = $this->isReadFromReplica() ? null : $fillEpoch;
         $fillDefinition = $fillDefinition && ! $this->isReadFromReplica();
 
@@ -1295,6 +1382,12 @@ trait Documents
                 }
 
                 $document = $this->adapter->createDocument($collection, $document);
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -1380,6 +1473,12 @@ trait Documents
 
             foreach ($documents as [$collection, $document]) {
                 $document = $this->adapter->createDocument($collection, $document);
+                if ($this->preimageHooks !== []) {
+                    $this->withDocumentTenant(
+                        $document,
+                        fn () => $this->capturePreimage($collection, $document->getId(), null, $document->getSequence()),
+                    );
+                }
                 $this->withDocumentTenant(
                     $document,
                     fn () => $this->purgeCachedDocumentInternal($collection->getId(), $document->getId())
@@ -2007,6 +2106,15 @@ trait Documents
                 $chunk,
                 function () use ($collection, $chunk): array {
                     $batch = $this->adapter->createDocuments($collection, $chunk);
+                    if ($this->preimageHooks !== [] && ! $this->ignoringDuplicates()->get()) {
+                        $copies = \array_map(static fn (Document $document): Document => clone $document, $batch);
+                        foreach ($this->adapter->getSequences($collection, $copies) as $created) {
+                            $this->withDocumentTenant(
+                                $created,
+                                fn () => $this->capturePreimage($collection, $created->getId(), null, $created->getSequence()),
+                            );
+                        }
+                    }
 
                     foreach ($chunk as $document) {
                         $this->withDocumentTenant(
@@ -2110,7 +2218,7 @@ trait Documents
             }
             $createdAt = $document->getCreatedAt();
 
-            $document = \array_merge($old->getArrayCopy(), $document->getArrayCopy());
+            $document = \array_replace($old->getArrayCopy(), $document->getArrayCopy());
             $document[Document::COLLECTION] = $old->getAttribute(Document::COLLECTION); // Make sure user doesn't switch collection ID
             $document[Document::SEQUENCE] = $old->getSequence(); // Sequence is immutable, and adapters key the UPDATE on it
             if ($document[Document::ID] !== $old->getId()) {
@@ -2562,7 +2670,7 @@ trait Documents
                     foreach ($decodedUpdates->getArrayCopy() as $key => $value) {
                         $updateData[$key] = $value instanceof Operator ? clone $value : $value;
                     }
-                    $new = new Document(\array_merge($document->getArrayCopy(), $updateData));
+                    $new = new Document(\array_replace($document->getArrayCopy(), $updateData));
 
                     $hook = $this->relationshipHook;
                     if ($hook?->isEnabled()) {
@@ -2585,6 +2693,8 @@ trait Documents
                     $encoded = $this->encode($collection, $document);
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
+
+                $this->captureBatchPreimages($collection, $found);
 
                 $this->adapter->updateDocuments(
                     $collection,
@@ -2783,10 +2893,19 @@ trait Documents
             static fn (Attribute $attribute): string => $attribute->key,
             self::internalAttributesFor(true)
         ));
+        $declaredKeys = \array_flip(\array_map(
+            static fn (Attribute $attribute): string => $attribute->key,
+            $collectionAttributes
+        ));
         $existing = $this->findDocumentsToUpsert($collection->getId(), $documents);
 
         foreach ($documents as $key => $document) {
             $old = $existing[$this->upsertKey($document)] ?? new Document();
+
+            // A case- or accent-variant id updates the stored document under its stored id, as updateDocument() does
+            if (! $old->isEmpty() && $old->getId() !== $document->getId()) {
+                $document->setAttribute(Document::ID, $old->getId());
+            }
 
             $document = $this->removeUnknownAttributes($collection, $document);
 
@@ -2842,9 +2961,9 @@ trait Documents
                     }
                 }
 
-                // Also check if old document has attributes that new document doesn't
+                // Omitted declared attributes keep their stored values, so only omitted undeclared ones are removals
                 if (! $hasChanges) {
-                    $oldUserAttributes = \array_diff_key($oldAttributes, $internalKeys);
+                    $oldUserAttributes = \array_diff_key($oldAttributes, $internalKeys, $declaredKeys);
 
                     foreach (array_keys($oldUserAttributes) as $oldAttrKey) {
                         if (! array_key_exists($oldAttrKey, $regularUpdatesUserOnly)) {
@@ -2856,16 +2975,11 @@ trait Documents
                 }
             }
 
-            if (! $hasChanges) {
-                // If not updating a single attribute and the document is the same as the old one, skip it
-                unset($documents[$key]);
-
-                continue;
-            }
-
             // If old is empty, check if user has create permission on the collection
             // If old is not empty, check if user has update permission on the collection
             // If old is not empty AND documentSecurity is enabled, check if user has update permission on the collection or document
+            // Checked before the unchanged skip below: otherwise a caller without permission could tell an unchanged
+            // copy of a document it cannot read (skipped) from any other payload (refused), learning its contents
 
             if ($old->isEmpty()) {
                 if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
@@ -2876,6 +2990,13 @@ trait Documents
                 ((bool) $documentSecurity ? $old->getPermissionsByType(PermissionType::Update) : [])
             )))) {
                 throw new AuthorizationException($this->authorization->getDescription());
+            }
+
+            if (! $hasChanges) {
+                // If not updating a single attribute and the document is the same as the old one, skip it
+                unset($documents[$key]);
+
+                continue;
             }
 
             $updatedAt = $document->getUpdatedAt();
@@ -2896,15 +3017,18 @@ trait Documents
                 $document->setAttribute(Document::CREATED_AT, $createdAt);
             }
 
-            // Force matching optional parameter sets
             // Doesn't use decode as that intentionally skips null defaults to reduce payload size
             foreach ($collectionAttributes as $declared) {
-                if (! $declared->required && ! \array_key_exists($declared->key, (array) $document)) {
-                    $document->setAttribute(
-                        $declared->key,
-                        $old->getAttribute($declared->key, $declared->default)
-                    );
+                if (\array_key_exists($declared->key, (array) $document)) {
+                    continue;
                 }
+                if ($declared->required && $old->isEmpty()) {
+                    continue;
+                }
+                $document->setAttribute(
+                    $declared->key,
+                    $old->getAttribute($declared->key, $declared->default)
+                );
             }
 
             if ($skipPermissionsUpdate) {
@@ -3103,20 +3227,56 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
+        $find = function (array $ids, int|string|null $tenant) use ($collection, $perTenant): array {
+            /** @var list<string> $ids */
+            $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
+                Query::equal(Document::ID, $ids),
+                Query::limit($this->maxQueryValues),
+            ], forPermission: PermissionType::Update))));
+
+            return $perTenant ? $this->withTenant($tenant, $read) : $read();
+        };
+
         $existing = [];
-        foreach ($batches as $batch) {
+        $found = [];
+        foreach ($batches as $batchKey => $batch) {
             foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
-                $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->find($collection, [
-                    Query::equal(Document::ID, $chunk),
-                    Query::limit($this->maxQueryValues),
-                ], forPermission: PermissionType::Update))));
-
-                $found = $perTenant
-                    ? $this->withTenant($batch['tenant'], $read)
-                    : $read();
-
-                foreach ($found as $document) {
+                foreach ($find($chunk, $batch['tenant']) as $document) {
                     $existing[$this->upsertKey($document)] = $document;
+                    $found[$batchKey] = true;
+                }
+            }
+        }
+
+        // The engine compares ids in its own collation, which can ignore case and accents: a request for
+        // `ABC` then finds the stored `abc`, keyed under the stored spelling. The request would miss it,
+        // be authorized as a create, and overwrite `abc` through the unique `_uid` conflict. Whether `abc`
+        // was also requested exactly does not matter, so read the missed ids again on their own: any row
+        // that comes back is a variant of one of them, and only then is each missed id looked up alone.
+        // A variant is among the rows the batch already read, so a batch that read none has no variant.
+        foreach ($batches as $batchKey => $batch) {
+            if (! isset($found[$batchKey])) {
+                continue;
+            }
+
+            $missed = [];
+            foreach (\array_unique($batch['ids']) as $id) {
+                $key = $perTenant ? $batch['tenant'].':'.$id : $id;
+                if (! isset($existing[$key])) {
+                    $missed[$key] = $id;
+                }
+            }
+
+            foreach (\array_chunk($missed, \max(1, $this->maxQueryValues), true) as $chunk) {
+                if ($find(\array_values($chunk), $batch['tenant']) === []) {
+                    continue;
+                }
+
+                foreach ($chunk as $key => $id) {
+                    $stored = $find([$id], $batch['tenant'])[0] ?? null;
+                    if ($stored instanceof Document) {
+                        $existing[$key] = $stored;
+                    }
                 }
             }
         }
@@ -3741,6 +3901,8 @@ trait Documents
             return [];
         }
 
+        $this->captureBatchPreimages($collection, $documents);
+
         if ($filters === []) {
             $this->adapter->deleteDocuments($collection, $sequences, $permissionIds);
         } elseif ($this->adapter->deleteDocumentsMatching($collection, $sequences, $permissionIds, $filters) < \count($sequences)) {
@@ -4237,7 +4399,7 @@ trait Documents
         $silenced = \array_keys($this->silencedListeners()->get());
         $announce = fn () => $this->dispatchPropagating($purged, $this->listens(Event::DocumentPurge));
 
-        $this->documentPurgeEvents[$context][] = function () use ($tenant, $silenced, $announce): void {
+        $this->afterCommit[$context][] = function (bool $confirmed) use ($tenant, $silenced, $announce): void {
             $this->withTenant(
                 $tenant,
                 $silenced === [] ? $announce : fn () => $this->silent($announce, $silenced),
@@ -4634,7 +4796,7 @@ trait Documents
         }
 
         if (! $isAggregation && ! $distinct) {
-            [$orderAttributes, $orderTypes] = $this->addTieBreaks($orderAttributes, $orderTypes, $filters, $joins, $joinedCollections, ! empty($cursor), $selects);
+            [$orderAttributes, $orderTypes] = $this->addTieBreaks($collection, $orderAttributes, $orderTypes, $filters, $joins, $joinedCollections, ! empty($cursor), $selects);
         }
 
         if (! empty($cursor)) {
@@ -4811,6 +4973,9 @@ trait Documents
 
         foreach ($this->castAfter($collection, $results) as $index => $node) {
             $node = $this->casting($collection, $node);
+            if (! $node->isEmpty()) {
+                $node->setAttribute(Document::COLLECTION, $collectionId);
+            }
             $node = $this->decode($collection, $node, $selections);
             if ($joinedCollections !== []) {
                 $node = $this->decodeJoins($node, $joinedCollections);
@@ -4824,6 +4989,8 @@ trait Documents
             }
 
             if (! $node->isEmpty()) {
+                // Re-appended so $collection stays the last key, where find() has always returned it.
+                $node->removeAttribute(Document::COLLECTION);
                 $node->setAttribute(Document::COLLECTION, $collectionId);
             }
 
@@ -5562,6 +5729,107 @@ trait Documents
     }
 
     /**
+     * The direction of the sequence tie break that lets an index serve the whole order.
+     *
+     * InnoDB ends every secondary index with the primary key in ascending order, so an index whose
+     * attributes are exactly the order attributes also orders by sequence: ascending when the order
+     * reads the index forward, descending when it reads it backward. `(x)` serves `x DESC, _id DESC`
+     * and `(x DESC)` serves `x DESC, _id ASC`; any other pairing filesorts every row in range. With no
+     * such index the tie break follows the leading direction, which is what an ascending index wants.
+     *
+     * The index may also hold attributes that a filter pins to a single value, before, between or after
+     * the order attributes: with `status = ?` and `type = ?`, `(status, x DESC, type)` reads in
+     * `x DESC, _id ASC` order just like `(x DESC)`.
+     *
+     * @param  array<string>  $orderAttributes
+     * @param  array<OrderDirection>  $orderTypes
+     * @param  array<Query>  $filters
+     */
+    private function tieBreakDirection(Collection $collection, array $orderAttributes, array $orderTypes, array $filters): OrderDirection
+    {
+        $leading = $orderTypes[0] ?? OrderDirection::Asc;
+        if ($orderAttributes === []) {
+            return $leading;
+        }
+
+        $orderAttributes = \array_values($orderAttributes);
+        $orderTypes = \array_values($orderTypes);
+
+        // `= ?` with one value and `IS NULL` each pin a column to a single value, so the index rows that match
+        // are ordered by the columns after it. An `and()` group pins like top-level filters; an `or()` pins nothing.
+        $pinned = [];
+        $pending = \array_values($filters);
+        while ($pending !== []) {
+            $filter = \array_pop($pending);
+            if ($filter->getMethod() === Method::And) {
+                foreach ($filter->getValues() as $nested) {
+                    if ($nested instanceof Query) {
+                        $pending[] = $nested;
+                    }
+                }
+            } elseif ($filter->getMethod() === Method::IsNull
+                || ($filter->getMethod() === Method::Equal && \count($filter->getValues()) === 1)) {
+                $pinned[$filter->getAttribute()] = true;
+            }
+        }
+
+        $sizes = [];
+        foreach ($collection->attributes() as $attribute) {
+            $sizes[$attribute->key] = $attribute->size;
+        }
+
+        foreach ($collection->indexes() as $index) {
+            if (! \in_array($index->type, [IndexType::Key, IndexType::Unique], true)) {
+                continue;
+            }
+
+            // Pinned columns may sit before, between or after the order columns: every matching row holds the
+            // same value there, so they do not change the order. With them skipped, the index must be exactly
+            // the order columns, in order, so the primary key that InnoDB appends comes right after the last.
+            $forward = null;
+            $matched = 0;
+            foreach ($index->attributes as $position => $attribute) {
+                if ($matched < \count($orderAttributes) && $attribute === $orderAttributes[$matched]) {
+                    $requested = $orderTypes[$matched] ?? OrderDirection::Asc;
+                    if (! \in_array($requested, [OrderDirection::Asc, OrderDirection::Desc], true)) {
+                        continue 2;
+                    }
+
+                    // A prefix-length order column (`name(64)`) holds only the start of each value, so MySQL
+                    // cannot read the index in value order. A length that covers the whole column is a full-column
+                    // index and still counts. A prefix on a pinned column is fine: every matching row shares it.
+                    $length = $index->lengths[$position] ?? 0;
+                    $size = $sizes[$attribute] ?? null;
+                    if ($length > 0 && ($size === null || $length < $size)) {
+                        continue 2;
+                    }
+
+                    $same = $requested === ($index->orders[$position] ?? OrderDirection::Asc);
+                    if ($forward !== null && $forward !== $same) {
+                        continue 2;
+                    }
+                    $forward = $same;
+                    $matched++;
+
+                    continue;
+                }
+
+                if (! isset($pinned[$attribute])) {
+                    continue 2;
+                }
+            }
+
+            if ($matched !== \count($orderAttributes)) {
+                continue;
+            }
+
+            return $forward ? OrderDirection::Asc : OrderDirection::Desc;
+        }
+
+        return $leading;
+    }
+
+    /**
      * A vector index answers exactly one sort key, the distance: a tie break behind it makes the ordering unanswerable
      * from the index, so tie breaks are only added when a cursor needs a stable page boundary.
      *
@@ -5577,7 +5845,7 @@ trait Documents
      * @param  array<Query>  $selects
      * @return array{array<string>, array<OrderDirection>}
      */
-    private function addTieBreaks(array $orderAttributes, array $orderTypes, array $filters, array $joins, array $joinedCollections, bool $paged, array $selects): array
+    private function addTieBreaks(Collection $collection, array $orderAttributes, array $orderTypes, array $filters, array $joins, array $joinedCollections, bool $paged, array $selects): array
     {
         $uniqueOrderBy = \in_array(Document::ID, $orderAttributes, true) || \in_array(Document::SEQUENCE, $orderAttributes, true);
 
@@ -5594,13 +5862,8 @@ trait Documents
         }
 
         if (! $uniqueOrderBy) {
-            $leadingAttribute = $orderAttributes[0] ?? null;
-            $leadingOrderType = $orderTypes[0] ?? OrderDirection::Asc;
-
+            $orderTypes[] = $this->tieBreakDirection($collection, $orderAttributes, $orderTypes, $filters);
             $orderAttributes[] = Document::SEQUENCE;
-            $orderTypes[] = \in_array($leadingAttribute, [Document::CREATED_AT, Document::UPDATED_AT], true)
-                ? $leadingOrderType
-                : OrderDirection::Asc;
         }
 
         if ($joins === [] || (! $paged && ! $this->showsJoinedRows($selects, $joinedCollections))) {
@@ -5660,7 +5923,7 @@ trait Documents
             if ($distinct) {
                 $this->assertDistinctCursorOrder($selects, $orders);
             } else {
-                [$orders] = $this->addTieBreaks($orders, $orderTypes, $filters, $joins, $joinedCollections, true, $selects);
+                [$orders] = $this->addTieBreaks($collection, $orders, $orderTypes, $filters, $joins, $joinedCollections, true, $selects);
             }
 
             $this->assertCursorHasOrderValues($cursor, $orders);

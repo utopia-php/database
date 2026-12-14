@@ -798,6 +798,17 @@ class Pool extends Adapter implements Feature\Timeouts
         return $result;
     }
 
+    /**
+     * @return list<string>
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        /** @var list<string> $result */
+        $result = $this->delegate(__FUNCTION__, \func_get_args());
+        return $result;
+    }
+
     #[\Override]
     public function getDocument(Document $collection, string $id, array $queries = [], bool $forUpdate = false): Document
     {

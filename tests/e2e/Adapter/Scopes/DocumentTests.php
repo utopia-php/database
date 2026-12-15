@@ -3662,6 +3662,50 @@ trait DocumentTests
         $this->assertSame('before', $untouched->getAttribute('name'));
     }
 
+    public function testUpdateDocumentsChecksEachDocumentsOwnEncodingSize(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $this->supportsBulkWrites()) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $database->addFilter(
+            'encrypt',
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+
+        $collection = 'perDocumentSize';
+        $database->getAuthorization()->cleanRoles();
+        $database->getAuthorization()->addRole(Role::any()->toString());
+
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'secret', size: 10, filters: ['encrypt']),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        $database->createDocument($collection, new Document(['$id' => 'doc1', 'secret' => 'a']));
+
+        // '123456@doc1' is 11 characters, over the size of 10
+        try {
+            $database->updateDocuments($collection, new Document(['secret' => '123456']));
+            $this->fail('A per-document encoding over the attribute size was written');
+        } catch (StructureException) {
+        }
+
+        $this->assertSame('a@doc1', $database->getDocument($collection, 'doc1')->getAttribute('secret'));
+
+        $this->assertSame(1, $database->updateDocuments($collection, new Document(['secret' => '12345'])));
+        $this->assertSame('12345@doc1', $database->getDocument($collection, 'doc1')->getAttribute('secret'));
+    }
+
     public function testUpdateDocuments(): void
     {
         /** @var Database $database */

@@ -3607,9 +3607,9 @@ trait DocumentTests
             return;
         }
 
-        // Encodes the value with the id of the document it is written to, so one shared value fits no document
+        // Stands in for encryption bound to the document: the value carries the id of the document it is written to
         $database->addFilter(
-            'withDocumentId',
+            'encrypt',
             fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
             fn (mixed $value): mixed => $value,
         );
@@ -3619,8 +3619,8 @@ trait DocumentTests
         $database->getAuthorization()->addRole(Role::any()->toString());
 
         $database->createCollection(Collection::create(id: $collection, attributes: [
-            Attribute::string(key: 'secret', size: 100, filters: ['withDocumentId']),
-            Attribute::string(key: 'note', size: 100, default: 'fallback', filters: ['withDocumentId']),
+            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
+            Attribute::string(key: 'note', size: 100, default: 'fallback', filters: ['encrypt']),
             Attribute::string(key: 'name', size: 100),
             Attribute::integer(key: 'position', width: IntegerWidth::Bits64),
         ], permissions: [

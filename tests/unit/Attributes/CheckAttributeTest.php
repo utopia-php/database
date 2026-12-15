@@ -57,11 +57,21 @@ final class CheckAttributeTest extends TestCase
 
     public function testPendingAttributesCountTowardsTheLimit(): void
     {
-        $database = $this->database([Attribute::string('first', 16), Attribute::string('second', 16), Attribute::string('third', 16)]);
+        // The harness caps attributes at the smallest number that still lets the metadata
+        // collection exist, so a user collection may hold as many as that definition does.
+        // Filled to there, the pending one and the new one are each over it. Counted rather
+        // than written out: an attribute added to the definition raises the cap, and a
+        // literal here would stop failing without anyone noticing.
+        $attributes = \array_map(
+            static fn (int $i): Attribute => Attribute::string('a'.$i, 16),
+            \range(1, \count(Database::collectionDefinition()->attributes())),
+        );
+
+        $database = $this->database($attributes);
 
         $this->expectException(LimitException::class);
 
-        $database->checkAttribute('items', Attribute::string('fifth', 16), [Attribute::string('fourth', 16)]);
+        $database->checkAttribute('items', Attribute::string('new', 16), [Attribute::string('pending', 16)]);
     }
 
     public function testCheckingDoesNotStoreTheAttribute(): void

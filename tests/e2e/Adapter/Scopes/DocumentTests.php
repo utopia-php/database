@@ -3610,16 +3610,17 @@ trait DocumentTests
         // Encodes the value with the id of the document it is written to, so one shared value fits no document
         $database->addFilter(
             'withDocumentId',
-            fn (mixed $value, Document $document): string => $value.'@'.$document->getId(),
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
             fn (mixed $value): mixed => $value,
         );
 
-        $collection = __FUNCTION__;
+        $collection = 'perDocumentEncoding';
         $database->getAuthorization()->cleanRoles();
         $database->getAuthorization()->addRole(Role::any()->toString());
 
         $database->createCollection(Collection::create(id: $collection, attributes: [
             Attribute::string(key: 'secret', size: 100, filters: ['withDocumentId']),
+            Attribute::string(key: 'note', size: 100, default: 'fallback', filters: ['withDocumentId']),
             Attribute::string(key: 'name', size: 100),
             Attribute::integer(key: 'position', width: IntegerWidth::Bits64),
         ], permissions: [
@@ -3632,6 +3633,7 @@ trait DocumentTests
             $database->createDocument($collection, new Document([
                 '$id' => 'doc'.$i,
                 'secret' => 'before',
+                'note' => 'before',
                 'name' => 'before',
                 'position' => $i,
             ]));
@@ -3639,6 +3641,7 @@ trait DocumentTests
 
         $count = $database->updateDocuments($collection, new Document([
             'secret' => 'after',
+            'note' => null,
             'name' => 'after',
         ]), [
             Query::lessThan('position', 2),
@@ -3649,11 +3652,13 @@ trait DocumentTests
         foreach (['doc0', 'doc1'] as $id) {
             $document = $database->getDocument($collection, $id);
             $this->assertSame('after@'.$id, $document->getAttribute('secret'));
+            $this->assertNull($document->getAttribute('note'));
             $this->assertSame('after', $document->getAttribute('name'));
         }
 
         $untouched = $database->getDocument($collection, 'doc2');
         $this->assertSame('before@doc2', $untouched->getAttribute('secret'));
+        $this->assertSame('before@doc2', $untouched->getAttribute('note'));
         $this->assertSame('before', $untouched->getAttribute('name'));
     }
 

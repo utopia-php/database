@@ -775,14 +775,14 @@ trait ColumnPermissionTests
     }
 
     /**
-     * getDocument() takes queries too, and masking the answer is not a gate.
+     * getDocument() takes queries too, and masking the answer is not a gate for them.
      *
-     * The row comes back or it does not, and a filter naming a column decides which, so a
-     * caller holding row access could ask about a column it may not read one comparison at a
-     * time. That is a binary search, not a single bit. The gate find() uses has to run here
-     * as well, before the adapter is reached rather than on the way out.
+     * Only a select and a join reach it: {@see Validator\Queries\Document} refuses a
+     * top-level filter, so there is no probing a column one comparison at a time here. A
+     * select naming a column is still a question about it, and find() settles that before
+     * the read rather than by emptying the field out of the answer. This does the same.
      */
-    public function testGetDocumentRefusesAQueryNamingAnUngrantedColumn(): void
+    public function testGetDocumentRefusesASelectNamingAnUngrantedColumn(): void
     {
         /** @var Database $database */
         $database = $this->getDatabase();
@@ -807,34 +807,35 @@ trait ColumnPermissionTests
             'salary' => 120000,
         ])));
 
-        $refused = [
-            'filter' => [Query::equal('salary', [120000])],
-            'range filter' => [Query::greaterThan('salary', 1)],
-            'select' => [Query::select(['salary'])],
-        ];
-
-        $this->asRole($authorization, Role::any()->toString(), function () use ($refused, $database): void {
-            foreach ($refused as $what => $queries) {
-                try {
-                    $database->getDocument('columnGrantsGetDocument', 'e1', $queries);
-                    $this->fail($what.' on an ungranted column was allowed through getDocument()');
-                } catch (AuthorizationException $e) {
-                    $this->assertStringContainsString('Missing "read" permission for column "salary"', $e->getMessage(), $what);
-                }
+        $this->asRole($authorization, Role::any()->toString(), function () use ($database): void {
+            try {
+                $database->getDocument('columnGrantsGetDocument', 'e1', [Query::select(['salary'])]);
+                $this->fail('a select naming an ungranted column was allowed through getDocument()');
+            } catch (AuthorizationException $e) {
+                $this->assertStringContainsString('Missing "read" permission for column "salary"', $e->getMessage());
             }
 
-            // A filter the grant does reach is answered as usual, and the answer is still masked.
-            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::equal('name', ['Ada'])]);
+            // The column the grant does reach is selectable, and the answer is still masked.
+            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::select(['name'])]);
             $this->assertSame('Ada', $document->getAttribute('name'));
             $this->assertNull($document->getAttribute('salary'));
 
             // As is a read that names nothing at all, which the gate leaves alone.
             $this->assertNull($database->getDocument('columnGrantsGetDocument', 'e1')->getAttribute('salary'));
+
+            // A top-level filter is refused as a query, not as a permission: the method is
+            // not one a document read takes at all, whatever the caller may reach.
+            try {
+                $database->getDocument('columnGrantsGetDocument', 'e1', [Query::equal('name', ['Ada'])]);
+                $this->fail('getDocument() accepted a top-level filter');
+            } catch (QueryException $e) {
+                $this->assertStringContainsString('Invalid query method', $e->getMessage());
+            }
         });
 
         // The grant decides it and not the method: hr reaches salary through the same call.
         $this->asRole($authorization, Role::team('hr')->toString(), function () use ($database): void {
-            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::greaterThan('salary', 1)]);
+            $document = $database->getDocument('columnGrantsGetDocument', 'e1', [Query::select(['salary'])]);
             $this->assertSame(120000, $document->getAttribute('salary'));
         });
     }

@@ -714,12 +714,14 @@ trait Documents
             }
         }
 
-        // getDocument() reaches the adapter through here with the caller's own queries, and
-        // maskColumns() only empties fields out of the answer. A filter still decides whether
-        // the row comes back at all, which answers a question about the column it names, so
-        // the same gate find() uses has to run before the read rather than after it. Placed
-        // after the validation above for the reason fetch() gives: a malformed query is
-        // reported as malformed rather than reaching this.
+        // getDocument() reaches the adapter through here with the caller's own queries.
+        // A top-level filter is not among them -- {@see Validator\Queries\Document} refuses
+        // one outright -- so there is no probing a column through this path. What is left is
+        // a select, which find() settles here rather than by masking the answer, and a join,
+        // whose conditions are checked as a listing's are and whose columns maskColumns()
+        // cannot reach: it masks against the base collection alone. Both are what this gate
+        // is for. Placed after the validation above for the reason fetch() gives: a malformed
+        // query is reported as malformed rather than reaching this.
         $this->assertQueryColumns($collection, $queries, $joinedCollections);
 
         $relationships = self::relationshipAttributes($collection);

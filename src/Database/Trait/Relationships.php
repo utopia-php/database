@@ -524,19 +524,23 @@ trait Relationships
             }
         }
 
-        // A relationship is an attribute, so a permission may name it as its column. Both
-        // sides lose their key here, so both lose the grants that named it -- a grant left
-        // behind would name a column the collection no longer has, which createCollection()
-        // refuses outright. The same rule deleteAttribute() follows for an ordinary column.
-        $collection->setPermissions(Permission::withoutColumn($collection->declaredPermissions() ?? [], $key));
-
-        if ($twoWayKey !== '') {
-            $relatedCollection->setPermissions(Permission::withoutColumn($relatedCollection->declaredPermissions() ?? [], $twoWayKey));
-        }
-
         try {
             $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
             $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
+
+            // A relationship is an attribute, so a permission may name it as its column. Both
+            // sides lose their key here, so both lose the grants that named it -- a grant left
+            // behind would name a column the collection no longer has, which createCollection()
+            // refuses outright. The same rule deleteAttribute() follows for an ordinary column.
+            //
+            // After the re-fetch above, not before it: these are in-memory edits to the
+            // documents this block goes on to persist, and the re-fetch replaces them.
+            $collection->setPermissions(Permission::withoutColumn($collection->declaredPermissions() ?? [], $key));
+
+            if ($twoWayKey !== '') {
+                $relatedCollection->setPermissions(Permission::withoutColumn($relatedCollection->declaredPermissions() ?? [], $twoWayKey));
+            }
+
             $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
             $this->writeIndexList($collection, $shrunk[$collection->getId()]);
             $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);

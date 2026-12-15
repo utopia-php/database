@@ -2239,14 +2239,14 @@ trait Documents
             : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData))]));
         $adapterUpdates = $this->castBefore($collection, new Document($adapterData));
 
-        // Filtered attributes in this update: a filter may encode the value differently for each document
-        $filteredKeys = [];
+        // Encrypted attributes in this update: each document gets its own ciphertext, so they cannot share one value.
+        // A null is never encrypted, so it stays shared; encoding the whole document would apply the default instead.
+        $encryptedKeys = [];
         foreach ($collection->attributes() as $attribute) {
             $value = $updates->getAttribute($attribute->key);
 
-            // A null is never filtered, so it is the same for every document; encoding the whole document would apply the default
-            if ($attribute->filters !== [] && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
-                $filteredKeys[] = $attribute->key;
+            if (\in_array('encrypt', $attribute->filters, true) && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
+                $encryptedKeys[$attribute->key] = true;
             }
         }
 
@@ -2286,9 +2286,8 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $filteredKeys, &$batch, $found, $currentPermissions) {
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $encryptedKeys, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
-                $perDocumentKeys = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;
 
@@ -2334,17 +2333,11 @@ trait Documents
 
                     $encoded = $this->encode($collection, $document);
                     $batch[$index] = $this->castBefore($collection, $encoded);
-
-                    foreach ($filteredKeys as $key) {
-                        if ($encoded->getAttribute($key) !== $updates->getAttribute($key)) {
-                            $perDocumentKeys[$key] = true;
-                        }
-                    }
                 }
 
                 $this->captureBatchPreimages($collection, $found);
 
-                if ($perDocumentKeys === []) {
+                if ($encryptedKeys === []) {
                     $this->adapter->updateDocuments(
                         $collection,
                         $adapterUpdates,
@@ -2352,12 +2345,12 @@ trait Documents
                         \array_filter($keepsPermissions),
                     );
                 } else {
-                    // A shared value would give every document the same encoding, so each document gets its own
+                    // Each document is written with its own ciphertext
                     foreach ($batch as $document) {
                         $documentUpdates = new Document();
                         foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
                             $documentUpdates->setAttribute($key, match (true) {
-                                isset($perDocumentKeys[$key]) => $document->getAttribute($key),
+                                isset($encryptedKeys[$key]) => $document->getAttribute($key),
                                 $value instanceof Operator => clone $value,
                                 default => $value,
                             });

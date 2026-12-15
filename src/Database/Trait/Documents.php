@@ -2239,6 +2239,14 @@ trait Documents
             : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData))]));
         $adapterUpdates = $this->castBefore($collection, new Document($adapterData));
 
+        // Filtered attributes in this update: a filter may encode the value differently for each document
+        $filteredKeys = [];
+        foreach ($collection->attributes() as $attribute) {
+            if ($attribute->filters !== [] && $updates->offsetExists($attribute->key) && ! ($updates->getAttribute($attribute->key) instanceof Operator)) {
+                $filteredKeys[] = $attribute->key;
+            }
+        }
+
         $originalLimit = $limit;
         $last = $cursor;
         $modified = 0;
@@ -2275,8 +2283,9 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, &$batch, $found, $currentPermissions) {
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $filteredKeys, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
+                $perDocumentKeys = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;
 
@@ -2322,16 +2331,43 @@ trait Documents
 
                     $encoded = $this->encode($collection, $document);
                     $batch[$index] = $this->castBefore($collection, $encoded);
+
+                    foreach ($filteredKeys as $key) {
+                        if ($encoded->getAttribute($key) !== $updates->getAttribute($key)) {
+                            $perDocumentKeys[$key] = true;
+                        }
+                    }
                 }
 
                 $this->captureBatchPreimages($collection, $found);
 
-                $this->adapter->updateDocuments(
-                    $collection,
-                    $adapterUpdates,
-                    $batch,
-                    \array_filter($keepsPermissions),
-                );
+                if ($perDocumentKeys === []) {
+                    $this->adapter->updateDocuments(
+                        $collection,
+                        $adapterUpdates,
+                        $batch,
+                        \array_filter($keepsPermissions),
+                    );
+                } else {
+                    // A shared value would give every document the same encoding, so each document gets its own
+                    foreach ($batch as $document) {
+                        $documentUpdates = new Document();
+                        foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
+                            $documentUpdates->setAttribute($key, match (true) {
+                                isset($perDocumentKeys[$key]) => $document->getAttribute($key),
+                                $value instanceof Operator => clone $value,
+                                default => $value,
+                            });
+                        }
+
+                        $this->adapter->updateDocuments(
+                            $collection,
+                            $documentUpdates,
+                            [$document],
+                            \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
+                        );
+                    }
+                }
 
                 foreach ($batch as $document) {
                     $this->withDocumentTenant(

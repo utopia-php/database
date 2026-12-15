@@ -2242,7 +2242,10 @@ trait Documents
         // Filtered attributes in this update: a filter may encode the value differently for each document
         $filteredKeys = [];
         foreach ($collection->attributes() as $attribute) {
-            if ($attribute->filters !== [] && $updates->offsetExists($attribute->key) && ! ($updates->getAttribute($attribute->key) instanceof Operator)) {
+            $value = $updates->getAttribute($attribute->key);
+
+            // A null is never filtered, so it is the same for every document; encoding the whole document would apply the default
+            if ($attribute->filters !== [] && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
                 $filteredKeys[] = $attribute->key;
             }
         }

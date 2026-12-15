@@ -3596,6 +3596,67 @@ trait DocumentTests
         $this->assertSame($target->getSequence(), $updated->getSequence());
     }
 
+    public function testUpdateDocumentsKeepsEachDocumentsOwnEncoding(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $this->supportsBulkWrites()) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        // Encodes the value with the id of the document it is written to, so one shared value fits no document
+        $database->addFilter(
+            'withDocumentId',
+            fn (mixed $value, Document $document): string => $value.'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+
+        $collection = __FUNCTION__;
+        $database->getAuthorization()->cleanRoles();
+        $database->getAuthorization()->addRole(Role::any()->toString());
+
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'secret', size: 100, filters: ['withDocumentId']),
+            Attribute::string(key: 'name', size: 100),
+            Attribute::integer(key: 'position', width: IntegerWidth::Bits64),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        for ($i = 0; $i < 3; $i++) {
+            $database->createDocument($collection, new Document([
+                '$id' => 'doc'.$i,
+                'secret' => 'before',
+                'name' => 'before',
+                'position' => $i,
+            ]));
+        }
+
+        $count = $database->updateDocuments($collection, new Document([
+            'secret' => 'after',
+            'name' => 'after',
+        ]), [
+            Query::lessThan('position', 2),
+        ]);
+
+        $this->assertSame(2, $count);
+
+        foreach (['doc0', 'doc1'] as $id) {
+            $document = $database->getDocument($collection, $id);
+            $this->assertSame('after@'.$id, $document->getAttribute('secret'));
+            $this->assertSame('after', $document->getAttribute('name'));
+        }
+
+        $untouched = $database->getDocument($collection, 'doc2');
+        $this->assertSame('before@doc2', $untouched->getAttribute('secret'));
+        $this->assertSame('before', $untouched->getAttribute('name'));
+    }
+
     public function testUpdateDocuments(): void
     {
         /** @var Database $database */

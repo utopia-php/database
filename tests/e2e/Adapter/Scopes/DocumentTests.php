@@ -3706,6 +3706,47 @@ trait DocumentTests
         $this->assertSame('12345@doc1', $database->getDocument($collection, 'doc1')->getAttribute('secret'));
     }
 
+    public function testUpsertDocumentsKeepsEachDocumentsOwnEncoding(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! ($database->getAdapter()->hasFeature(Feature\Upserts::class))) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $database->addFilter(
+            'encrypt',
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+
+        $collection = 'perDocumentUpsert';
+        $database->getAuthorization()->cleanRoles();
+        $database->getAuthorization()->addRole(Role::any()->toString());
+
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        $database->createDocument($collection, new Document(['$id' => 'existing', 'secret' => 'before']));
+
+        // One document is updated and one is created, in the same upsert
+        $database->upsertDocuments($collection, [
+            new Document(['$id' => 'existing', 'secret' => 'after']),
+            new Document(['$id' => 'created', 'secret' => 'after']),
+        ]);
+
+        $this->assertSame('after@existing', $database->getDocument($collection, 'existing')->getAttribute('secret'));
+        $this->assertSame('after@created', $database->getDocument($collection, 'created')->getAttribute('secret'));
+    }
+
     public function testUpdateDocuments(): void
     {
         /** @var Database $database */

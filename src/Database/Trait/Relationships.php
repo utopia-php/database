@@ -538,7 +538,14 @@ trait Relationships
             $collection->setPermissions(Permission::withoutColumn($collection->declaredPermissions() ?? [], $key));
 
             if ($twoWayKey !== '') {
-                $relatedCollection->setPermissions(Permission::withoutColumn($relatedCollection->declaredPermissions() ?? [], $twoWayKey));
+                // A relationship pointing back at its own collection holds both keys on the one
+                // document, and {@see self::updateRelatedCollections()} persists the related one
+                // only when it is a different collection. Stripping the two-way key off the other
+                // instance would write neither, so both come off the document that is written.
+                $sameCollection = $relatedCollection->getId() === $collection->getId();
+                $target = $sameCollection ? $collection : $relatedCollection;
+
+                $target->setPermissions(Permission::withoutColumn($target->declaredPermissions() ?? [], $twoWayKey));
             }
 
             $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);

@@ -1663,6 +1663,57 @@ trait ColumnPermissionTests
     }
 
     /**
+     * The same, where the relationship points back at its own collection.
+     *
+     * Both keys live on the one document then, and updateRelatedCollections() writes the
+     * related collection only when it is a different one -- so a two-way key stripped off a
+     * second instance of the same collection is stripped off nothing that gets persisted.
+     */
+    public function testAGrantOnASelfReferentialRelationshipGoesWithIt(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Relationships::class)) {
+            $this->markTestSkipped('Adapter does not support relationships');
+        }
+
+        $database->createCollection(Collection::create(
+            id: 'columnGrantsSelfRel',
+            attributes: [Attribute::string(key: 'name', size: 64)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any())],
+        ));
+
+        $database->createRelationship('columnGrantsSelfRel', Relationship::oneToOne(
+            relatedCollection: 'columnGrantsSelfRel',
+            key: 'parent',
+            twoWay: true,
+            twoWayKey: 'child',
+        ));
+
+        $database->withColumnPermissions(fn () => $database->updateCollection('columnGrantsSelfRel', new CollectionUpdate(permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any(), 'parent'),
+            Permission::read(Role::any(), 'child'),
+            Permission::read(Role::any(), 'name'),
+        ])));
+
+        $declared = $database->getCollection('columnGrantsSelfRel')->declaredPermissions() ?? [];
+        $this->assertContains('read("any", "parent")', $declared);
+        $this->assertContains('read("any", "child")', $declared);
+
+        $database->deleteRelationship('columnGrantsSelfRel', 'parent');
+
+        $declared = $database->getCollection('columnGrantsSelfRel')->declaredPermissions() ?? [];
+
+        $this->assertNotContains('read("any", "parent")', $declared, 'a grant outlived the relationship it named');
+        $this->assertNotContains('read("any", "child")', $declared, 'a grant outlived the two-way key it named');
+
+        // The ordinary column is untouched, so the cleanup took only what the deletion removed.
+        $this->assertContains('read("any", "name")', $declared);
+    }
+
+    /**
      * A relationship is an attribute, so a grant may name it -- and goes with it.
      *
      * Both sides lose their key when the relationship is deleted, so both lose the grants that

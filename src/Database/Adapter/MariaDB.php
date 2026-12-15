@@ -1201,6 +1201,24 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return $driver instanceof PDOProxy ? $driver->getRound() : 0;
     }
 
+    /**
+     * ON DUPLICATE KEY UPDATE matches a row by any unique key, not only by its
+     * ID. A subquery of two rows is an error in every SQL mode, and is only
+     * evaluated for a row that is not the upserted document.
+     */
+    #[\Override]
+    protected function getConflictGuardExpression(): string
+    {
+        $uid = $this->quote(Storage::UID);
+        $same = "{$uid} = VALUES({$uid})";
+        if ($this->sharedTables) {
+            $tenant = $this->quote(Storage::TENANT);
+            $same .= " AND {$tenant} <=> VALUES({$tenant})";
+        }
+
+        return "IF({$same}, {$uid}, (SELECT 1 UNION ALL SELECT 2))";
+    }
+
     #[\Override]
     protected function getConflictTenantExpression(string $column): string
     {
@@ -1658,6 +1676,11 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
             }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);
+        }
+
+        // Raised by getConflictGuardExpression().
+        if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {
+            return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
         }
 
         if (($e->getCode() === '22001' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1406) ||

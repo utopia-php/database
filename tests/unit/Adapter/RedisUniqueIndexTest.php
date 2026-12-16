@@ -272,6 +272,170 @@ final class RedisUniqueIndexTest extends TestCase
         return [$strings, $this->sets, $this->hashes];
     }
 
+    /**
+     * @return array<string, array{Closure(RedisUniqueIndexTest): void}>
+     */
+    public static function updateInterleavings(): array
+    {
+        return [
+            'between the adapter\'s read and its write' => [static function (self $test): void {
+                $test->beforeSet = $test->ban(...);
+            }],
+            'between the locked read and the adapter\'s own read' => [static function (self $test): void {
+                $test->beforeGet = static function () use ($test): void {
+                    $test->beforeGet = $test->ban(...);
+                };
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('updateInterleavings')]
+    public function testAnUpdateKeepsAConcurrentWriteToAnAttributeItLeavesOut(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $updated = $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertNull($this->beforeGet, 'The concurrent write ran');
+        $this->assertSame('banned', $updated->getAttribute('status'), 'The update returns what it stored');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The update must not revert a write made after its locked read');
+    }
+
+    /**
+     * @return array<string, array{Closure(RedisUniqueIndexTest): void}>
+     */
+    public static function deleteInterleavings(): array
+    {
+        return [
+            'between the adapter\'s read and its write' => [static function (self $test): void {
+                $test->beforeSet = $test->delete(...);
+            }],
+            'between the locked read and the adapter\'s own read' => [static function (self $test): void {
+                $test->beforeGet = static function () use ($test): void {
+                    $test->beforeGet = $test->delete(...);
+                };
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('deleteInterleavings')]
+    public function testAnUpdateOfADocumentDeletedAfterItsLockedReadRestoresNothing(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $updated = $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent delete ran');
+        $this->assertNull($this->beforeGet, 'The concurrent delete ran');
+        $this->assertTrue($updated->isEmpty(), 'The retried update finds the document deleted, as one that read it missing does');
+        $this->assertTrue($database->getDocument(self::PLAYERS, self::PLAYER)->isEmpty(), 'The update must not restore a deleted document');
+    }
+
+    public function testABatchUpdateKeepsAConcurrentWriteToAnAttributeItLeavesOut(): void
+    {
+        $database = $this->playersDatabase();
+        $this->beforeSet = $this->ban(...);
+
+        $modified = $database->updateDocuments(self::PLAYERS, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertSame(1, $modified);
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The batch update must not revert a write made after it read the document');
+    }
+
+    public function testATransactionsOwnWritesKeepTheDocumentsItReadForUpdateWritable(): void
+    {
+        $database = $this->playersDatabase();
+
+        $database->withTransaction(function () use ($database): void {
+            $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+            $database->increaseDocumentAttribute(self::PLAYERS, self::PLAYER, 'score', 1);
+            $this->assertSame(1, $database->updateDocuments(self::PLAYERS, new Document(['status' => 'idle'])));
+            $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 4]));
+        });
+
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(4, $player->getAttribute('score'));
+        $this->assertSame('idle', $player->getAttribute('status'));
+    }
+
+    public function testABatchUpdateOfADocumentDeletedAfterItWasReadRestoresNothing(): void
+    {
+        $database = $this->playersDatabase();
+        $this->beforeSet = $this->delete(...);
+
+        $modified = $database->updateDocuments(self::PLAYERS, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent delete ran');
+        $this->assertSame(0, $modified, 'The retried batch is read again and no longer holds the deleted document');
+        $this->assertTrue($database->getDocument(self::PLAYERS, self::PLAYER)->isEmpty(), 'The batch update must not restore a deleted document');
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('updateInterleavings')]
+    public function testAnIncreaseKeepsAConcurrentWrite(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $increased = $database->increaseDocumentAttribute(self::PLAYERS, self::PLAYER, 'score', 2);
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertNull($this->beforeGet, 'The concurrent write ran');
+        $this->assertSame(3, $increased->getAttribute('score'));
+        $this->assertSame('banned', $increased->getAttribute('status'), 'The increase returns the document it increased, not its stale locked read');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(3, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The increase must not revert a write made after its locked read');
+    }
+
+    public function testRenamingAnAttributeKeepsAConcurrentWrite(): void
+    {
+        $database = $this->playersDatabase();
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $this->beforeSet = $this->ban(...);
+
+        $adapter->renameAttribute(self::PLAYERS, 'status', 'state');
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $stored = \json_decode($this->stringsOf(self::PLAYER), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($stored);
+        $this->assertArrayNotHasKey('status', $stored);
+        $this->assertSame('banned', $stored['state'] ?? null, 'The rename must rewrite the document as the concurrent write left it');
+    }
+
+    public function testDeletingAnAttributeKeepsAConcurrentWrite(): void
+    {
+        $database = $this->playersDatabase();
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $this->beforeSet = $this->ban(...);
+
+        $adapter->deleteAttribute(self::PLAYERS, 'score');
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $stored = \json_decode($this->stringsOf(self::PLAYER), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($stored);
+        $this->assertArrayNotHasKey('score', $stored);
+        $this->assertSame('banned', $stored['status'] ?? null, 'The delete must rewrite the document as the concurrent write left it');
+    }
+
     public function testABatchCannotCollideWithItself(): void
     {
         $database = $this->usersDatabase();
@@ -522,6 +686,14 @@ final class RedisUniqueIndexTest extends TestCase
         $this->strings[$key] = \json_encode($stored, JSON_THROW_ON_ERROR);
     }
 
+    private function delete(string $key): void
+    {
+        $this->forget($this->keyOf(self::PLAYER));
+        foreach ($this->keys('*:idx:'.self::PLAYERS) as $index) {
+            unset($this->sets[$index][self::PLAYER]);
+        }
+    }
+
     private function keyOf(string $id): string
     {
         $keys = $this->keys('*:doc:'.self::PLAYERS.':'.$id);
@@ -744,9 +916,16 @@ final class RedisUniqueIndexTest extends TestCase
                 }
             }
             foreach ($keys as $index => $key) {
+                $replacement = $values[$index * 2 + 1];
+                if ($replacement === '') {
+                    continue;
+                }
                 if ($index + 1 === $this->failingWrite) {
                     $this->failingWrite = null;
                     for ($written = $index - 1; $written >= 0; $written--) {
+                        if ($values[$written * 2 + 1] === '') {
+                            continue;
+                        }
                         $this->forget($keys[$written]);
                         if ($values[$written * 2] !== '') {
                             $this->strings[$keys[$written]] = $values[$written * 2];
@@ -755,7 +934,12 @@ final class RedisUniqueIndexTest extends TestCase
                     throw new \RedisException('OOM command not allowed when used memory > \'maxmemory\'.');
                 }
                 $this->forget($key);
-                $this->strings[$key] = $values[$index * 2 + 1];
+                $this->strings[$key] = $replacement;
+            }
+            foreach ($keys as $index => $key) {
+                if ($values[$index * 2 + 1] === '') {
+                    $this->forget($key);
+                }
             }
 
             return $this->reply($client, 0);

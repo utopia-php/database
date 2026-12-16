@@ -6056,6 +6056,136 @@ trait DocumentTests
         $this->assertTrue($database->getDocument(__FUNCTION__, 'missing')->isEmpty());
     }
 
+    public function testUpsertIdOnlyNewRequired(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)
+            || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->markTestSkipped('Requires upsert and defined attributes');
+        }
+
+        $collection = 'upsert_idonly_required';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createAttribute($collection, Attribute::integer(key: 'count', required: true));
+
+            try {
+                $database->upsertDocuments($collection, [new Document(['$id' => 'missing'])]);
+                $this->fail('A new ID-only document must be validated against required attributes');
+            } catch (StructureException $e) {
+                $this->assertStringContainsString('Missing required attribute', $e->getMessage());
+            }
+
+            $this->assertTrue($database->getDocument($collection, 'missing')->isEmpty());
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testUpsertIdOnlyMixedRollback(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)
+            || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->markTestSkipped('Requires upsert and defined attributes');
+        }
+
+        $collection = 'upsert_idonly_mixed';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createAttribute($collection, Attribute::integer(key: 'count', required: true));
+            $database->createDocument($collection, new Document(['$id' => 'existing', 'count' => 10]));
+
+            try {
+                $database->upsertDocuments($collection, [
+                    new Document(['$id' => 'existing', 'count' => 99]),
+                    new Document(['$id' => 'valid-new', 'count' => 50]),
+                    new Document(['$id' => 'invalid-new']),
+                ]);
+                $this->fail('A missing required attribute must reject the mixed batch');
+            } catch (StructureException $e) {
+                $this->assertStringContainsString('Missing required attribute', $e->getMessage());
+            }
+
+            $this->assertSame(10, $database->getDocument($collection, 'existing')->getAttribute('count'));
+            $this->assertTrue($database->getDocument($collection, 'valid-new')->isEmpty());
+            $this->assertTrue($database->getDocument($collection, 'invalid-new')->isEmpty());
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testUpsertIdOnlyDefault(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)
+            || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->markTestSkipped('Requires upsert and defined attributes');
+        }
+
+        $collection = 'upsert_idonly_default';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createAttribute($collection, Attribute::integer(key: 'count', default: 7));
+
+            $this->assertSame(1, $database->upsertDocuments($collection, [
+                new Document(['$id' => 'new']),
+            ]));
+            $this->assertSame(7, $database->getDocument($collection, 'new')->getAttribute('count'));
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testUpsertIdOnlyExistingNoop(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)
+            || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->markTestSkipped('Requires upsert and defined attributes');
+        }
+
+        $collection = 'upsert_idonly_existing';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            $database->createAttribute($collection, Attribute::integer(key: 'count', required: true));
+            $existing = $database->createDocument($collection, new Document(['$id' => 'existing', 'count' => 10]));
+
+            $this->assertSame(0, $database->upsertDocuments($collection, [
+                new Document(['$id' => 'existing']),
+            ]));
+            $stored = $database->getDocument($collection, 'existing');
+            $this->assertSame(10, $stored->getAttribute('count'));
+            $this->assertSame($existing->getUpdatedAt(), $stored->getUpdatedAt());
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testUpsertDocumentsNoop(): void
     {
         if (!($this->getDatabase()->getAdapter()->hasFeature(Feature\Upserts::class))) {

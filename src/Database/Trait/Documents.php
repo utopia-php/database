@@ -2607,7 +2607,7 @@ trait Documents
                 throw new AuthorizationException($this->authorization->getDescription());
             }
 
-            if (! $hasChanges) {
+            if (! $hasChanges && ! $old->isEmpty()) {
                 // If not updating a single attribute and the document is the same as the old one, skip it
                 unset($documents[$key]);
 

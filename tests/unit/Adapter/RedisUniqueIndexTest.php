@@ -17,6 +17,7 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Transaction as TransactionException;
 use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -77,6 +78,12 @@ final class RedisUniqueIndexTest extends TestCase
      * @var (Closure(string): void)|null
      */
     private ?Closure $beforeGet = null;
+
+    /**
+     * The 1-based position of the key whose SET the next script sees refused, after which it restores the keys it
+     * already wrote and replies with the error, which phpredis throws.
+     */
+    private ?int $failingWrite = null;
 
     private int $memberReads = 0;
 
@@ -223,6 +230,46 @@ final class RedisUniqueIndexTest extends TestCase
         $banned = $this->stringsOf(self::PLAYER);
         $this->assertStringContainsString('banned', $banned);
         $this->assertSame($before[$this->keyOf('other')] ?? null, $this->strings[$this->keyOf('other')] ?? null, 'No document of the batch is written');
+    }
+
+    public function testAWriteTheServerRefusesPartWayThroughABatchLeavesTheStoreAsItWas(): void
+    {
+        $database = $this->playersDatabase();
+        $database->createDocument(self::PLAYERS, new Document(['$id' => 'other', 'score' => 1, 'status' => 'active']));
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $collection = $database->getCollection(self::PLAYERS);
+        $other = $database->getDocument(self::PLAYERS, 'other');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $before = $this->store();
+        $this->failingWrite = 3;
+
+        try {
+            $adapter->upsertDocuments($collection, [
+                new Change(new Document(), new Document(['$id' => 'third', 'score' => 5, '$permissions' => []])),
+                new Change($other, (clone $other)->setAttribute('score', 5)),
+                new Change($player, (clone $player)->setAttribute('score', 5)),
+            ]);
+            $this->fail('A batch whose third write the server refuses must fail');
+        } catch (TransactionException $exception) {
+            $this->assertNotInstanceOf(ContentionException::class, $exception);
+            $this->assertStringContainsString('OOM', $exception->getMessage());
+        }
+
+        $this->assertNull($this->failingWrite, 'The server refused the third write');
+        $this->assertSame($before, $this->store(), 'The created document is removed, the updated one restored, and nothing else of the batch is written');
+    }
+
+    /**
+     * Every key but the sequences, which a create advances before it writes, as an auto-increment does.
+     *
+     * @return array{array<string, string>, array<string, array<string, true>>, array<string, array<string, string>>}
+     */
+    private function store(): array
+    {
+        $strings = \array_filter($this->strings, static fn (string $key): bool => ! \str_contains($key, ':seq:'), ARRAY_FILTER_USE_KEY);
+
+        return [$strings, $this->sets, $this->hashes];
     }
 
     public function testABatchCannotCollideWithItself(): void
@@ -697,6 +744,16 @@ final class RedisUniqueIndexTest extends TestCase
                 }
             }
             foreach ($keys as $index => $key) {
+                if ($index + 1 === $this->failingWrite) {
+                    $this->failingWrite = null;
+                    for ($written = $index - 1; $written >= 0; $written--) {
+                        $this->forget($keys[$written]);
+                        if ($values[$written * 2] !== '') {
+                            $this->strings[$keys[$written]] = $values[$written * 2];
+                        }
+                    }
+                    throw new \RedisException('OOM command not allowed when used memory > \'maxmemory\'.');
+                }
                 $this->forget($key);
                 $this->strings[$key] = $values[$index * 2 + 1];
             }

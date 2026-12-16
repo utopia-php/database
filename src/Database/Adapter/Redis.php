@@ -79,7 +79,18 @@ class Redis extends Adapter implements
             end
         end
         for index, key in ipairs(KEYS) do
-            redis.call('SET', key, ARGV[index * 2])
+            local reply = redis.pcall('SET', key, ARGV[index * 2])
+            if type(reply) == 'table' and reply.err then
+                for written = index - 1, 1, -1 do
+                    local expected = ARGV[written * 2 - 1]
+                    if expected == '' then
+                        redis.call('DEL', KEYS[written])
+                    else
+                        redis.call('SET', KEYS[written], expected)
+                    end
+                end
+                return redis.error_reply(reply.err)
+            end
         end
         return 0
         LUA;

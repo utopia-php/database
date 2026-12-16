@@ -1197,11 +1197,7 @@ class Relationships implements Attachable, Hook
                                     throw new DuplicateException('Document already has a related document');
                                 }
 
-                                $this->database->skipRelationships(fn () => $this->database->updateDocument(
-                                    $relatedCollection->getId(),
-                                    $related->getId(),
-                                    $related->setAttribute($twoWayKey, $document->getId())
-                                ));
+                                $this->linkRelatedDocument($relatedCollection, $related->getId(), $twoWayKey, $document->getId());
                             }
                         } elseif ($value instanceof Document) {
                             $related = $this->database->skipRelationships(fn () => $this->database->skipQueryHooks(fn () => $this->database->getDocument($relatedCollection->getId(), $value->getId())));
@@ -2252,11 +2248,14 @@ class Relationships implements Attachable, Hook
 
             $related = $this->database->createDocument($relatedCollection->getId(), $relation);
         } elseif ($related->getAttributes() != $relation->getAttributes()) {
-            foreach ($relation->getAttributes() as $attribute => $value) {
-                $related->setAttribute($attribute, $value);
+            // Only what the caller sent: $related was read without a lock, so writing it back would undo another
+            // write to it.
+            $changes = new Document($relation->getAttributes());
+            if ($this->database->isPreservingDates()) {
+                $changes->setAttribute(Document::UPDATED_AT, $this->lockRelatedDocument($relatedCollection, $related->getId())->getUpdatedAt());
             }
 
-            $related = $this->database->updateDocument($relatedCollection->getId(), $related->getId(), $related);
+            $related = $this->database->updateDocument($relatedCollection->getId(), $related->getId(), $changes);
         }
 
         if ($relationType === RelationshipType::ManyToMany) {
@@ -2355,21 +2354,18 @@ class Relationships implements Attachable, Hook
 
         switch ($relationType) {
             case RelationshipType::OneToOne:
-                if ($twoWay) {
-                    $related->setAttribute($twoWayKey, $documentId);
-                    $this->database->skipRelationships(fn () => $this->database->updateDocument($relatedCollection->getId(), $relationId, $related));
+                if ($twoWay && ! $related->isEmpty()) {
+                    $this->linkRelatedDocument($relatedCollection, $relationId, $twoWayKey, $documentId);
                 }
                 break;
             case RelationshipType::OneToMany:
-                if ($side === RelationshipSide::Parent) {
-                    $related->setAttribute($twoWayKey, $documentId);
-                    $this->database->skipRelationships(fn () => $this->database->updateDocument($relatedCollection->getId(), $relationId, $related));
+                if ($side === RelationshipSide::Parent && ! $related->isEmpty()) {
+                    $this->linkRelatedDocument($relatedCollection, $relationId, $twoWayKey, $documentId);
                 }
                 break;
             case RelationshipType::ManyToOne:
-                if ($side === RelationshipSide::Child) {
-                    $related->setAttribute($twoWayKey, $documentId);
-                    $this->database->skipRelationships(fn () => $this->database->updateDocument($relatedCollection->getId(), $relationId, $related));
+                if ($side === RelationshipSide::Child && ! $related->isEmpty()) {
+                    $this->linkRelatedDocument($relatedCollection, $relationId, $twoWayKey, $documentId);
                 }
                 break;
             case RelationshipType::ManyToMany:
@@ -3354,11 +3350,7 @@ class Relationships implements Attachable, Hook
      */
     private function linkRelatedDocument(Document $collection, string $id, string $twoWayKey, string $documentId): void
     {
-        $authorization = $this->database->getAuthorization();
-
-        $related = $authorization->skip(fn () => $this->database->skipRelationships(
-            fn () => $this->database->skipQueryHooks(fn () => $this->database->getDocument($collection->getId(), $id, forUpdate: true))
-        ));
+        $related = $this->lockRelatedDocument($collection, $id);
 
         if ($related->isEmpty() || $related->getAttribute($twoWayKey) === $documentId) {
             return;
@@ -3375,6 +3367,17 @@ class Relationships implements Attachable, Hook
             $collection->getId(),
             $id,
             new Document($link),
+        ));
+    }
+
+    /**
+     * A related document as last committed, locked until the transaction ends. Only for one a plain read found:
+     * locking a missing row locks the gap around it, which blocks other creates.
+     */
+    private function lockRelatedDocument(Document $collection, string $id): Document
+    {
+        return $this->database->getAuthorization()->skip(fn () => $this->database->skipRelationships(
+            fn () => $this->database->skipQueryHooks(fn () => $this->database->getDocument($collection->getId(), $id, forUpdate: true))
         ));
     }
 

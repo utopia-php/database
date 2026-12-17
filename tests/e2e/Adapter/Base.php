@@ -102,6 +102,15 @@ abstract class Base extends TestCase
 
     abstract protected function deleteIndex(string $collection, string $index): bool;
 
+    /**
+     * Another connection, in a session of its own, to the database getDatabase() uses, for tests of concurrent
+     * transactions; null when the adapter's test offers none.
+     */
+    protected function secondConnection(): ?Database
+    {
+        return null;
+    }
+
     #[\Override]
     protected function setUp(): void
     {

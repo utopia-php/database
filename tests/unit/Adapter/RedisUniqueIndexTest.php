@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Adapter;
 
+use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
@@ -10,9 +11,13 @@ use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Redis as RedisAdapter;
 use Utopia\Database\Attribute;
+use Utopia\Database\Change;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception\Contention as ContentionException;
+use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Transaction as TransactionException;
 use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -26,6 +31,10 @@ final class RedisUniqueIndexTest extends TestCase
     private const string USERS = 'users';
 
     private const string NOTES = 'notes';
+
+    private const string PLAYERS = 'players';
+
+    private const string PLAYER = 'player';
 
     private const string NOTE = 'note';
 
@@ -55,6 +64,26 @@ final class RedisUniqueIndexTest extends TestCase
     private array $hashes = [];
 
     private bool $pipelining = false;
+
+    /**
+     * Runs once, before the next write of a string, given its key, or the first key of a script that writes strings.
+     *
+     * @var (Closure(string): void)|null
+     */
+    private ?Closure $beforeSet = null;
+
+    /**
+     * Runs once, before the next read of the player's string, given its key.
+     *
+     * @var (Closure(string): void)|null
+     */
+    private ?Closure $beforeGet = null;
+
+    /**
+     * The 1-based position of the key whose SET the next script sees refused, after which it restores the keys it
+     * already wrote and replies with the error, which phpredis throws.
+     */
+    private ?int $failingWrite = null;
 
     private int $memberReads = 0;
 
@@ -100,6 +129,311 @@ final class RedisUniqueIndexTest extends TestCase
         $this->assertSame(['first@example.test', 'second@example.test', 'third@example.test'], $this->emails($database));
         $this->assertSame(1, $database->upsertDocuments(self::USERS, [new Document(['$id' => 'second', 'email' => 'renamed@example.test'])]));
         $this->assertSame(['first@example.test', 'renamed@example.test', 'third@example.test'], $this->emails($database));
+    }
+
+    public function testACreateFailsWhenAnotherWriterStoredTheDocumentAfterItWasReadAsMissing(): void
+    {
+        $database = $this->usersDatabase();
+        $planted = '';
+        $this->beforeSet = function (string $key) use (&$planted): void {
+            $planted = $key;
+            $this->strings[$key] = 'stored by another writer';
+        };
+
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+
+        try {
+            $adapter->upsertDocuments($database->getCollection(self::USERS), [
+                new Change(new Document(), $this->user('fourth', 'fourth@example.test')->setAttribute('$permissions', [])),
+            ]);
+            $this->fail('A create must fail when its document was stored after the create read it as missing');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertStringContainsString('fourth', $planted, 'The other writer stored the document the create was about to write');
+        $this->assertSame('stored by another writer', $this->strings[$planted], 'The document another writer stored is not overwritten');
+    }
+
+    /**
+     * @return array<string, array{Closure(RedisUniqueIndexTest): void}>
+     */
+    public static function interleavings(): array
+    {
+        return [
+            'between the upsert\'s read and its write' => [static function (self $test): void {
+                $test->beforeSet = $test->ban(...);
+            }],
+            'between the locked read and the upsert\'s own read' => [static function (self $test): void {
+                $test->beforeGet = $test->ban(...);
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('interleavings')]
+    public function testAnUpsertKeepsAConcurrentWriteToAnAttributeItLeavesOut(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $database->upsertDocuments(self::PLAYERS, [new Document(['$id' => self::PLAYER, 'score' => 2])]);
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertNull($this->beforeGet, 'The concurrent write ran');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The upsert must not revert a write made after it read the document');
+    }
+
+    public function testAnUpsertCreatesADocumentDeletedBetweenItsReadAndItsWriteAnew(): void
+    {
+        $database = $this->playersDatabase();
+        $this->beforeSet = function (string $key): void {
+            $this->forget($key);
+            foreach ($this->keys('*:idx:'.self::PLAYERS) as $index) {
+                unset($this->sets[$index][self::PLAYER]);
+            }
+        };
+
+        $database->upsertDocuments(self::PLAYERS, [new Document(['$id' => self::PLAYER, 'score' => 2])]);
+
+        $this->assertNull($this->beforeSet, 'The concurrent delete ran');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertNull($player->getAttribute('status'), 'The upsert must create the deleted document from what it was given, not restore what was deleted');
+    }
+
+    public function testAnUpdateFailsWithNothingWrittenWhenItsDocumentChangedAfterItWasRead(): void
+    {
+        $database = $this->playersDatabase();
+        $database->createDocument(self::PLAYERS, new Document(['$id' => 'other', 'score' => 1, 'status' => 'active']));
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $collection = $database->getCollection(self::PLAYERS);
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $other = $database->getDocument(self::PLAYERS, 'other');
+        $before = $this->strings;
+        $this->beforeSet = $this->ban(...);
+
+        try {
+            $adapter->upsertDocuments($collection, [
+                new Change($other, (clone $other)->setAttribute('score', 5)),
+                new Change($player, (clone $player)->setAttribute('score', 5)),
+            ]);
+            $this->fail('An upsert must not write over a document changed since it read it');
+        } catch (ContentionException) {
+        }
+
+        $banned = $this->stringsOf(self::PLAYER);
+        $this->assertStringContainsString('banned', $banned);
+        $this->assertSame($before[$this->keyOf('other')] ?? null, $this->strings[$this->keyOf('other')] ?? null, 'No document of the batch is written');
+    }
+
+    public function testAWriteTheServerRefusesPartWayThroughABatchLeavesTheStoreAsItWas(): void
+    {
+        $database = $this->playersDatabase();
+        $database->createDocument(self::PLAYERS, new Document(['$id' => 'other', 'score' => 1, 'status' => 'active']));
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $collection = $database->getCollection(self::PLAYERS);
+        $other = $database->getDocument(self::PLAYERS, 'other');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $before = $this->store();
+        $this->failingWrite = 3;
+
+        try {
+            $adapter->upsertDocuments($collection, [
+                new Change(new Document(), new Document(['$id' => 'third', 'score' => 5, '$permissions' => []])),
+                new Change($other, (clone $other)->setAttribute('score', 5)),
+                new Change($player, (clone $player)->setAttribute('score', 5)),
+            ]);
+            $this->fail('A batch whose third write the server refuses must fail');
+        } catch (TransactionException $exception) {
+            $this->assertNotInstanceOf(ContentionException::class, $exception);
+            $this->assertStringContainsString('OOM', $exception->getMessage());
+        }
+
+        $this->assertNull($this->failingWrite, 'The server refused the third write');
+        $this->assertSame($before, $this->store(), 'The created document is removed, the updated one restored, and nothing else of the batch is written');
+    }
+
+    /**
+     * Every key but the sequences, which a create advances before it writes, as an auto-increment does.
+     *
+     * @return array{array<string, string>, array<string, array<string, true>>, array<string, array<string, string>>}
+     */
+    private function store(): array
+    {
+        $strings = \array_filter($this->strings, static fn (string $key): bool => ! \str_contains($key, ':seq:'), ARRAY_FILTER_USE_KEY);
+
+        return [$strings, $this->sets, $this->hashes];
+    }
+
+    /**
+     * @return array<string, array{Closure(RedisUniqueIndexTest): void}>
+     */
+    public static function updateInterleavings(): array
+    {
+        return [
+            'between the adapter\'s read and its write' => [static function (self $test): void {
+                $test->beforeSet = $test->ban(...);
+            }],
+            'between the locked read and the adapter\'s own read' => [static function (self $test): void {
+                $test->beforeGet = static function () use ($test): void {
+                    $test->beforeGet = $test->ban(...);
+                };
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('updateInterleavings')]
+    public function testAnUpdateKeepsAConcurrentWriteToAnAttributeItLeavesOut(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $updated = $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertNull($this->beforeGet, 'The concurrent write ran');
+        $this->assertSame('banned', $updated->getAttribute('status'), 'The update returns what it stored');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The update must not revert a write made after its locked read');
+    }
+
+    /**
+     * @return array<string, array{Closure(RedisUniqueIndexTest): void}>
+     */
+    public static function deleteInterleavings(): array
+    {
+        return [
+            'between the adapter\'s read and its write' => [static function (self $test): void {
+                $test->beforeSet = $test->delete(...);
+            }],
+            'between the locked read and the adapter\'s own read' => [static function (self $test): void {
+                $test->beforeGet = static function () use ($test): void {
+                    $test->beforeGet = $test->delete(...);
+                };
+            }],
+        ];
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('deleteInterleavings')]
+    public function testAnUpdateOfADocumentDeletedAfterItsLockedReadRestoresNothing(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $updated = $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent delete ran');
+        $this->assertNull($this->beforeGet, 'The concurrent delete ran');
+        $this->assertTrue($updated->isEmpty(), 'The retried update finds the document deleted, as one that read it missing does');
+        $this->assertTrue($database->getDocument(self::PLAYERS, self::PLAYER)->isEmpty(), 'The update must not restore a deleted document');
+    }
+
+    public function testABatchUpdateKeepsAConcurrentWriteToAnAttributeItLeavesOut(): void
+    {
+        $database = $this->playersDatabase();
+        $this->beforeSet = $this->ban(...);
+
+        $modified = $database->updateDocuments(self::PLAYERS, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertSame(1, $modified);
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(2, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The batch update must not revert a write made after it read the document');
+    }
+
+    public function testATransactionsOwnWritesKeepTheDocumentsItReadForUpdateWritable(): void
+    {
+        $database = $this->playersDatabase();
+
+        $database->withTransaction(function () use ($database): void {
+            $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 2]));
+            $database->increaseDocumentAttribute(self::PLAYERS, self::PLAYER, 'score', 1);
+            $this->assertSame(1, $database->updateDocuments(self::PLAYERS, new Document(['status' => 'idle'])));
+            $database->updateDocument(self::PLAYERS, self::PLAYER, new Document(['score' => 4]));
+        });
+
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(4, $player->getAttribute('score'));
+        $this->assertSame('idle', $player->getAttribute('status'));
+    }
+
+    public function testABatchUpdateOfADocumentDeletedAfterItWasReadRestoresNothing(): void
+    {
+        $database = $this->playersDatabase();
+        $this->beforeSet = $this->delete(...);
+
+        $modified = $database->updateDocuments(self::PLAYERS, new Document(['score' => 2]));
+
+        $this->assertNull($this->beforeSet, 'The concurrent delete ran');
+        $this->assertSame(0, $modified, 'The retried batch is read again and no longer holds the deleted document');
+        $this->assertTrue($database->getDocument(self::PLAYERS, self::PLAYER)->isEmpty(), 'The batch update must not restore a deleted document');
+    }
+
+    /**
+     * @param  Closure(RedisUniqueIndexTest): void  $interleave
+     */
+    #[DataProvider('updateInterleavings')]
+    public function testAnIncreaseKeepsAConcurrentWrite(Closure $interleave): void
+    {
+        $database = $this->playersDatabase();
+        $interleave($this);
+
+        $increased = $database->increaseDocumentAttribute(self::PLAYERS, self::PLAYER, 'score', 2);
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $this->assertNull($this->beforeGet, 'The concurrent write ran');
+        $this->assertSame(3, $increased->getAttribute('score'));
+        $this->assertSame('banned', $increased->getAttribute('status'), 'The increase returns the document it increased, not its stale locked read');
+        $player = $database->getDocument(self::PLAYERS, self::PLAYER);
+        $this->assertSame(3, $player->getAttribute('score'));
+        $this->assertSame('banned', $player->getAttribute('status'), 'The increase must not revert a write made after its locked read');
+    }
+
+    public function testRenamingAnAttributeKeepsAConcurrentWrite(): void
+    {
+        $database = $this->playersDatabase();
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $this->beforeSet = $this->ban(...);
+
+        $adapter->renameAttribute(self::PLAYERS, 'status', 'state');
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $stored = \json_decode($this->stringsOf(self::PLAYER), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($stored);
+        $this->assertArrayNotHasKey('status', $stored);
+        $this->assertSame('banned', $stored['state'] ?? null, 'The rename must rewrite the document as the concurrent write left it');
+    }
+
+    public function testDeletingAnAttributeKeepsAConcurrentWrite(): void
+    {
+        $database = $this->playersDatabase();
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+        $this->beforeSet = $this->ban(...);
+
+        $adapter->deleteAttribute(self::PLAYERS, 'score');
+
+        $this->assertNull($this->beforeSet, 'The concurrent write ran');
+        $stored = \json_decode($this->stringsOf(self::PLAYER), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($stored);
+        $this->assertArrayNotHasKey('score', $stored);
+        $this->assertSame('banned', $stored['status'] ?? null, 'The delete must rewrite the document as the concurrent write left it');
     }
 
     public function testABatchCannotCollideWithItself(): void
@@ -321,6 +655,58 @@ final class RedisUniqueIndexTest extends TestCase
         return $database;
     }
 
+    private function playersDatabase(): Database
+    {
+        $database = $this->database();
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::PLAYERS,
+            attributes: [
+                Attribute::integer(key: 'score'),
+                Attribute::string(key: 'status', size: 16),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any()),
+                Permission::update(Role::any()),
+            ],
+            documentSecurity: false,
+        ));
+        $database->createDocument(self::PLAYERS, new Document(['$id' => self::PLAYER, 'score' => 1, 'status' => 'active']));
+
+        return $database;
+    }
+
+    private function ban(string $key): void
+    {
+        $key = $this->keyOf(self::PLAYER);
+        $stored = \json_decode($this->strings[$key], true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($stored);
+        $stored['status'] = 'banned';
+        $this->strings[$key] = \json_encode($stored, JSON_THROW_ON_ERROR);
+    }
+
+    private function delete(string $key): void
+    {
+        $this->forget($this->keyOf(self::PLAYER));
+        foreach ($this->keys('*:idx:'.self::PLAYERS) as $index) {
+            unset($this->sets[$index][self::PLAYER]);
+        }
+    }
+
+    private function keyOf(string $id): string
+    {
+        $keys = $this->keys('*:doc:'.self::PLAYERS.':'.$id);
+        $this->assertCount(1, $keys);
+
+        return $keys[0];
+    }
+
+    private function stringsOf(string $id): string
+    {
+        return $this->strings[$this->keyOf($id)];
+    }
+
     private function createUsers(Database $database): void
     {
         $database->createCollection(Collection::create(
@@ -489,16 +875,74 @@ final class RedisUniqueIndexTest extends TestCase
 
             return true;
         });
-        $client->method('get')->willReturnCallback(fn (string $key): mixed => $this->reply($client, $this->strings[$key] ?? false));
+        $client->method('get')->willReturnCallback(function (string $key) use ($client): mixed {
+            $beforeGet = $this->beforeGet;
+            if ($beforeGet !== null && \str_ends_with($key, ':'.self::PLAYERS.':'.self::PLAYER)) {
+                $this->beforeGet = null;
+                $beforeGet($key);
+            }
+
+            return $this->reply($client, $this->strings[$key] ?? false);
+        });
         $client->method('mGet')->willReturnCallback(fn (mixed $keys): mixed => $this->reply($client, \array_map(
             fn (mixed $key): string|false => $this->strings[$this->text($key)] ?? false,
             \is_array($keys) ? \array_values($keys) : [],
         )));
-        $client->method('set')->willReturnCallback(function (string $key, mixed $value) use ($client): mixed {
+        $client->method('set')->willReturnCallback(function (string $key, mixed $value, mixed $options = null) use ($client): mixed {
+            $beforeSet = $this->beforeSet;
+            $this->beforeSet = null;
+            if ($beforeSet !== null) {
+                $beforeSet($key);
+            }
+            if (\is_array($options) && \in_array('nx', $options, true) && isset($this->strings[$key])) {
+                return $this->reply($client, false);
+            }
             $this->forget($key);
             $this->strings[$key] = $this->text($value);
 
             return $this->reply($client, true);
+        });
+        $client->method('eval')->willReturnCallback(function (string $script, array $arguments = [], int $keyCount = 0) use ($client): mixed {
+            $keys = \array_map($this->text(...), \array_slice($arguments, 0, $keyCount));
+            $values = \array_map($this->text(...), \array_slice($arguments, $keyCount));
+            $beforeSet = $this->beforeSet;
+            $this->beforeSet = null;
+            if ($beforeSet !== null && $keys !== []) {
+                $beforeSet($keys[0]);
+            }
+            foreach ($keys as $index => $key) {
+                if (($this->strings[$key] ?? '') !== $values[$index * 2]) {
+                    return $this->reply($client, $index + 1);
+                }
+            }
+            foreach ($keys as $index => $key) {
+                $replacement = $values[$index * 2 + 1];
+                if ($replacement === '') {
+                    continue;
+                }
+                if ($index + 1 === $this->failingWrite) {
+                    $this->failingWrite = null;
+                    for ($written = $index - 1; $written >= 0; $written--) {
+                        if ($values[$written * 2 + 1] === '') {
+                            continue;
+                        }
+                        $this->forget($keys[$written]);
+                        if ($values[$written * 2] !== '') {
+                            $this->strings[$keys[$written]] = $values[$written * 2];
+                        }
+                    }
+                    throw new \RedisException('OOM command not allowed when used memory > \'maxmemory\'.');
+                }
+                $this->forget($key);
+                $this->strings[$key] = $replacement;
+            }
+            foreach ($keys as $index => $key) {
+                if ($values[$index * 2 + 1] === '') {
+                    $this->forget($key);
+                }
+            }
+
+            return $this->reply($client, 0);
         });
         $client->method('incr')->willReturnCallback(function (string $key, int $by = 1) use ($client): mixed {
             $value = (int) ($this->strings[$key] ?? 0) + $by;

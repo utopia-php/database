@@ -3370,6 +3370,7 @@ trait Documents
         $last = $cursor;
         $found = 0;
         $modified = 0;
+        $enclosed = $this->adapter->inTransaction();
 
         while (true) {
             if ($limit && $limit < $batchSize && $limit > 0) {
@@ -3404,7 +3405,7 @@ trait Documents
             try {
                 $deleted = $this->withMutation(Event::DocumentsDelete, $cacheTarget, fn (): array => $this->deleteBatch($collection, $batch, $parsed));
             } catch (ContentionException $error) {
-                if ($modified > 0 && ! $this->adapter->inTransaction()) {
+                if ($modified > 0 && ! $enclosed) {
                     $this->announceBatchDeleted($collection, $modified);
                 }
 

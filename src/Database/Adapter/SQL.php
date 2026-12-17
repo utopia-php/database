@@ -1369,7 +1369,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, \array_values($permissionIds), $context));
         } catch (Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+            throw $this->processWriteException($e);
         }
 
         return $deleted;
@@ -1544,11 +1544,28 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, [$id], $context));
-        } catch (\Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+        } catch (Throwable $e) {
+            throw $this->processWriteException($e);
         }
 
         return $deleted > 0;
+    }
+
+    /**
+     * The failure of a document write as this library's exception: a driver error mapped by processException(),
+     * so that a lock conflict stays a retryable `Exception\Contention`, and an exception of this library unchanged.
+     */
+    protected function processWriteException(Throwable $e): DatabaseException
+    {
+        if ($e instanceof PDOException) {
+            $e = $this->processException($e);
+        }
+
+        if ($e instanceof DatabaseException) {
+            return $e;
+        }
+
+        return new DatabaseException($e->getMessage(), $e->getCode(), $e);
     }
 
     /**

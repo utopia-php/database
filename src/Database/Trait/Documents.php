@@ -2151,6 +2151,9 @@ trait Documents
             return 0;
         }
 
+        // The caller keeps the update as given: Mirror replays it on its destination
+        $updates = clone $updates;
+
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
         foreach ($this->roundOperators($collection, $updates) as $key) {

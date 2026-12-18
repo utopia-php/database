@@ -162,6 +162,22 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame([['public', self::DELETED]], $this->titlesWritten());
     }
 
+    public function testABulkUpdateReachesTheDestinationWithTheSourcesUpdatedAt(): void
+    {
+        // The source stamps the update before it writes; the pause makes a stamp taken at replication differ
+        $this->mirror->updateDocuments(self::NOTES, new Document(['title' => 'bulk']), onNext: static function (): void {
+            \usleep(5000);
+        });
+
+        $source = $this->mirror->getSource()->getDocument(self::NOTES, 'public');
+        $replica = $this->destination->getDocument(self::NOTES, 'public');
+
+        $this->assertSame([], $this->errors);
+        $this->assertSame('bulk', $replica->getAttribute('title'));
+        $this->assertNotNull($source->getUpdatedAt());
+        $this->assertSame($source->getUpdatedAt(), $replica->getUpdatedAt());
+    }
+
     public function testReplicationRunsUnderTheCallersStateAfterTheCallerLeftItsScope(): void
     {
         $this->inCoroutine(function (): void {

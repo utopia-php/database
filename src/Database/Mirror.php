@@ -1282,12 +1282,20 @@ class Mirror extends Database
         ?callable $onNext = null,
     ): int {
         $onNext = $this->decorating(Event::DocumentsUpdate, $collection, $onNext);
+
+        // The source stamps every document of the call with one $updatedAt, which the destination is given to keep
+        $updatedAt = null;
         $modified = $this->source->updateDocuments(
             $collection,
             $updates,
             $queries,
             $batchSize,
-            $onNext,
+            function (Document $document, ?Document $previous = null) use ($onNext, &$updatedAt): void {
+                $updatedAt ??= $document->getUpdatedAt();
+                if ($onNext !== null) {
+                    $onNext($document, $previous);
+                }
+            },
         );
 
         $destination = $this->destination;
@@ -1304,6 +1312,9 @@ class Mirror extends Database
         }
 
         $clone = clone $updates;
+        if ($updatedAt !== null) {
+            $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
+        }
 
         $this->replicate('updateDocuments', function () use ($destination, $collection, $clone, $queries, $batchSize): void {
             foreach ($this->writeFilters as $filter) {

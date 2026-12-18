@@ -4490,10 +4490,7 @@ trait Documents
 
         // An encrypted value decodes only with the $id of its document, which a group or a distinct row does not
         // carry: the read adds one of each row's ids. A distinct read becomes a read grouped by its selections.
-        $selected = [];
-        foreach ($selects as $select) {
-            \array_push($selected, ...$select->getValues());
-        }
+        $selected = self::selectedAttributes($selects);
         if ($isAggregation) {
             $rowIds = self::encryptedRowIds($collection, $parsed->groupBy, $joinedByAlias);
         } elseif ($distinct) {
@@ -4914,11 +4911,7 @@ trait Documents
         }
 
         if ($grouped) {
-            $selected = [];
-            foreach ($parsed->selections as $select) {
-                \array_push($selected, ...$select->getValues());
-            }
-            $queries[] = Query::groupBy(\array_values(\array_unique($selected)));
+            $queries[] = Query::groupBy(self::selectedAttributes($parsed->selections));
         }
 
         foreach ($rowIds as $alias => $column) {
@@ -6229,6 +6222,26 @@ trait Documents
         }
 
         return $collections;
+    }
+
+    /**
+     * The attributes the selects name, each once.
+     *
+     * @param  array<Query>  $selects
+     * @return list<string>
+     */
+    private static function selectedAttributes(array $selects): array
+    {
+        $selected = [];
+        foreach ($selects as $select) {
+            foreach ($select->getValues() as $value) {
+                if (\is_string($value)) {
+                    $selected[$value] = true;
+                }
+            }
+        }
+
+        return \array_map(\strval(...), \array_keys($selected));
     }
 
     /**

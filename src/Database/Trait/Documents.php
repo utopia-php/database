@@ -2353,18 +2353,18 @@ trait Documents
 
                 $this->captureBatchPreimages($collection, $found);
 
-                $this->adapter->updateDocuments(
-                    $collection,
-                    $adapterUpdates,
-                    $batch,
-                    \array_filter($keepsPermissions),
-                );
+                if ($encryptedKeys === [] || $this->adapter->inTransaction()) {
+                    // The shared update is written to the whole batch at once, so its operators and unique checks see
+                    // every document it changes; then each document gets its own ciphertext, which no other document
+                    // shares, in a write that leaves its permissions alone. A failure rolls both back.
+                    $this->adapter->updateDocuments(
+                        $collection,
+                        $adapterUpdates,
+                        $batch,
+                        \array_filter($keepsPermissions),
+                    );
 
-                // The shared update is written to the whole batch at once, so its operators and unique checks see
-                // every document it changes; then each document gets its own ciphertext, which no other document
-                // shares, in a write that leaves its permissions alone
-                if ($encryptedKeys !== []) {
-                    foreach ($batch as $document) {
+                    foreach ($encryptedKeys === [] ? [] : $batch as $document) {
                         $ciphertexts = new Document(\array_intersect_key($document->getArrayCopy(), $encryptedKeys));
                         if ($adapterUpdates->offsetExists(Document::TENANT)) {
                             $ciphertexts->setAttribute(Document::TENANT, $adapterUpdates->getAttribute(Document::TENANT));
@@ -2375,6 +2375,25 @@ trait Documents
                             $ciphertexts,
                             [$document],
                             [$document->getId() => true],
+                        );
+                    }
+                } else {
+                    // With no transaction to roll back, as on a standalone MongoDB server, each document is written
+                    // whole, the shared update and its ciphertext together, so a failure leaves none half written
+                    foreach ($batch as $document) {
+                        $documentUpdates = new Document();
+                        foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
+                            $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
+                        }
+                        foreach (\array_keys($encryptedKeys) as $key) {
+                            $documentUpdates->setAttribute($key, $document->getAttribute($key));
+                        }
+
+                        $this->adapter->updateDocuments(
+                            $collection,
+                            $documentUpdates,
+                            [$document],
+                            \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
                         );
                     }
                 }

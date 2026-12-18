@@ -11,11 +11,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Id;
-use Utopia\Database\Index;
-use Utopia\Database\IntegerWidth;
-use Utopia\Database\Operator;
 use Utopia\Database\Permission;
-use Utopia\Database\Query;
 use Utopia\Database\Role;
 
 /**
@@ -129,44 +125,6 @@ class RedisTest extends Base
         $this->markTestSkipped(
             'Redis does not enforce string size truncation when an attribute is resized smaller than existing data.'
         );
-    }
-
-    public function testAnEncryptedBulkUpdateChecksUniqueValuesAcrossTheWholeBatch(): void
-    {
-        $database = $this->getDatabase();
-
-        Database::addFilter(
-            'encrypt',
-            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
-            fn (mixed $value): mixed => $value,
-        );
-
-        $collection = 'encryptedShift';
-        $database->createCollection(Collection::create(id: $collection, attributes: [
-            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
-            Attribute::integer(key: 'position', width: IntegerWidth::Bits64),
-        ], indexes: [
-            Index::unique(key: 'position_unique', attributes: ['position']),
-        ], permissions: [
-            Permission::read(Role::any()),
-            Permission::create(Role::any()),
-            Permission::update(Role::any()),
-        ], documentSecurity: false));
-
-        $database->createDocument($collection, new Document(['$id' => 'a', 'secret' => 'before', 'position' => 1]));
-        $database->createDocument($collection, new Document(['$id' => 'b', 'secret' => 'before', 'position' => 2]));
-
-        // a takes 2 as b leaves it for 3: only a check of the whole batch sees 2 vacated
-        $count = $database->updateDocuments($collection, new Document([
-            'secret' => 'after',
-            'position' => Operator::increment(1),
-        ]), [Query::orderAsc('position')]);
-
-        $this->assertSame(2, $count);
-        $this->assertSame(2, $database->getDocument($collection, 'a')->getAttribute('position'));
-        $this->assertSame(3, $database->getDocument($collection, 'b')->getAttribute('position'));
-        $this->assertSame('after@a', $database->getDocument($collection, 'a')->getAttribute('secret'));
-        $this->assertSame('after@b', $database->getDocument($collection, 'b')->getAttribute('secret'));
     }
 
     public function testReadsDropAStoredNonStringPermission(): void

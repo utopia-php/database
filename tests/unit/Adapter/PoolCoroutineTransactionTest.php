@@ -7,7 +7,15 @@ use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Swoole\Runtime;
+use Utopia\Cache\Adapter\None;
+use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Pool;
+use Utopia\Database\Attribute;
+use Utopia\Database\Collection;
+use Utopia\Database\Database;
+use Utopia\Database\Document;
+use Utopia\Database\Permission;
+use Utopia\Database\Role;
 use Utopia\Database\Validator\Authorization;
 use Utopia\Pools\Adapter\Stack;
 use Utopia\Pools\Pool as UtopiaPool;
@@ -210,6 +218,45 @@ final class PoolCoroutineTransactionTest extends TestCase
         $this->assertSame(['inTransaction' => true, 'ping' => true], $seen);
         $this->assertCount(1, $connections);
         $this->assertCount(1, $connections[0]->pings);
+    }
+
+    public function testAFilterReadingThroughAnotherHandleWhileAnUpdateDecodesRunsOnTheTransactionsConnection(): void
+    {
+        /** @var list<PingRecordingMemory> $connections */
+        $connections = [];
+        $pool = $this->pool($connections, 1);
+        $other = new Pool($pool->getPool());
+        $other->setAuthorization(new Authorization());
+        $cache = new Cache(new None());
+        $first = (new Database($pool, $cache))->setAuthorization(new Authorization())->setNamespace('pin');
+        $second = (new Database($other, $cache))->setAuthorization($first->getAuthorization())->setNamespace('pin');
+        $read = [];
+
+        Database::addFilter(
+            'pinnedLookup',
+            fn (mixed $value): mixed => $value,
+            function (mixed $value) use ($second, &$read): mixed {
+                // As a decode filter that reads a key through a handle of its own
+                $read[] = $second->getDocument('lookups', 'key')->getAttribute('value');
+
+                return $value;
+            },
+        );
+
+        $this->inCoroutine(function () use ($first): void {
+            $first->getAuthorization()->disable();
+            $first->create();
+            $first->createCollection(Collection::create(id: 'lookups', attributes: [Attribute::string(key: 'value', size: 64)], permissions: [Permission::read(Role::any())]));
+            $first->createCollection(Collection::create(id: 'rows', attributes: [Attribute::string(key: 'secret', size: 64, filters: ['pinnedLookup'])], permissions: [Permission::read(Role::any()), Permission::update(Role::any()), Permission::create(Role::any())]));
+            $first->createDocument('lookups', new Document(['$id' => 'key', 'value' => 'found', '$permissions' => [Permission::read(Role::any())]]));
+            $first->createDocument('rows', new Document(['$id' => 'row', 'secret' => 'old', '$permissions' => [Permission::read(Role::any()), Permission::update(Role::any())]]));
+
+            // The update reads the old row inside its transaction, on the pool's only connection
+            $first->updateDocument('rows', 'row', new Document(['secret' => 'new']));
+        });
+
+        $this->assertContains('found', $read);
+        $this->assertCount(1, $connections);
     }
 
     public function testAnotherHandleInASiblingCoroutineRunsOutsideTheTransaction(): void

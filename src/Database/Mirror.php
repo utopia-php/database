@@ -1315,6 +1315,10 @@ class Mirror extends Database
         if ($updatedAt !== null) {
             $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
         }
+        // The destination keeps dates, so it is not given a creation date the source did not keep
+        if (! $this->source->isPreservingDates()) {
+            $clone->removeAttribute(Document::CREATED_AT);
+        }
 
         $this->replicate('updateDocuments', function () use ($destination, $collection, $clone, $queries, $batchSize): void {
             foreach ($this->writeFilters as $filter) {

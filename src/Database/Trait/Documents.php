@@ -6296,9 +6296,10 @@ trait Documents
 
     /**
      * The `alias.$id` of each join whose attributes a select names without it or `alias.*`, when an
-     * outer join can leave a joined row unmatched: the joined `$id` is what tells an unmatched row
-     * from a matched one when the row is decoded, so it is selected for that and left out of the
-     * result.
+     * outer join can leave a joined row unmatched, or when the select names an encrypted attribute of
+     * the join: the joined `$id` is what tells an unmatched row from a matched one when the row is
+     * decoded, and what an encrypted value decodes with, so it is selected for that and left out of
+     * the result.
      *
      * @param  array<Query>  $selects
      * @param  array<Query>  $joins
@@ -6317,9 +6318,6 @@ trait Documents
                 $outer = true;
                 break;
             }
-        }
-        if (! $outer) {
-            return [];
         }
 
         $selectedAliases = [];
@@ -6340,7 +6338,11 @@ trait Documents
 
         $ids = [];
         foreach ($selectedAliases as $alias => $attributes) {
-            if (isset($joinedCollections[$alias]) && ! isset($attributes[Document::ID]) && ! isset($attributes['*'])) {
+            if (! isset($joinedCollections[$alias]) || isset($attributes[Document::ID]) || isset($attributes['*'])) {
+                continue;
+            }
+
+            if ($outer || self::encryptedRowIds($joinedCollections[$alias], \array_keys($attributes), []) !== []) {
                 $ids[] = $alias.'.'.Document::ID;
             }
         }

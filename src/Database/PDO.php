@@ -110,10 +110,14 @@ class PDO
     {
         $this->guard($query);
 
+        // Read the transaction state before the call: once the connection is lost, pdo_pgsql
+        // reports inTransaction() as true (PQTRANS_UNKNOWN), which would block every retry.
+        $inTransaction = $this->pdo->inTransaction();
+
         try {
             $statement = $this->pdo->prepare($query, $options);
         } catch (Throwable $e) {
-            if (!Connection::hasError($e) || $this->pdo->inTransaction()) {
+            if (!Connection::hasError($e) || $inTransaction) {
                 throw $e;
             }
 
@@ -145,14 +149,16 @@ class PDO
             $this->guard(\is_string($statement) ? $statement : $method);
         }
 
+        // Read the transaction state before the call: once the connection is lost, pdo_pgsql
+        // reports inTransaction() as true (PQTRANS_UNKNOWN), which would block every retry.
+        $inTransaction = $this->pdo->inTransaction();
+
         try {
             return $this->pdo->{$method}(...$args);
         } catch (Throwable $e) {
             if (Connection::hasError($e)) {
                 Console::warning('[Database] '.$e->getMessage());
                 Console::warning('[Database] Lost connection detected. Reconnecting...');
-
-                $inTransaction = $this->pdo->inTransaction();
 
                 $this->reconnect();
 

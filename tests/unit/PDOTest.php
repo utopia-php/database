@@ -163,6 +163,77 @@ class PDOTest extends TestCase
         $this->assertSame($statement, $pdoWrapper->prepareNative('SELECT 1'));
     }
 
+    /**
+     * pdo_pgsql reports inTransaction() as true once the connection is gone (PQTRANS_UNKNOWN),
+     * so the transaction state must be read before the call, not after it failed.
+     */
+    public function testLostIdleConnectionIsRetriedWhenTheDeadHandleReportsATransaction(): void
+    {
+        $pdoWrapper = $this->getMockBuilder(PDOTestConnection::class)
+            ->setConstructorArgs(['sqlite::memory:', null, null, []])
+            ->onlyMethods(['reconnect'])
+            ->getMock();
+
+        $lost = false;
+        $dead = $this->getMockBuilder(\PDO::class)->disableOriginalConstructor()->getMock();
+        $dead->method('inTransaction')->willReturnCallback(function () use (&$lost): bool {
+            return $lost;
+        });
+        $dead->expects($this->once())
+            ->method('exec')
+            ->willReturnCallback(function () use (&$lost): int {
+                $lost = true;
+                throw new \PDOException('SSL error: unexpected eof while reading');
+            });
+
+        $fresh = $this->getMockBuilder(\PDO::class)->disableOriginalConstructor()->getMock();
+        $fresh->expects($this->once())->method('exec')->with("SET statement_timeout = '1000ms'")->willReturn(0);
+
+        $pdoWrapper->useConnection($dead);
+        $pdoWrapper->expects($this->once())
+            ->method('reconnect')
+            ->willReturnCallback(function () use ($pdoWrapper, $fresh): void {
+                $pdoWrapper->useConnection($fresh);
+            });
+
+        $this->assertSame(0, $pdoWrapper->exec("SET statement_timeout = '1000ms'"));
+    }
+
+    public function testPrepareNativeRetriesWhenTheDeadHandleReportsATransaction(): void
+    {
+        $pdoWrapper = $this->getMockBuilder(PDOTestConnection::class)
+            ->setConstructorArgs(['sqlite::memory:', null, null, []])
+            ->onlyMethods(['reconnect'])
+            ->getMock();
+
+        $lost = false;
+        $statement = self::createStub(\PDOStatement::class);
+        $pdoMock = $this->getMockBuilder(\PDO::class)->disableOriginalConstructor()->getMock();
+        $pdoMock->method('inTransaction')->willReturnCallback(function () use (&$lost): bool {
+            return $lost;
+        });
+        $calls = 0;
+        $pdoMock->expects($this->exactly(2))
+            ->method('prepare')
+            ->willReturnCallback(function () use (&$calls, &$lost, $statement): \PDOStatement {
+                if (++$calls === 1) {
+                    $lost = true;
+                    throw new \PDOException('server closed the connection unexpectedly');
+                }
+
+                return $statement;
+            });
+
+        $pdoWrapper->useConnection($pdoMock);
+        $pdoWrapper->expects($this->once())
+            ->method('reconnect')
+            ->willReturnCallback(function () use (&$lost): void {
+                $lost = false;
+            });
+
+        $this->assertSame($statement, $pdoWrapper->prepareNative('SELECT 1'));
+    }
+
     public function testPrepareNativeThrowsWhenNativePrepareReturnsFalse(): void
     {
         $pdoWrapper = new PDOTestConnection('sqlite::memory:', null, null);

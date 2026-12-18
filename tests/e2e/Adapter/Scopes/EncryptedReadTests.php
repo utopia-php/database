@@ -14,7 +14,6 @@ use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
 
-
 /**
  * Reads of attributes with the `encrypt` filter, under a filter that binds each value to the document it is stored
  * in, as authenticated data does: its decode fails without the `$id` the value was written under.

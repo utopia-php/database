@@ -178,6 +178,19 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame($source->getUpdatedAt(), $replica->getUpdatedAt());
     }
 
+    public function testABulkUpdateReachesTheDestinationWithoutACreationDateTheSourceIgnored(): void
+    {
+        $this->mirror->updateDocuments(self::NOTES, new Document(['title' => 'dated', '$createdAt' => '2000-01-01T00:00:00.000+00:00']));
+
+        $source = $this->mirror->getSource()->getDocument(self::NOTES, 'public');
+        $replica = $this->destination->getDocument(self::NOTES, 'public');
+
+        $this->assertSame([], $this->errors);
+        $this->assertSame('dated', $replica->getAttribute('title'));
+        $this->assertNotSame('2000-01-01T00:00:00.000+00:00', $source->getCreatedAt());
+        $this->assertSame($source->getCreatedAt(), $replica->getCreatedAt());
+    }
+
     public function testReplicationRunsUnderTheCallersStateAfterTheCallerLeftItsScope(): void
     {
         $this->inCoroutine(function (): void {

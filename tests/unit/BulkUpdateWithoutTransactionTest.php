@@ -4,7 +4,7 @@ namespace Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
-use Utopia\Cache\Adapter\None;
+use Utopia\Cache\Adapter\Memory as MemoryCache;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Memory;
 use Utopia\Database\Attribute;
@@ -63,7 +63,7 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
             }
         };
 
-        $database = new Database($adapter, new Cache(new None()));
+        $database = new Database($adapter, new Cache(new MemoryCache()));
         $database
             ->setDatabase('standalone')
             ->setNamespace('standalone_'.\uniqid())
@@ -89,6 +89,11 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
             $database->createDocument('secrets', new Document(['$id' => $id, 'secret' => 'before', 'name' => 'before']));
         }
 
+        // Cached before the update, so a read after it is stale unless the update retires it
+        foreach (['a', 'b'] as $id) {
+            $database->getDocument('secrets', $id);
+        }
+
         try {
             $database->updateDocuments('secrets', new Document(['secret' => 'after', 'name' => 'after']));
             $this->fail('The write of b was meant to fail');
@@ -96,11 +101,13 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
             $this->assertSame('write failed', $e->getMessage());
         }
 
-        // Each document holds the update whole or not at all
+        // Each document holds the update whole or not at all, and a read returns what is stored
         foreach (['a', 'b'] as $id) {
-            $stored = $database->getDocument('secrets', $id);
+            $stored = $database->getAuthorization()->skip(fn (): Document => $database->silent(fn (): Document => $database->getAdapter()->getDocument($database->getCollection('secrets'), $id)));
             $written = $stored->getAttribute('name') === 'after';
             $this->assertSame($written ? 'after@'.$id : 'before@'.$id, $stored->getAttribute('secret'), 'Document '.$id.' is half written');
+            $this->assertSame($stored->getAttribute('name'), $database->getDocument('secrets', $id)->getAttribute('name'), 'Document '.$id.' is read from a stale cache');
         }
+        $this->assertSame('after', $database->getDocument('secrets', 'a')->getAttribute('name'));
     }
 }

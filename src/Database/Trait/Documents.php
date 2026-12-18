@@ -2353,48 +2353,46 @@ trait Documents
 
                 $this->captureBatchPreimages($collection, $found);
 
-                if ($encryptedKeys === [] || $this->adapter->inTransaction()) {
-                    // The shared update is written to the whole batch at once, so its operators and unique checks see
-                    // every document it changes; then each document gets its own ciphertext, which no other document
-                    // shares, in a write that leaves its permissions alone. A failure rolls both back.
+                if ($encryptedKeys === []) {
                     $this->adapter->updateDocuments(
                         $collection,
                         $adapterUpdates,
                         $batch,
                         \array_filter($keepsPermissions),
                     );
-
-                    foreach ($encryptedKeys === [] ? [] : $batch as $document) {
-                        $ciphertexts = new Document(\array_intersect_key($document->getArrayCopy(), $encryptedKeys));
-                        if ($adapterUpdates->offsetExists(Document::TENANT)) {
-                            $ciphertexts->setAttribute(Document::TENANT, $adapterUpdates->getAttribute(Document::TENANT));
-                        }
-
-                        $this->adapter->updateDocuments(
-                            $collection,
-                            $ciphertexts,
-                            [$document],
-                            [$document->getId() => true],
-                        );
-                    }
                 } else {
-                    // With no transaction to roll back, as on a standalone MongoDB server, each document is written
-                    // whole, the shared update and its ciphertext together, so a failure leaves none half written
-                    foreach ($batch as $document) {
-                        $documentUpdates = new Document();
-                        foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
-                            $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
-                        }
-                        foreach (\array_keys($encryptedKeys) as $key) {
-                            $documentUpdates->setAttribute($key, $document->getAttribute($key));
-                        }
+                    // Each document is written whole, the shared update and its own ciphertext in one write, so no
+                    // document is ever stored with one and not the other
+                    $written = [];
+                    try {
+                        foreach ($batch as $document) {
+                            $documentUpdates = new Document();
+                            foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
+                                $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
+                            }
+                            foreach (\array_keys($encryptedKeys) as $key) {
+                                $documentUpdates->setAttribute($key, $document->getAttribute($key));
+                            }
 
-                        $this->adapter->updateDocuments(
-                            $collection,
-                            $documentUpdates,
-                            [$document],
-                            \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
-                        );
+                            $this->adapter->updateDocuments(
+                                $collection,
+                                $documentUpdates,
+                                [$document],
+                                \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
+                            );
+                            $written[] = $document;
+                        }
+                    } catch (Throwable $error) {
+                        // Without a transaction the documents written so far stay written: their cache is retired
+                        foreach ($written as $document) {
+                            $this->withDocumentTenant(
+                                $document,
+                                fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
+                            );
+                        }
+                        $this->queueDocumentPurges($collection->getId(), $written);
+
+                        throw $error;
                     }
                 }
 

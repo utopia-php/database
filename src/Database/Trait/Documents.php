@@ -2151,6 +2151,9 @@ trait Documents
             return 0;
         }
 
+        // The caller keeps the update as given: Mirror replays it on its destination
+        $updates = clone $updates;
+
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
         foreach ($this->roundOperators($collection, $updates) as $key) {
@@ -2206,13 +2209,28 @@ trait Documents
         $updatedAt = $updates->getUpdatedAt();
         $updates[Document::UPDATED_AT] = ($updatedAt === null || ! $this->datePreservation()->get()) ? DateTime::now() : $updatedAt;
 
+        // Encrypted attributes in this update: each document gets its own ciphertext, bound to it, so they are left
+        // out of the shared encoding and written per document. A null is never encrypted, so it stays shared.
+        $encryptedKeys = [];
+        foreach ($collection->attributes() as $attribute) {
+            $value = $updates->getAttribute($attribute->key);
+
+            if (\in_array('encrypt', $attribute->filters, true) && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
+                $encryptedKeys[$attribute->key] = true;
+            }
+        }
+
         $decodedUpdates = clone $updates;
+        foreach (\array_keys($encryptedKeys) as $key) {
+            $updates->removeAttribute($key);
+        }
         $updates = $this->encode(
             $collection,
             $updates,
             applyDefaults: false
         );
 
+        $validator = null;
         if ($this->validation()->get()) {
             $validator = new PartialStructure(
                 collection: $collection,
@@ -2236,7 +2254,7 @@ trait Documents
         $selections = $this->validateSelections($collection, $parsed->selections);
         $decodedKeys = $selections === []
             ? []
-            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData))]));
+            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData)), ...\array_keys($encryptedKeys)]));
         $adapterUpdates = $this->castBefore($collection, new Document($adapterData));
 
         $originalLimit = $limit;
@@ -2275,7 +2293,7 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, &$batch, $found, $currentPermissions) {
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $encryptedKeys, $validator, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;
@@ -2321,17 +2339,62 @@ trait Documents
                     $document = $new;
 
                     $encoded = $this->encode($collection, $document);
+
+                    if ($validator !== null && $encryptedKeys !== []) {
+                        $ciphertexts = new Document(\array_intersect_key($encoded->getArrayCopy(), $encryptedKeys));
+
+                        if (! $validator->isValid($ciphertexts)) {
+                            throw new StructureException($validator->getDescription());
+                        }
+                    }
+
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
 
                 $this->captureBatchPreimages($collection, $found);
 
-                $this->adapter->updateDocuments(
-                    $collection,
-                    $adapterUpdates,
-                    $batch,
-                    \array_filter($keepsPermissions),
-                );
+                if ($encryptedKeys === []) {
+                    $this->adapter->updateDocuments(
+                        $collection,
+                        $adapterUpdates,
+                        $batch,
+                        \array_filter($keepsPermissions),
+                    );
+                } else {
+                    // Each document is written whole, the shared update and its own ciphertext in one write, so no
+                    // document is ever stored with one and not the other
+                    $written = [];
+                    try {
+                        foreach ($batch as $document) {
+                            $documentUpdates = new Document();
+                            foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
+                                $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
+                            }
+                            foreach (\array_keys($encryptedKeys) as $key) {
+                                $documentUpdates->setAttribute($key, $document->getAttribute($key));
+                            }
+
+                            $this->adapter->updateDocuments(
+                                $collection,
+                                $documentUpdates,
+                                [$document],
+                                \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
+                            );
+                            $written[] = $document;
+                        }
+                    } catch (Throwable $error) {
+                        // Without a transaction the documents written so far stay written: their cache is retired
+                        foreach ($written as $document) {
+                            $this->withDocumentTenant(
+                                $document,
+                                fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
+                            );
+                        }
+                        $this->queueDocumentPurges($collection->getId(), $written);
+
+                        throw $error;
+                    }
+                }
 
                 foreach ($batch as $document) {
                     $this->withDocumentTenant(

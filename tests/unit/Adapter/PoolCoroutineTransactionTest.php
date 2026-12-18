@@ -190,6 +190,93 @@ final class PoolCoroutineTransactionTest extends TestCase
         );
     }
 
+    public function testAnotherHandleOfThePoolRunsOnTheTransactionsConnection(): void
+    {
+        /** @var list<PingRecordingMemory> $connections */
+        $connections = [];
+        $pool = $this->pool($connections, 1);
+        $other = new Pool($pool->getPool());
+        $other->setAuthorization(new Authorization());
+        $seen = [];
+
+        $this->inCoroutine(function () use ($pool, $other, &$seen): void {
+            $pool->withTransaction(function () use ($other, &$seen): void {
+                // One connection, held by the transaction: a second checkout would time out
+                $seen['inTransaction'] = $other->inTransaction();
+                $seen['ping'] = $other->ping();
+            });
+        });
+
+        $this->assertSame(['inTransaction' => true, 'ping' => true], $seen);
+        $this->assertCount(1, $connections);
+        $this->assertCount(1, $connections[0]->pings);
+    }
+
+    public function testAnotherHandleInASiblingCoroutineRunsOutsideTheTransaction(): void
+    {
+        /** @var list<PingRecordingMemory> $connections */
+        $connections = [];
+        $pool = $this->pool($connections, 2);
+        $other = new Pool($pool->getPool());
+        $other->setAuthorization(new Authorization());
+        $seen = [];
+
+        $this->inCoroutine(function () use ($pool, $other, &$connections, &$seen): void {
+            $entered = new Channel(1);
+            $released = new Channel(1);
+            Coroutine::create(function () use ($pool, $entered, $released): void {
+                $pool->withTransaction(function () use ($pool, $entered, $released): void {
+                    $pool->ping();
+                    $entered->push(true);
+                    $released->pop();
+                });
+            });
+
+            $entered->pop();
+            $done = new Channel(1);
+            $sibling = null;
+            Coroutine::create(function () use ($other, &$seen, &$sibling, $done): void {
+                $sibling = Coroutine::getCid();
+                $seen['inTransaction'] = $other->inTransaction();
+                $other->ping();
+                $done->push(true);
+            });
+            $done->pop();
+            $released->push(true);
+
+            $seen['onPinned'] = \in_array($sibling, \array_column($connections[0]->pings, 'coroutine'), true);
+        });
+
+        $this->assertSame(['inTransaction' => false, 'onPinned' => false], $seen);
+    }
+
+    public function testAnotherHandleIsUnpinnedOnceTheTransactionCommitsOrRollsBack(): void
+    {
+        /** @var list<PingRecordingMemory> $connections */
+        $connections = [];
+        $pool = $this->pool($connections, 1);
+        $other = new Pool($pool->getPool());
+        $other->setAuthorization(new Authorization());
+        $seen = [];
+
+        $this->inCoroutine(function () use ($pool, $other, &$seen): void {
+            $pool->withTransaction(fn (): bool => $other->ping());
+            $seen['afterCommit'] = $other->inTransaction();
+
+            try {
+                $pool->withTransaction(function () use ($other): void {
+                    $other->ping();
+                    throw new \RuntimeException('rolled back');
+                });
+            } catch (\RuntimeException) {
+            }
+            $seen['afterRollback'] = $other->inTransaction();
+            $seen['ping'] = $other->ping();
+        });
+
+        $this->assertSame(['afterCommit' => false, 'afterRollback' => false, 'ping' => true], $seen);
+    }
+
     /**
      * @param  list<PingRecordingMemory>  $connections
      */

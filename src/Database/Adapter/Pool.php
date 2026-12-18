@@ -45,10 +45,13 @@ class Pool extends Adapter implements Feature\Timeouts
     protected UtopiaPool $pool;
 
     /**
-     * @var Value<Adapter|null>|null The connection a coroutine's open transaction runs on, which that coroutine and
-     *                               the coroutines it starts use for every call until the transaction ends
+     * The connection each pool's open transaction runs on, by pool: the coroutine that opened it and the coroutines
+     * it starts use it for every call through any handle of that pool until the transaction ends, so a second handle
+     * of the pool never waits for another connection while the first holds one.
+     *
+     * @var \WeakMap<UtopiaPool<covariant Adapter>, Value<Adapter|null>>|null
      */
-    private ?Value $pinned = null;
+    private static ?\WeakMap $pins = null;
 
     /**
      * The schemaless mode this handle puts every borrowed adapter in, or null to leave each in its own.
@@ -393,7 +396,7 @@ class Pool extends Adapter implements Feature\Timeouts
      */
     protected function pin(): ?Adapter
     {
-        return $this->pinned?->get();
+        return self::$pins !== null && isset(self::$pins[$this->pool]) ? self::$pins[$this->pool]->get() : null;
     }
 
     /**
@@ -427,13 +430,14 @@ class Pool extends Adapter implements Feature\Timeouts
      */
     private function pinned(): Value
     {
-        if ($this->pinned === null) {
+        self::$pins ??= new \WeakMap();
+        if (! isset(self::$pins[$this->pool])) {
             /** @var Value<Adapter|null> $pinned */
             $pinned = new Value(null);
-            $this->pinned = $pinned;
+            self::$pins[$this->pool] = $pinned;
         }
 
-        return $this->pinned;
+        return self::$pins[$this->pool];
     }
 
     /**

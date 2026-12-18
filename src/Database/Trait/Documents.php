@@ -2151,6 +2151,9 @@ trait Documents
             return 0;
         }
 
+        // The caller keeps the update as given: Mirror replays it on its destination
+        $updates = clone $updates;
+
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
         foreach ($this->roundOperators($collection, $updates) as $key) {
@@ -2206,13 +2209,28 @@ trait Documents
         $updatedAt = $updates->getUpdatedAt();
         $updates[Document::UPDATED_AT] = ($updatedAt === null || ! $this->datePreservation()->get()) ? DateTime::now() : $updatedAt;
 
+        // Encrypted attributes in this update: each document gets its own ciphertext, bound to it, so they are left
+        // out of the shared encoding and written per document. A null is never encrypted, so it stays shared.
+        $encryptedKeys = [];
+        foreach ($collection->attributes() as $attribute) {
+            $value = $updates->getAttribute($attribute->key);
+
+            if (\in_array('encrypt', $attribute->filters, true) && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
+                $encryptedKeys[$attribute->key] = true;
+            }
+        }
+
         $decodedUpdates = clone $updates;
+        foreach (\array_keys($encryptedKeys) as $key) {
+            $updates->removeAttribute($key);
+        }
         $updates = $this->encode(
             $collection,
             $updates,
             applyDefaults: false
         );
 
+        $validator = null;
         if ($this->validation()->get()) {
             $validator = new PartialStructure(
                 collection: $collection,
@@ -2236,7 +2254,7 @@ trait Documents
         $selections = $this->validateSelections($collection, $parsed->selections);
         $decodedKeys = $selections === []
             ? []
-            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData))]));
+            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData)), ...\array_keys($encryptedKeys)]));
         $adapterUpdates = $this->castBefore($collection, new Document($adapterData));
 
         $originalLimit = $limit;
@@ -2275,7 +2293,7 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, &$batch, $found, $currentPermissions) {
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $encryptedKeys, $validator, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;
@@ -2321,17 +2339,62 @@ trait Documents
                     $document = $new;
 
                     $encoded = $this->encode($collection, $document);
+
+                    if ($validator !== null && $encryptedKeys !== []) {
+                        $ciphertexts = new Document(\array_intersect_key($encoded->getArrayCopy(), $encryptedKeys));
+
+                        if (! $validator->isValid($ciphertexts)) {
+                            throw new StructureException($validator->getDescription());
+                        }
+                    }
+
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
 
                 $this->captureBatchPreimages($collection, $found);
 
-                $this->adapter->updateDocuments(
-                    $collection,
-                    $adapterUpdates,
-                    $batch,
-                    \array_filter($keepsPermissions),
-                );
+                if ($encryptedKeys === []) {
+                    $this->adapter->updateDocuments(
+                        $collection,
+                        $adapterUpdates,
+                        $batch,
+                        \array_filter($keepsPermissions),
+                    );
+                } else {
+                    // Each document is written whole, the shared update and its own ciphertext in one write, so no
+                    // document is ever stored with one and not the other
+                    $written = [];
+                    try {
+                        foreach ($batch as $document) {
+                            $documentUpdates = new Document();
+                            foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
+                                $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
+                            }
+                            foreach (\array_keys($encryptedKeys) as $key) {
+                                $documentUpdates->setAttribute($key, $document->getAttribute($key));
+                            }
+
+                            $this->adapter->updateDocuments(
+                                $collection,
+                                $documentUpdates,
+                                [$document],
+                                \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
+                            );
+                            $written[] = $document;
+                        }
+                    } catch (Throwable $error) {
+                        // Without a transaction the documents written so far stay written: their cache is retired
+                        foreach ($written as $document) {
+                            $this->withDocumentTenant(
+                                $document,
+                                fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
+                            );
+                        }
+                        $this->queueDocumentPurges($collection->getId(), $written);
+
+                        throw $error;
+                    }
+                }
 
                 foreach ($batch as $document) {
                     $this->withDocumentTenant(
@@ -4309,6 +4372,10 @@ trait Documents
      * @param-out array<Query>|null  $adapterQueries
      * @param  array<string, Document>  $joinedByAlias  Receives the collection each join reads, keyed by join alias
      * @param-out array<string, Document>  $joinedByAlias
+     * @param  array<string, string>  $rowIds  Receives the column an aggregation reads one `$id` of each group's rows
+     *                                         under, keyed by join alias, '' for the collection read, for each
+     *                                         collection whose groups hold an encrypted attribute (see encryptedRowIds())
+     * @param-out array<string, string>  $rowIds
      * @return array<Document>
      *
      * @throws DatabaseException
@@ -4316,10 +4383,11 @@ trait Documents
      * @throws TimeoutException
      * @throws Exception
      */
-    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = []): array
+    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = [], array &$rowIds = []): array
     {
         $adapterQueries = null;
         $joinedByAlias = [];
+        $rowIds = [];
 
         $queryCacheQueries = $queries;
 
@@ -4436,7 +4504,17 @@ trait Documents
 
         $outerJoinIds = $distinct ? [] : $this->outerJoinIdSelections($selects, $joins, $joinedCollections);
 
-        $queries = $this->readQueries($collection, $parsed, $joinedByAlias, $outerJoinIds);
+        // An encrypted value decodes only with the $id of its document, which a group or a distinct row does not
+        // carry: the read adds one of each row's ids. A distinct read becomes a read grouped by its selections.
+        $selected = self::selectedAttributes($selects);
+        if ($isAggregation) {
+            $rowIds = self::encryptedRowIds($collection, $parsed->groupBy, $joinedByAlias);
+        } elseif ($distinct) {
+            $rowIds = self::encryptedRowIds($collection, $selected, $joinedByAlias);
+        }
+        $grouped = $distinct && $rowIds !== [];
+
+        $queries = $this->readQueries($collection, $parsed, $joinedByAlias, $outerJoinIds, $rowIds);
 
         $selections = $this->validateSelections($collection, $selects, $distinct);
 
@@ -4549,6 +4627,22 @@ trait Documents
         }
 
         if ($isAggregation) {
+            return $results;
+        }
+
+        if ($grouped) {
+            $aggregation = Aggregation::from($this, $collection, $joinedByAlias, [Query::groupBy($selected)], $rowIds);
+            foreach ($results as $index => $row) {
+                $results[$index] = $this->newDocument($collection->getId(), $aggregation->decode($row->getArrayCopy()));
+            }
+
+            $results = $this->decorateDocuments(Event::DocumentFind, $collection, $results);
+
+            $listeners = $this->listens(Event::DocumentFind);
+            if ($listeners !== []) {
+                $this->dispatch(new Event\Document\Found($collection->getId(), \array_values($results)), $listeners);
+            }
+
             return $results;
         }
 
@@ -4811,14 +4905,19 @@ trait Documents
      *
      * @param  array<string, Document>  $joinedByAlias  The collection each join alias reads
      * @param  list<string>  $outerJoinIds  The joined ids selected to tell an unmatched outer row (see outerJoinIdSelections())
+     * @param  array<string, string>  $rowIds  The column each alias's hidden `$id` is read under (see encryptedRowIds()):
+     *                                         each is read as the least `$id` of the group's rows, and a distinct
+     *                                         read is grouped by its selections instead
      * @return array<Query>
      *
      * @throws QueryException
      */
-    private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds): array
+    private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds, array $rowIds = []): array
     {
+        $grouped = $parsed->distinct && $rowIds !== [];
+
         $queries = \array_merge(
-            $parsed->selections,
+            $grouped ? [] : $parsed->selections,
             $outerJoinIds === [] ? [] : [Query::select($outerJoinIds)],
             $this->convertQueries($collection, \array_merge($parsed->filters, $parsed->aggregations, $parsed->having, $parsed->joins), $joinedByAlias),
         );
@@ -4827,7 +4926,15 @@ trait Documents
             $queries[] = Query::groupBy($parsed->groupBy);
         }
 
-        if ($parsed->distinct) {
+        if ($grouped) {
+            $queries[] = Query::groupBy(self::selectedAttributes($parsed->selections));
+        }
+
+        foreach ($rowIds as $alias => $column) {
+            $queries[] = Query::min($alias === '' ? Document::ID : $alias.'.'.Document::ID, $column);
+        }
+
+        if ($parsed->distinct && ! $grouped) {
             $queries[] = Query::distinct();
         }
 
@@ -5214,8 +5321,9 @@ trait Documents
         $floating = self::floatingAggregates($queries);
         $adapterQueries = null;
         $joinedByAlias = [];
-        $results = $this->fetch($definition, $queries, PermissionType::Read, true, $adapterQueries, $joinedByAlias);
-        $aggregation = Aggregation::from($this, $definition, $joinedByAlias, $queries);
+        $rowIds = [];
+        $results = $this->fetch($definition, $queries, PermissionType::Read, true, $adapterQueries, $joinedByAlias, $rowIds);
+        $aggregation = Aggregation::from($this, $definition, $joinedByAlias, $queries, $rowIds);
 
         $rows = [];
         foreach ($results as $row) {
@@ -6133,10 +6241,94 @@ trait Documents
     }
 
     /**
+     * The attributes the selects name, each once.
+     *
+     * @param  array<Query>  $selects
+     * @return list<string>
+     */
+    private static function selectedAttributes(array $selects): array
+    {
+        $selected = [];
+        foreach ($selects as $select) {
+            foreach ($select->getValues() as $value) {
+                if (\is_string($value)) {
+                    $selected[$value] = true;
+                }
+            }
+        }
+
+        return \array_map(\strval(...), \array_keys($selected));
+    }
+
+    /**
+     * The column a grouped or distinct read returns one `$id` of each row's documents under, for each collection of
+     * the read whose groups or selections name an attribute with the `encrypt` filter: `__id` for the collection
+     * read, `__id_<alias>` for a join. An encrypted value is bound to the document it is stored in, so it decodes
+     * only with that document's `$id`.
+     *
+     * @param  array<mixed>  $attributes  The attributes the read groups by or selects, as its queries name them
+     * @param  array<string, Document>  $joined  The collection each join alias reads
+     * @return array<string, string> The column, keyed by join alias, '' for the collection read
+     */
+    private static function encryptedRowIds(Document $collection, array $attributes, array $joined): array
+    {
+        $encrypted = static function (Document $collection, string $key): ?bool {
+            foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+                if ($attribute->key === $key) {
+                    return \in_array('encrypt', $attribute->filters, true);
+                }
+            }
+
+            return null;
+        };
+
+        $ids = [];
+        foreach ($attributes as $attribute) {
+            if (! \is_string($attribute) || $attribute === '') {
+                continue;
+            }
+
+            $dot = \strpos($attribute, '.');
+            if ($dot !== false) {
+                $alias = \substr($attribute, 0, $dot);
+                if (isset($joined[$alias]) && $encrypted($joined[$alias], \substr($attribute, $dot + 1)) === true) {
+                    $ids[$alias] = Aggregate::HIDDEN_ID.'_'.$alias;
+                }
+
+                continue;
+            }
+
+            $main = $encrypted($collection, $attribute);
+            if ($main !== null) {
+                if ($main) {
+                    $ids[''] = Aggregate::HIDDEN_ID;
+                }
+
+                continue;
+            }
+
+            // A bare name no other collection of the read declares is the one join's that does
+            $owners = [];
+            foreach ($joined as $alias => $definition) {
+                $declared = $encrypted($definition, $attribute);
+                if ($declared !== null) {
+                    $owners[$alias] = $declared;
+                }
+            }
+            if (\count($owners) === 1 && \reset($owners)) {
+                $ids[(string) \array_key_first($owners)] = Aggregate::HIDDEN_ID.'_'.\array_key_first($owners);
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
      * The `alias.$id` of each join whose attributes a select names without it or `alias.*`, when an
-     * outer join can leave a joined row unmatched: the joined `$id` is what tells an unmatched row
-     * from a matched one when the row is decoded, so it is selected for that and left out of the
-     * result.
+     * outer join can leave a joined row unmatched, or when the select names an encrypted attribute of
+     * the join: the joined `$id` is what tells an unmatched row from a matched one when the row is
+     * decoded, and what an encrypted value decodes with, so it is selected for that and left out of
+     * the result.
      *
      * @param  array<Query>  $selects
      * @param  array<Query>  $joins
@@ -6155,9 +6347,6 @@ trait Documents
                 $outer = true;
                 break;
             }
-        }
-        if (! $outer) {
-            return [];
         }
 
         $selectedAliases = [];
@@ -6178,7 +6367,11 @@ trait Documents
 
         $ids = [];
         foreach ($selectedAliases as $alias => $attributes) {
-            if (isset($joinedCollections[$alias]) && ! isset($attributes[Document::ID]) && ! isset($attributes['*'])) {
+            if (! isset($joinedCollections[$alias]) || isset($attributes[Document::ID]) || isset($attributes['*'])) {
+                continue;
+            }
+
+            if ($outer || self::encryptedRowIds($joinedCollections[$alias], \array_keys($attributes), []) !== []) {
                 $ids[] = $alias.'.'.Document::ID;
             }
         }

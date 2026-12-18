@@ -68,6 +68,8 @@ final readonly class Aggregation
      * @param  array<string, Attribute>  $attributes  The attribute of each group but the tenant, which a read returns as the adapter reads it, keyed by the name a read returns it under
      * @param  array<string, string>  $sources  The join alias each group is read from, '' for the collection read, keyed by the name a read returns it under
      * @param  array<string, true>  $internal  The keys of the attributes every document carries
+     * @param  array<string, string>  $collections  The id of the collection each join alias reads, '' for the collection read
+     * @param  array<string, string>  $ids  The column one `$id` of each group's rows is read under, keyed by the join alias it is read from, '' for the collection read
      */
     private function __construct(
         private Database $database,
@@ -77,6 +79,8 @@ final readonly class Aggregation
         private array $attributes,
         private array $sources,
         private array $internal,
+        private array $collections,
+        private array $ids,
     ) {
     }
 
@@ -85,18 +89,23 @@ final readonly class Aggregation
      * @param  Document  $collection  The collection read, with its attribute documents
      * @param  array<string, Document>  $joined  The collection each join reads, keyed by join alias
      * @param  array<Query>  $queries  The queries the rows were aggregated by, each aggregate aliased
+     * @param  array<string, string>  $ids  The column one `$id` of each group's rows is read under, keyed by the join
+     *                                      alias it is read from, '' for the collection read: an encrypted group is
+     *                                      decoded with it, and it is left out of the row returned
      */
-    public static function from(Database $database, Document $collection, array $joined, array $queries): self
+    public static function from(Database $database, Document $collection, array $joined, array $queries, array $ids = []): self
     {
         $internal = $database->internalAttributes();
 
         $schema = [];
         $origins = [];
+        $collections = ['' => $collection->getId()];
         foreach ([...$internal, ...self::attributes($collection)] as $attribute) {
             $schema[$attribute->key] = $attribute;
             $origins[$attribute->key] = '';
         }
         foreach ($joined as $alias => $definition) {
+            $collections[$alias] = $definition->getId();
             foreach ([...$internal, ...self::attributes($definition)] as $attribute) {
                 $schema[$alias.'.'.$attribute->key] = $attribute;
                 $origins[$alias.'.'.$attribute->key] = $alias;
@@ -144,7 +153,11 @@ final readonly class Aggregation
             $keys[$attribute->key] = true;
         }
 
-        return new self($database, $aggregates, $operands, $groups, $attributes, $sources, $keys);
+        foreach ($ids as $column) {
+            unset($aggregates[$column], $operands[$column]);
+        }
+
+        return new self($database, $aggregates, $operands, $groups, $attributes, $sources, $keys, $collections, $ids);
     }
 
     /**
@@ -155,6 +168,14 @@ final readonly class Aggregation
      */
     public function decode(array $row): array
     {
+        $rowIds = [];
+        foreach ($this->ids as $alias => $column) {
+            if (\array_key_exists($column, $row)) {
+                $rowIds[$alias] = $row[$column];
+                unset($row[$column]);
+            }
+        }
+
         $names = $this->names(\array_keys($row));
 
         $shaped = [];
@@ -183,7 +204,8 @@ final readonly class Aggregation
         }
 
         foreach ($filtered as $alias => $values) {
-            foreach ($this->filter($alias, $values) as $name => $value) {
+            $id = $rowIds[$alias] ?? null;
+            foreach ($this->filter($alias, $values, \is_scalar($id) ? (string) $id : null) as $name => $value) {
                 $shaped[$name] = $value;
             }
         }
@@ -215,17 +237,25 @@ final readonly class Aggregation
      *
      * @param  string  $alias  The join alias the groups are read from, '' for the collection read
      * @param  array<string, mixed>  $values  The cast value of each group, keyed by the name a read returns it under
+     * @param  string|null  $id  The `$id` of one of the group's rows, read for an encrypted group, whose value is bound
+     *                           to the document it is stored in
      * @return array<string, mixed>
      *
      * @throws DatabaseException
      */
-    private function filter(string $alias, array $values): array
+    private function filter(string $alias, array $values, ?string $id = null): array
     {
         $prefix = $alias === '' ? '' : $alias.'.';
 
         $keys = [];
         $definitions = [];
         $stored = new Document();
+        if ($id !== null) {
+            $stored->setAttribute(Document::ID, $id);
+        }
+        if ($this->database->hasSharedTables()) {
+            $stored->setAttribute(Document::TENANT, $this->database->getTenant());
+        }
         foreach ($values as $name => $value) {
             $key = \substr($name, \strlen($prefix));
             $keys[$name] = $key;
@@ -236,7 +266,7 @@ final readonly class Aggregation
         }
 
         $decoded = $this->database->decode(
-            new Document([Document::ID => $alias, 'attributes' => $definitions]),
+            new Document([Document::ID => $this->collections[$alias] ?? $alias, 'attributes' => $definitions]),
             $stored,
             \array_values($keys),
         );

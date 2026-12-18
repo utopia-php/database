@@ -12,7 +12,10 @@ use Utopia\Database\Adapter\SQLite;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
+use Utopia\Database\Document;
 use Utopia\Database\Index;
+use Utopia\Database\Permission;
+use Utopia\Database\Role;
 use Utopia\Database\Validator\Authorization;
 use Utopia\Query\OrderDirection;
 
@@ -84,6 +87,47 @@ final class DefensiveCopyTest extends TestCase
         $stored = $database->getCollection('events')->indexes()[0];
         $this->assertSame([Database::MAX_ARRAY_INDEX_LENGTH], $stored->lengths);
         $this->assertSame([null], $stored->orders);
+    }
+
+    public function testUpdateDocumentsLeavesCallerUpdatesUntouched(): void
+    {
+        $database = $this->database(new Memory());
+        $filters = FilterRegistry::filters();
+        $defaults = FilterRegistry::defaultsRegistered();
+
+        try {
+            $this->assertUpdateDocumentsLeavesUpdatesUntouched($database);
+        } finally {
+            FilterRegistry::restore($filters, $defaults);
+        }
+    }
+
+    private function assertUpdateDocumentsLeavesUpdatesUntouched(Database $database): void
+    {
+        $database->addFilter(
+            'encrypt',
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+        $database->getAuthorization()->addRole(Role::any()->toString());
+        $database->createCollection(Collection::create(id: 'secrets', attributes: [
+            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
+            Attribute::string(key: 'name', size: 100),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ]));
+        $database->createDocument('secrets', new Document(['$id' => 'one', 'secret' => 'before', 'name' => 'before']));
+
+        // Mirror replays the same update on its destination, so the one given must come back as it was given
+        $updates = new Document(['$id' => 'ignored', 'secret' => 'after', 'name' => 'after']);
+        $given = $updates->getArrayCopy();
+
+        $this->assertSame(1, $database->updateDocuments('secrets', $updates));
+
+        $this->assertSame($given, $updates->getArrayCopy());
+        $this->assertSame('after@one', $database->getDocument('secrets', 'one')->getAttribute('secret'));
     }
 
     private function database(Adapter $adapter): Database

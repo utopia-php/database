@@ -6275,7 +6275,7 @@ trait Documents
             if ($dot !== false) {
                 $alias = \substr($attribute, 0, $dot);
                 if (isset($joined[$alias]) && $encrypted($joined[$alias], \substr($attribute, $dot + 1)) === true) {
-                    $ids[$alias] = '__id_'.$alias;
+                    $ids[$alias] = Aggregate::HIDDEN_ID.'_'.$alias;
                 }
 
                 continue;
@@ -6284,7 +6284,7 @@ trait Documents
             $main = $encrypted($collection, $attribute);
             if ($main !== null) {
                 if ($main) {
-                    $ids[''] = '__id';
+                    $ids[''] = Aggregate::HIDDEN_ID;
                 }
 
                 continue;
@@ -6299,7 +6299,7 @@ trait Documents
                 }
             }
             if (\count($owners) === 1 && \reset($owners)) {
-                $ids[(string) \array_key_first($owners)] = '__id_'.\array_key_first($owners);
+                $ids[(string) \array_key_first($owners)] = Aggregate::HIDDEN_ID.'_'.\array_key_first($owners);
             }
         }
 

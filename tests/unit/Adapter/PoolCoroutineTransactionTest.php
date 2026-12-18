@@ -228,26 +228,17 @@ final class PoolCoroutineTransactionTest extends TestCase
         $other = new Pool($pool->getPool());
         $other->setAuthorization(new Authorization());
         $cache = new Cache(new None());
-        $first = (new Database($pool, $cache))->setAuthorization(new Authorization())->setNamespace('pin');
-        $second = (new Database($other, $cache))->setAuthorization($first->getAuthorization())->setNamespace('pin');
-        $read = [];
-
-        Database::addFilter(
-            'pinnedLookup',
-            fn (mixed $value): mixed => $value,
-            function (mixed $value) use ($second, &$read): mixed {
-                // As a decode filter that reads a key through a handle of its own
-                $read[] = $second->getDocument('lookups', 'key')->getAttribute('value');
-
-                return $value;
-            },
-        );
+        $second = (new Database($other, $cache))->setNamespace('pin');
+        $lookup = new LookupCodec($second);
+        // The filter belongs to this handle only, so nothing is left in the global registry
+        $first = (new Database($pool, $cache, [$lookup]))->setNamespace('pin');
+        $second->setAuthorization($first->getAuthorization());
 
         $this->inCoroutine(function () use ($first): void {
             $first->getAuthorization()->disable();
             $first->create();
             $first->createCollection(Collection::create(id: 'lookups', attributes: [Attribute::string(key: 'value', size: 64)], permissions: [Permission::read(Role::any())]));
-            $first->createCollection(Collection::create(id: 'rows', attributes: [Attribute::string(key: 'secret', size: 64, filters: ['pinnedLookup'])], permissions: [Permission::read(Role::any()), Permission::update(Role::any()), Permission::create(Role::any())]));
+            $first->createCollection(Collection::create(id: 'rows', attributes: [Attribute::string(key: 'secret', size: 64, filters: ['lookup'])], permissions: [Permission::read(Role::any()), Permission::update(Role::any()), Permission::create(Role::any())]));
             $first->createDocument('lookups', new Document(['$id' => 'key', 'value' => 'found', '$permissions' => [Permission::read(Role::any())]]));
             $first->createDocument('rows', new Document(['$id' => 'row', 'secret' => 'old', '$permissions' => [Permission::read(Role::any()), Permission::update(Role::any())]]));
 
@@ -255,7 +246,7 @@ final class PoolCoroutineTransactionTest extends TestCase
             $first->updateDocument('rows', 'row', new Document(['secret' => 'new']));
         });
 
-        $this->assertContains('found', $read);
+        $this->assertContains('found', $lookup->read);
         $this->assertCount(1, $connections);
     }
 

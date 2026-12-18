@@ -2353,29 +2353,28 @@ trait Documents
 
                 $this->captureBatchPreimages($collection, $found);
 
-                if ($encryptedKeys === []) {
-                    $this->adapter->updateDocuments(
-                        $collection,
-                        $adapterUpdates,
-                        $batch,
-                        \array_filter($keepsPermissions),
-                    );
-                } else {
-                    // Each document is written with its own ciphertext
+                $this->adapter->updateDocuments(
+                    $collection,
+                    $adapterUpdates,
+                    $batch,
+                    \array_filter($keepsPermissions),
+                );
+
+                // The shared update is written to the whole batch at once, so its operators and unique checks see
+                // every document it changes; then each document gets its own ciphertext, which no other document
+                // shares, in a write that leaves its permissions alone
+                if ($encryptedKeys !== []) {
                     foreach ($batch as $document) {
-                        $documentUpdates = new Document();
-                        foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
-                            $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
-                        }
-                        foreach (\array_keys($encryptedKeys) as $key) {
-                            $documentUpdates->setAttribute($key, $document->getAttribute($key));
+                        $ciphertexts = new Document(\array_intersect_key($document->getArrayCopy(), $encryptedKeys));
+                        if ($adapterUpdates->offsetExists(Document::TENANT)) {
+                            $ciphertexts->setAttribute(Document::TENANT, $adapterUpdates->getAttribute(Document::TENANT));
                         }
 
                         $this->adapter->updateDocuments(
                             $collection,
-                            $documentUpdates,
+                            $ciphertexts,
                             [$document],
-                            \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
+                            [$document->getId() => true],
                         );
                     }
                 }

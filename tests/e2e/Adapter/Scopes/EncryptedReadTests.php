@@ -161,6 +161,32 @@ trait EncryptedReadTests
         }
     }
 
+    public function testAggregateAliasCannotTakeAHiddenIdName(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'encAlias'.\substr(\uniqid(), -6);
+        $this->createEncryptedCollection($database, $collection);
+
+        foreach (['__id', '__id_j'] as $alias) {
+            try {
+                $database->aggregate($collection, [Query::count('*', $alias), Query::groupBy(['secret'])]);
+                $this->fail('An aggregate took the hidden id name '.$alias);
+            } catch (QueryException $e) {
+                $this->assertStringContainsString('Aggregate alias "'.$alias.'" is reserved', $e->getMessage());
+            }
+        }
+
+        $rows = $database->aggregate($collection, [Query::count('*', '__identity'), Query::groupBy(['label'])]);
+        $this->assertCount(2, $rows);
+    }
+
     public function testDistinctDecodesEncryptedSelectionsWithTheirId(): void
     {
         /** @var Database $database */

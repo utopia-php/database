@@ -3596,6 +3596,67 @@ trait DocumentTests
         $this->assertSame($target->getSequence(), $updated->getSequence());
     }
 
+    /**
+     * An encrypted bulk update writes each document whole, its shared update and its own value in one write, so a
+     * unique check sees one document at a time: an update that shifts unique values across the batch fails, and
+     * leaves every document as it was. The shared update is not written to the batch first, where Redis would show
+     * a document with the new shared fields and its old value between the two writes.
+     */
+    public function testAnEncryptedBulkUpdateShiftingUniqueValuesFailsWithNothingWritten(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $this->supportsBulkWrites() || ! $database->getAdapter()->supports(Capability::Operators) || ! $database->getAdapter()->supports(Capability::IndexUnique)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        // Stands in for encryption bound to the document: the value carries the id of the document it is written to
+        $database->addFilter(
+            'encrypt',
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+
+        $collection = 'encShift'.\substr(\uniqid(), -6);
+        $database->getAuthorization()->cleanRoles();
+        $database->getAuthorization()->addRole(Role::any()->toString());
+
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
+            Attribute::integer(key: 'position', width: IntegerWidth::Bits64),
+        ], indexes: [
+            Index::unique(key: 'position_unique', attributes: ['position']),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        $database->createDocument($collection, new Document(['$id' => 'a', 'secret' => 'before', 'position' => 1]));
+        $database->createDocument($collection, new Document(['$id' => 'b', 'secret' => 'before', 'position' => 2]));
+
+        try {
+            // a would take 2 as b leaves it for 3
+            $database->updateDocuments($collection, new Document([
+                'secret' => 'after',
+                'position' => Operator::increment(1),
+            ]), [Query::orderAsc('position')]);
+            $this->fail('A shift of unique values in an encrypted bulk update was written');
+        } catch (UniqueException) {
+        }
+
+        foreach (['a' => 1, 'b' => 2] as $id => $position) {
+            $stored = $database->getDocument($collection, $id);
+            $this->assertSame($position, $stored->getAttribute('position'), $id);
+            $this->assertSame('before@'.$id, $stored->getAttribute('secret'), $id);
+        }
+
+        $database->deleteCollection($collection);
+    }
+
     public function testUpdateDocumentsKeepsEachDocumentsOwnEncoding(): void
     {
         /** @var Database $database */

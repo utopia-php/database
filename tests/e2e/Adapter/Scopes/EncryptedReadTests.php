@@ -15,6 +15,7 @@ use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Relationship;
 use Utopia\Database\Role;
+use Utopia\Database\Validator\Query\Aggregate;
 
 /**
  * Reads of attributes with the `encrypt` filter, under a filter that binds each value to the document it is stored
@@ -354,6 +355,85 @@ trait EncryptedReadTests
             $this->assertInstanceOf(Document::class, $profile);
             $this->assertSame('name-'.$id, $profile->getAttribute('name'));
         }
+    }
+
+    /**
+     * A wildcard selects the `$id` of every collection the read covers, so a distinct read with one decodes its
+     * encrypted values without grouping; one that still needs grouping cannot group by a wildcard, and says so.
+     */
+    public function testADistinctEncryptedReadWithAWildcardDecodesWithTheIdsItSelects(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations) || ! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'encWild'.\substr(\uniqid(), -6);
+        $this->createEncryptedCollection($database, $collection);
+
+        $rows = $database->find($collection, [Query::distinct(), Query::select(['*', 'secret'])]);
+        $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('secret'), $rows));
+
+        $rows = $database->find($collection, [
+            Query::join($collection, 'j', [Query::on('owner', '$id')]),
+            Query::distinct(),
+            Query::select(['*', 'j.secret']),
+        ]);
+        $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('j.secret'), $rows));
+
+        try {
+            $database->find($collection, [
+                Query::join($collection, 'j', [Query::on('owner', '$id')]),
+                Query::distinct(),
+                Query::select(['secret', 'j.*']),
+            ]);
+            $this->fail('A distinct read was grouped by a wildcard');
+        } catch (QueryException $e) {
+            $this->assertStringContainsString('wildcard', $e->getMessage());
+        }
+    }
+
+    /**
+     * An attribute may be named as a hidden `$id` column: a grouped or distinct read of it with an encrypted value
+     * would decode with the attribute's value as the `$id`, so it is refused.
+     */
+    public function testAnAttributeNamedAsAHiddenIdIsRefusedNextToAnEncryptedGroup(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $this->bindEncryptFilter();
+        $collection = 'encHid'.\substr(\uniqid(), -6);
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'secret', size: 255, filters: ['encrypt']),
+            Attribute::string(key: Aggregate::HIDDEN_ID, size: 64),
+        ], permissions: [Permission::read(Role::any()), Permission::create(Role::any())], documentSecurity: false));
+        foreach (['a', 'b'] as $id) {
+            $database->createDocument($collection, new Document(['$id' => $collection.'_'.$id, 'secret' => 'secret-'.$id, Aggregate::HIDDEN_ID => 'group-'.$id]));
+        }
+
+        foreach ([
+            'aggregate' => fn () => $database->aggregate($collection, [Query::count('*', 'total'), Query::groupBy([Aggregate::HIDDEN_ID, 'secret'])]),
+            'distinct' => fn () => $database->find($collection, [Query::distinct(), Query::select([Aggregate::HIDDEN_ID, 'secret'])]),
+        ] as $read => $run) {
+            try {
+                $run();
+                $this->fail('The '.$read.' read decoded with an attribute named as the hidden $id');
+            } catch (QueryException $e) {
+                $this->assertStringContainsString('hidden', $e->getMessage(), $read);
+            }
+        }
+
+        // Without an encrypted value there is no hidden $id to collide with
+        $this->assertCount(2, $database->aggregate($collection, [Query::count('*', 'total'), Query::groupBy([Aggregate::HIDDEN_ID])]));
     }
 
     public function testJoinDecodesSelectedEncryptedAttributeWithTheJoinedId(): void

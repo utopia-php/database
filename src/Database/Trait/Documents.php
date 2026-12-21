@@ -4374,10 +4374,6 @@ trait Documents
      * @param-out array<Query>|null  $adapterQueries
      * @param  array<string, Document>  $joinedByAlias  Receives the collection each join reads, keyed by join alias
      * @param-out array<string, Document>  $joinedByAlias
-     * @param  array<string, string>  $rowIds  Receives the column an aggregation reads one `$id` of each group's rows
-     *                                         under, keyed by join alias, '' for the collection read, for each
-     *                                         collection whose groups hold an encrypted attribute (see encryptedRowIds())
-     * @param-out array<string, string>  $rowIds
      * @return array<Document>
      *
      * @throws DatabaseException
@@ -4385,11 +4381,10 @@ trait Documents
      * @throws TimeoutException
      * @throws Exception
      */
-    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = [], array &$rowIds = []): array
+    private function fetch(Collection $collection, array $queries, PermissionType $forPermission, bool $aggregate, ?array &$adapterQueries = null, array &$joinedByAlias = []): array
     {
         $adapterQueries = null;
         $joinedByAlias = [];
-        $rowIds = [];
 
         $queryCacheQueries = $queries;
 
@@ -4506,43 +4501,22 @@ trait Documents
 
         $outerJoinIds = $distinct ? [] : $this->outerJoinIdSelections($selects, $joins, $joinedCollections);
 
-        // An encrypted value decodes only with the $id of its document, which a group or a distinct row does not
-        // carry: the read adds one of each row's ids. A distinct read becomes a read grouped by its selections.
-        $selected = self::selectedAttributes($selects);
-        if ($isAggregation) {
-            $rowIds = self::encryptedRowIds($collection, $parsed->groupBy, $joinedByAlias);
-            self::assertRowIdsReadable($parsed->groupBy, $rowIds);
-        } elseif ($distinct) {
-            $rowIds = self::encryptedRowIds($collection, $selected, $joinedByAlias);
-            // A wildcard selects the `$id` of what it covers, `*` of every collection the read covers
-            foreach ($rowIds as $alias => $column) {
-                if (\in_array('*', $selected, true) || ($alias !== '' && \in_array($alias.'.*', $selected, true))) {
-                    unset($rowIds[$alias]);
-                }
+        // A distinct read compares stored values, and an encrypted value is stored with a random IV
+        if ($distinct) {
+            $encrypted = self::encryptedAttribute($collection, self::selectedAttributes($selects), $joinedByAlias);
+            if ($encrypted !== null) {
+                throw new QueryException('Cannot select distinct encrypted attribute: '.$encrypted);
             }
-            self::assertRowIdsReadable($selected, $rowIds);
         }
-        $grouped = $distinct && $rowIds !== [];
 
-        $queries = $this->readQueries($collection, $parsed, $joinedByAlias, $outerJoinIds, $rowIds);
+        $queries = $this->readQueries($collection, $parsed, $joinedByAlias, $outerJoinIds);
 
         $selections = $this->validateSelections($collection, $selects, $distinct);
 
         if ($isAggregation) {
             $nestedSelections = [];
         } else {
-            // A grouped read has no selects for the hook to rewrite: it rewrites copies, a related document's path to
-            // the key the row holds, and the read is grouped by those, the related documents populated after
-            $groupedSelections = $grouped ? \array_map(static fn (Query $select): Query => clone $select, $parsed->selections) : [];
-            $nestedSelections = $this->relationshipHook?->processQueries($relationships, [...$queries, ...$groupedSelections, ...$parsed->relationships]) ?? [];
-            if ($grouped && $nestedSelections !== []) {
-                $selected = self::selectedAttributes($groupedSelections);
-                foreach ($queries as $index => $query) {
-                    if ($query->getMethod() === Method::GroupBy) {
-                        $queries[$index] = Query::groupBy($selected);
-                    }
-                }
-            }
+            $nestedSelections = $this->relationshipHook?->processQueries($relationships, [...$queries, ...$parsed->relationships]) ?? [];
         }
 
         // Convert relationship filter queries to SQL-level subqueries
@@ -4648,32 +4622,6 @@ trait Documents
         }
 
         if ($isAggregation) {
-            return $results;
-        }
-
-        if ($grouped) {
-            $aggregation = Aggregation::from($this, $collection, $joinedByAlias, [Query::groupBy($selected)], $rowIds);
-            foreach ($results as $index => $row) {
-                $node = $this->newDocument($collection->getId(), $aggregation->decode($row->getArrayCopy()));
-                // As the ordinary read names it, so the row can page the read as its cursor
-                if (! $node->isEmpty()) {
-                    $node->setAttribute(Document::COLLECTION, $collection->getId());
-                }
-                $results[$index] = $node;
-            }
-
-            $hook = $this->relationshipHook;
-            if ($results !== [] && $nestedSelections !== [] && $hook !== null && ! $hook->isInBatchPopulation() && $hook->isEnabled()) {
-                $results = $this->silent(fn () => $hook->populateDocuments($results, $collection, $hook->getFetchDepth(), $nestedSelections, true));
-            }
-
-            $results = $this->decorateDocuments(Event::DocumentFind, $collection, $results);
-
-            $listeners = $this->listens(Event::DocumentFind);
-            if ($listeners !== []) {
-                $this->dispatch(new Event\Document\Found($collection->getId(), \array_values($results)), $listeners);
-            }
-
             return $results;
         }
 
@@ -4936,19 +4884,14 @@ trait Documents
      *
      * @param  array<string, Document>  $joinedByAlias  The collection each join alias reads
      * @param  list<string>  $outerJoinIds  The joined ids selected to tell an unmatched outer row (see outerJoinIdSelections())
-     * @param  array<string, string>  $rowIds  The column each alias's hidden `$id` is read under (see encryptedRowIds()):
-     *                                         each is read as the least `$id` of the group's rows, and a distinct
-     *                                         read is grouped by its selections instead
      * @return array<Query>
      *
      * @throws QueryException
      */
-    private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds, array $rowIds = []): array
+    private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds): array
     {
-        $grouped = $parsed->distinct && $rowIds !== [];
-
         $queries = \array_merge(
-            $grouped ? [] : $parsed->selections,
+            $parsed->selections,
             $outerJoinIds === [] ? [] : [Query::select($outerJoinIds)],
             $this->convertQueries($collection, \array_merge($parsed->filters, $parsed->aggregations, $parsed->having, $parsed->joins), $joinedByAlias),
         );
@@ -4957,15 +4900,7 @@ trait Documents
             $queries[] = Query::groupBy($parsed->groupBy);
         }
 
-        if ($grouped) {
-            $queries[] = Query::groupBy(self::selectedAttributes($parsed->selections));
-        }
-
-        foreach ($rowIds as $alias => $column) {
-            $queries[] = Query::min($alias === '' ? Document::ID : $alias.'.'.Document::ID, $column);
-        }
-
-        if ($parsed->distinct && ! $grouped) {
+        if ($parsed->distinct) {
             $queries[] = Query::distinct();
         }
 
@@ -5352,9 +5287,8 @@ trait Documents
         $floating = self::floatingAggregates($queries);
         $adapterQueries = null;
         $joinedByAlias = [];
-        $rowIds = [];
-        $results = $this->fetch($definition, $queries, PermissionType::Read, true, $adapterQueries, $joinedByAlias, $rowIds);
-        $aggregation = Aggregation::from($this, $definition, $joinedByAlias, $queries, $rowIds);
+        $results = $this->fetch($definition, $queries, PermissionType::Read, true, $adapterQueries, $joinedByAlias);
+        $aggregation = Aggregation::from($this, $definition, $joinedByAlias, $queries);
 
         $rows = [];
         foreach ($results as $row) {
@@ -6292,17 +6226,13 @@ trait Documents
     }
 
     /**
-     * The column a grouped or distinct read returns one `$id` of each row's documents under, for each collection of
-     * the read whose groups or selections name an attribute with the `encrypt` filter: `__id` for the collection
-     * read, `__id_<position>` for a join, its 0-based position among the read's joins, since an alias may hold
-     * characters or a length no aggregate alias can. An encrypted value is bound to the document it is stored in,
-     * so it decodes only with that document's `$id`.
+     * The first of the attributes, as a read's queries name them, that has the `encrypt` filter: an attribute of the
+     * collection read, `alias.attribute` of a join, or a bare name only one join declares. Null when none has.
      *
-     * @param  array<mixed>  $attributes  The attributes the read groups by or selects, as its queries name them
+     * @param  array<mixed>  $attributes
      * @param  array<string, Document>  $joined  The collection each join alias reads
-     * @return array<string, string> The column, keyed by join alias, '' for the collection read
      */
-    private static function encryptedRowIds(Document $collection, array $attributes, array $joined): array
+    private static function encryptedAttribute(Document $collection, array $attributes, array $joined): ?string
     {
         $encrypted = static function (Document $collection, string $key): ?bool {
             foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
@@ -6314,9 +6244,6 @@ trait Documents
             return null;
         };
 
-        $positions = \array_flip(\array_map(\strval(...), \array_keys($joined)));
-
-        $ids = [];
         foreach ($attributes as $attribute) {
             if (! \is_string($attribute) || $attribute === '') {
                 continue;
@@ -6326,7 +6253,7 @@ trait Documents
             if ($dot !== false) {
                 $alias = \substr($attribute, 0, $dot);
                 if (isset($joined[$alias]) && $encrypted($joined[$alias], \substr($attribute, $dot + 1)) === true) {
-                    $ids[$alias] = Aggregate::HIDDEN_ID.'_'.$positions[$alias];
+                    return $attribute;
                 }
 
                 continue;
@@ -6335,55 +6262,25 @@ trait Documents
             $main = $encrypted($collection, $attribute);
             if ($main !== null) {
                 if ($main) {
-                    $ids[''] = Aggregate::HIDDEN_ID;
+                    return $attribute;
                 }
 
                 continue;
             }
 
-            // A bare name no other collection of the read declares is the one join's that does
             $owners = [];
-            foreach ($joined as $alias => $definition) {
+            foreach ($joined as $definition) {
                 $declared = $encrypted($definition, $attribute);
                 if ($declared !== null) {
-                    $owners[$alias] = $declared;
+                    $owners[] = $declared;
                 }
             }
-            if (\count($owners) === 1 && \reset($owners)) {
-                $owner = (string) \array_key_first($owners);
-                $ids[$owner] = Aggregate::HIDDEN_ID.'_'.$positions[$owner];
+            if ($owners === [true]) {
+                return $attribute;
             }
         }
 
-        return $ids;
-    }
-
-    /**
-     * A read that carries hidden `$id` columns is grouped by its groups or selections: none may be a wildcard, which
-     * cannot be grouped by, nor an attribute named as one of the hidden columns, whose value would be taken for it.
-     *
-     * @param  array<mixed>  $attributes  The attributes the read groups by or selects
-     * @param  array<string, string>  $rowIds  The hidden columns (see encryptedRowIds())
-     *
-     * @throws QueryException
-     */
-    private static function assertRowIdsReadable(array $attributes, array $rowIds): void
-    {
-        if ($rowIds === []) {
-            return;
-        }
-
-        foreach ($attributes as $attribute) {
-            if (! \is_string($attribute)) {
-                continue;
-            }
-            if ($attribute === '*' || \str_ends_with($attribute, '.*')) {
-                throw new QueryException('A distinct read of an encrypted attribute is grouped by its selections, so it cannot also select a wildcard: select the attributes, or `$id`');
-            }
-            if (\in_array($attribute, $rowIds, true)) {
-                throw new QueryException("Attribute '{$attribute}' is named as the hidden \$id column an encrypted group decodes with, so it cannot be grouped or selected with one");
-            }
-        }
+        return null;
     }
 
     /**
@@ -6434,7 +6331,7 @@ trait Documents
                 continue;
             }
 
-            if ($outer || self::encryptedRowIds($joinedCollections[$alias], \array_keys($attributes), []) !== []) {
+            if ($outer || self::encryptedAttribute($joinedCollections[$alias], \array_keys($attributes), []) !== null) {
                 $ids[] = $alias.'.'.Document::ID;
             }
         }

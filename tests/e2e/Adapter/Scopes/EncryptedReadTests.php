@@ -3,7 +3,6 @@
 namespace Tests\E2E\Adapter\Scopes;
 
 use RuntimeException;
-use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Collection;
@@ -190,14 +189,10 @@ trait EncryptedReadTests
 
         $collection = 'encDis'.\substr(\uniqid(), -6);
         $this->createEncryptedCollection($database, $collection);
-        $codes = 'encCod'.\substr(\uniqid(), -6);
-        $this->createEncryptedCodes($database, $codes);
-
         foreach ([
             'secret' => [Query::select(['secret'])],
             'secret ' => [Query::select(['$id', 'secret'])],
             'j.secret' => [Query::join($collection, 'j', [Query::on('owner', '$id')]), Query::select(['label', 'j.secret'])],
-            'code' => [Query::join($codes, 'c', [Query::on('owner', 'owner')]), Query::select(['code'])],
         ] as $attribute => $queries) {
             try {
                 $database->find($collection, [Query::distinct(), ...$queries]);

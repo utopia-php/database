@@ -20,12 +20,6 @@ class Aggregate extends Base
 
     public const int MAX_ALIAS_LENGTH = 63;
 
-    /**
-     * The name a grouped read returns one `$id` of each group's rows under, `__id` for the collection read and
-     * `__id_<position>` for a join, which an encrypted group decodes with and no aggregate can take.
-     */
-    public const string HIDDEN_ID = '__id';
-
     private const string ALIAS_PATTERN = '/^[A-Za-z_][A-Za-z0-9_]*$/';
 
     private const array NUMERIC_METHODS = [
@@ -234,12 +228,6 @@ class Aggregate extends Base
 
         if (\preg_match(self::ALIAS_PATTERN, $alias) !== 1) {
             $this->message = 'Invalid aggregate alias';
-
-            return false;
-        }
-
-        if ($alias === self::HIDDEN_ID || \str_starts_with($alias, self::HIDDEN_ID.'_')) {
-            $this->message = 'Aggregate alias "'.$alias.'" is reserved';
 
             return false;
         }

@@ -25,6 +25,13 @@ class GroupBy extends Base
     protected array $columns = [];
 
     /**
+     * The attributes whose values are stored encrypted.
+     *
+     * @var array<string, true>
+     */
+    protected array $encrypted = [];
+
+    /**
      * @param  array<Attribute|Document>  $attributes
      * @param  bool  $sharedTables  Whether the tables hold `$tenant`, as they do under shared tables
      */
@@ -37,6 +44,9 @@ class GroupBy extends Base
 
         foreach ($attributes as $attribute) {
             $this->schema[$attribute->key] = true;
+            if (\in_array('encrypt', $attribute->filters, true)) {
+                $this->encrypted[$attribute->key] = true;
+            }
         }
 
         $this->schema += self::internalColumns($sharedTables);
@@ -75,6 +85,12 @@ class GroupBy extends Base
                 return false;
             }
 
+            if ($this->isEncrypted($column)) {
+                $this->message = 'Cannot group by encrypted attribute: '.$column;
+
+                return false;
+            }
+
             if (($this->columns[$column] ?? true) === false) {
                 $this->message = 'Cannot group by virtual relationship attribute: '.$column;
 
@@ -83,6 +99,22 @@ class GroupBy extends Base
         }
 
         return true;
+    }
+
+    /**
+     * Whether the attribute, this collection's or the join's it names, is stored encrypted: with a random IV, so
+     * equal values are stored apart and a group of one would be a group of its document.
+     */
+    private function isEncrypted(string $attribute): bool
+    {
+        if (isset($this->schema[$attribute])) {
+            return isset($this->encrypted[$attribute]);
+        }
+
+        $dot = \strpos($attribute, '.');
+        $column = $dot === false ? $attribute : \substr($attribute, $dot + 1);
+
+        return isset($this->joinOf($attribute)?->encrypted[$column]);
     }
 
     #[\Override]

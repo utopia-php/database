@@ -4633,7 +4633,12 @@ trait Documents
         if ($grouped) {
             $aggregation = Aggregation::from($this, $collection, $joinedByAlias, [Query::groupBy($selected)], $rowIds);
             foreach ($results as $index => $row) {
-                $results[$index] = $this->newDocument($collection->getId(), $aggregation->decode($row->getArrayCopy()));
+                $node = $this->newDocument($collection->getId(), $aggregation->decode($row->getArrayCopy()));
+                // As the ordinary read names it, so the row can page the read as its cursor
+                if (! $node->isEmpty()) {
+                    $node->setAttribute(Document::COLLECTION, $collection->getId());
+                }
+                $results[$index] = $node;
             }
 
             $results = $this->decorateDocuments(Event::DocumentFind, $collection, $results);

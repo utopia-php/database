@@ -209,7 +209,7 @@ trait EncryptedReadTests
         $this->assertCount(3, $rows);
         $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('secret'), $rows));
         foreach ($rows as $row) {
-            $this->assertEqualsCanonicalizing(['label', 'secret'], \array_keys($row->getArrayCopy()));
+            $this->assertEqualsCanonicalizing(['$collection', 'label', 'secret'], \array_keys($row->getArrayCopy()));
         }
 
         $rows = $database->find($collection, [
@@ -231,7 +231,7 @@ trait EncryptedReadTests
         $this->assertCount(3, $rows);
         $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('j.secret'), $rows));
         foreach ($rows as $row) {
-            $this->assertEqualsCanonicalizing(['label', 'j.secret'], \array_keys($row->getArrayCopy()));
+            $this->assertEqualsCanonicalizing(['$collection', 'label', 'j.secret'], \array_keys($row->getArrayCopy()));
         }
     }
 
@@ -273,6 +273,39 @@ trait EncryptedReadTests
             $this->assertCount(3, $rows, $alias);
             $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute($alias.'.secret'), $rows), $alias);
         }
+    }
+
+    /**
+     * A distinct read of an encrypted attribute is grouped to carry each row's `$id`, and its rows still name their
+     * collection, so one can page the read as its cursor.
+     */
+    public function testADistinctEncryptedRowPagesTheReadAsItsCursor(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'encCur'.\substr(\uniqid(), -6);
+        $this->createEncryptedCollection($database, $collection);
+
+        // As a distinct read of plain attributes names it
+        $plain = $database->find($collection, [Query::distinct(), Query::select(['label']), Query::limit(1)]);
+        $this->assertSame($collection, $plain[0]->getCollection());
+
+        $queries = [Query::distinct(), Query::select(['$id', 'secret']), Query::orderAsc('$id'), Query::orderAsc('secret')];
+        $first = $database->find($collection, [...$queries, Query::limit(1)]);
+
+        $this->assertCount(1, $first);
+        $this->assertSame($collection, $first[0]->getCollection());
+
+        $rest = $database->find($collection, [...$queries, Query::cursorAfter($first[0])]);
+
+        $this->assertSame([$collection.'_b', $collection.'_c'], \array_map(static fn (Document $row): string => $row->getId(), $rest));
+        $this->assertSame(['secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('secret'), $rest));
     }
 
     public function testJoinDecodesSelectedEncryptedAttributeWithTheJoinedId(): void

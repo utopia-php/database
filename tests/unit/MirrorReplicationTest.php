@@ -178,6 +178,31 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame($source->getUpdatedAt(), $replica->getUpdatedAt());
     }
 
+    /**
+     * The creation date follows the date policy the source wrote under, even when a callback changes it afterwards.
+     */
+    public function testABulkUpdateKeepsTheCreationDateTheSourceKeptWhenItsCallbackStopsPreservingDates(): void
+    {
+        $source = $this->mirror->getSource();
+        $source->setPreserveDates(true);
+        try {
+            $this->mirror->updateDocuments(
+                self::NOTES,
+                new Document(['title' => 'dated', '$createdAt' => '2000-01-01T00:00:00.000+00:00']),
+                onNext: fn () => $source->setPreserveDates(false),
+            );
+        } finally {
+            $source->setPreserveDates(false);
+        }
+
+        $stored = $source->getDocument(self::NOTES, 'public');
+        $replica = $this->destination->getDocument(self::NOTES, 'public');
+
+        $this->assertSame([], $this->errors);
+        $this->assertSame('2000-01-01T00:00:00.000+00:00', $stored->getCreatedAt());
+        $this->assertSame($stored->getCreatedAt(), $replica->getCreatedAt());
+    }
+
     public function testABulkUpdateReachesTheDestinationWithoutACreationDateTheSourceIgnored(): void
     {
         $this->mirror->updateDocuments(self::NOTES, new Document(['title' => 'dated', '$createdAt' => '2000-01-01T00:00:00.000+00:00']));

@@ -1283,8 +1283,10 @@ class Mirror extends Database
     ): int {
         $onNext = $this->decorating(Event::DocumentsUpdate, $collection, $onNext);
 
-        // The source stamps every document of the call with one $updatedAt, which the destination is given to keep
+        // The source stamps every document of the call with one $updatedAt, which the destination is given to keep,
+        // and keeps a creation date by the policy it writes under, which a callback could change afterwards
         $updatedAt = null;
+        $preservingDates = $this->source->isPreservingDates();
         $modified = $this->source->updateDocuments(
             $collection,
             $updates,
@@ -1316,7 +1318,7 @@ class Mirror extends Database
             $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
         }
         // The destination keeps dates, so it is not given a creation date the source did not keep
-        if (! $this->source->isPreservingDates()) {
+        if (! $preservingDates) {
             $clone->removeAttribute(Document::CREATED_AT);
         }
 

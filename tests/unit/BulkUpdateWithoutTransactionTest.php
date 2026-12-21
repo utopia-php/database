@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Utopia\Cache\Adapter\Memory as MemoryCache;
@@ -41,9 +42,22 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
         FilterRegistry::restore($this->filters, $this->defaults);
     }
 
-    public function testAFailedEncryptedBulkUpdateLeavesNoDocumentHalfWritten(): void
+    public static function failures(): \Iterator
+    {
+        yield 'a later write fails, storing nothing' => ['b', false];
+        // A write can throw after storing its document, as Redis stores one before its permission indexes:
+        // the first write, so no write before it retires the cache
+        yield 'the first write fails after storing its document' => ['a', true];
+    }
+
+    #[DataProvider('failures')]
+    public function testAFailedEncryptedBulkUpdateLeavesNoDocumentHalfWritten(string $failing, bool $storesFirst): void
     {
         $adapter = new class () extends Memory {
+            public string $failing = '';
+
+            public bool $storesFirst = false;
+
             #[\Override]
             public function withTransaction(callable $callback): mixed
             {
@@ -54,7 +68,11 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
             public function updateDocuments(Document $collection, Document $updates, array $documents, array $skipPermissions = []): int
             {
                 foreach ($documents as $document) {
-                    if ($document->getId() === 'b' && $updates->offsetExists('secret')) {
+                    if ($document->getId() === $this->failing && $updates->offsetExists('secret')) {
+                        if ($this->storesFirst) {
+                            parent::updateDocuments($collection, $updates, $documents, $skipPermissions);
+                        }
+
                         throw new RuntimeException('write failed');
                     }
                 }
@@ -62,6 +80,8 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
                 return parent::updateDocuments($collection, $updates, $documents, $skipPermissions);
             }
         };
+        $adapter->failing = $failing;
+        $adapter->storesFirst = $storesFirst;
 
         $database = new Database($adapter, new Cache(new MemoryCache()));
         $database
@@ -96,7 +116,7 @@ final class BulkUpdateWithoutTransactionTest extends TestCase
 
         try {
             $database->updateDocuments('secrets', new Document(['secret' => 'after', 'name' => 'after']));
-            $this->fail('The write of b was meant to fail');
+            $this->fail('The write of '.$failing.' was meant to fail');
         } catch (RuntimeException $e) {
             $this->assertSame('write failed', $e->getMessage());
         }

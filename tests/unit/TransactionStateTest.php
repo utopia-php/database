@@ -4,11 +4,14 @@ namespace Tests\Unit;
 
 use PDOException;
 use PDOStatement;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Unit\Support\EngineError;
 use Throwable;
 use Utopia\Database\Adapter\MariaDB;
 use Utopia\Database\Adapter\Postgres;
+use Utopia\Database\Change;
+use Utopia\Database\Document;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -349,6 +352,64 @@ final class TransactionStateTest extends TestCase
         $this->assertSame(3, $attempts);
         $this->assertSame(3, $connection->begins);
         $this->assertSame(0, $connection->commits);
+        $this->assertFalse($adapter->inTransaction());
+    }
+
+    /**
+     * @return array<string, array{callable(MariaDB): mixed}>
+     */
+    public static function documentWrites(): array
+    {
+        $collection = new Document(['$id' => 'tokens', 'attributes' => []]);
+        $document = new Document(['$id' => 'token', '$sequence' => '1', '$permissions' => []]);
+
+        return [
+            'createDocuments' => [static fn (MariaDB $adapter): array => $adapter->createDocuments($collection, [$document])],
+            'updateDocuments' => [static fn (MariaDB $adapter): int => $adapter->updateDocuments($collection, new Document(['secret' => 'rotated']), [$document])],
+            'upsertDocuments' => [static fn (MariaDB $adapter): array => $adapter->upsertDocuments($collection, [new Change($document, $document)])],
+            'deleteDocuments' => [static fn (MariaDB $adapter): int => $adapter->deleteDocuments($collection, ['1'], ['token'])],
+            'deleteDocument' => [static fn (MariaDB $adapter): bool => $adapter->deleteDocument($collection, 'token')],
+        ];
+    }
+
+    /**
+     * A deadlock that a document write loses in a nested call reaches the outermost call as the deadlock, not as a
+     * lost transaction, and the outermost call runs the whole unit again.
+     *
+     * @param  callable(MariaDB): mixed  $write
+     */
+    #[DataProvider('documentWrites')]
+    public function testOutermostTransactionRetriesAfterADocumentWriteLostADeadlock(callable $write): void
+    {
+        $connection = $this->createConnection();
+        $adapter = new MariaDB($connection);
+        $attempts = 0;
+        /** @var list<Throwable> $failures */
+        $failures = [];
+
+        $adapter->withTransaction(function () use ($adapter, $connection, $write, &$attempts, &$failures): void {
+            $attempts++;
+            $attempt = $attempts;
+
+            try {
+                $adapter->withTransaction(function () use ($adapter, $connection, $write, $attempt): void {
+                    if ($attempt === 1) {
+                        $connection->deadlock();
+                    }
+                    $write($adapter);
+                });
+            } catch (Throwable $error) {
+                $failures[] = $error;
+
+                throw $error;
+            }
+        });
+
+        $this->assertSame(2, $attempts, 'The outermost call must run again after the engine rolled its transaction back');
+        $this->assertCount(1, $failures);
+        $this->assertInstanceOf(ContentionException::class, $failures[0], 'The nested call must surface the deadlock, not a lost transaction');
+        $this->assertSame(2, $connection->begins);
+        $this->assertSame(1, $connection->commits);
         $this->assertFalse($adapter->inTransaction());
     }
 

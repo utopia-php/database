@@ -4521,7 +4521,18 @@ trait Documents
         if ($isAggregation) {
             $nestedSelections = [];
         } else {
-            $nestedSelections = $this->relationshipHook?->processQueries($relationships, [...$queries, ...$parsed->relationships]) ?? [];
+            // A grouped read has no selects for the hook to rewrite: it rewrites copies, a related document's path to
+            // the key the row holds, and the read is grouped by those, the related documents populated after
+            $groupedSelections = $grouped ? \array_map(static fn (Query $select): Query => clone $select, $parsed->selections) : [];
+            $nestedSelections = $this->relationshipHook?->processQueries($relationships, [...$queries, ...$groupedSelections, ...$parsed->relationships]) ?? [];
+            if ($grouped && $nestedSelections !== []) {
+                $selected = self::selectedAttributes($groupedSelections);
+                foreach ($queries as $index => $query) {
+                    if ($query->getMethod() === Method::GroupBy) {
+                        $queries[$index] = Query::groupBy($selected);
+                    }
+                }
+            }
         }
 
         // Convert relationship filter queries to SQL-level subqueries
@@ -4639,6 +4650,11 @@ trait Documents
                     $node->setAttribute(Document::COLLECTION, $collection->getId());
                 }
                 $results[$index] = $node;
+            }
+
+            $hook = $this->relationshipHook;
+            if ($results !== [] && $nestedSelections !== [] && $hook !== null && ! $hook->isInBatchPopulation() && $hook->isEnabled()) {
+                $results = $this->silent(fn () => $hook->populateDocuments($results, $collection, $hook->getFetchDepth(), $nestedSelections, true));
             }
 
             $results = $this->decorateDocuments(Event::DocumentFind, $collection, $results);

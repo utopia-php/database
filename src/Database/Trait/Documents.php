@@ -2363,9 +2363,11 @@ trait Documents
                 } else {
                     // Each document is written whole, the shared update and its own ciphertext in one write, so no
                     // document is ever stored with one and not the other
-                    $written = [];
+                    $attempted = [];
                     try {
                         foreach ($batch as $document) {
+                            // Counted before its write, which can throw after storing the document
+                            $attempted[] = $document;
                             $documentUpdates = new Document();
                             foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
                                 $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
@@ -2380,17 +2382,17 @@ trait Documents
                                 [$document],
                                 \array_intersect_key(\array_filter($keepsPermissions), [$document->getId() => true]),
                             );
-                            $written[] = $document;
                         }
                     } catch (Throwable $error) {
-                        // Without a transaction the documents written so far stay written: their cache is retired
-                        foreach ($written as $document) {
+                        // Without a transaction what the writes stored stays stored: the cache of each document a write
+                        // reached is retired, the one whose write threw included
+                        foreach ($attempted as $document) {
                             $this->withDocumentTenant(
                                 $document,
                                 fn () => $this->advanceCollectionCacheEpoch($collection->getId(), $document->getId())
                             );
                         }
-                        $this->queueDocumentPurges($collection->getId(), $written);
+                        $this->queueDocumentPurges($collection->getId(), $attempted);
 
                         throw $error;
                     }

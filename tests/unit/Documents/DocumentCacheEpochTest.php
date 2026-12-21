@@ -355,6 +355,28 @@ final class DocumentCacheEpochTest extends TestCase
         $this->assertSame(0, $adapter->metadataReads);
     }
 
+    public function testAFailedCleanupOfAFinishedWriterIsNotCachedAsABlock(): void
+    {
+        $cache = new FailDocumentEpochMemory();
+        $adapter = new CountingMemory();
+        Unfinished::reset();
+        $database = $this->createCountedDatabase($adapter, $cache);
+        $key = $database->getCacheKeys('webhooks')[0];
+        $database->getDocument('webhooks', 'hook');
+        $this->assertSame(['owners' => []], (new Cache($cache))->loadVersioned($key.'#state')['value'], 'precondition: record exists, no writer');
+        $database->purgeCachedDocument(Database::METADATA, 'webhooks');
+        Unfinished::add($key, 'lost-reply', 60);
+        $cache->failCas = 1;
+        $database->getDocument('webhooks', 'hook');
+        $this->assertSame(0, $cache->failCas, 'precondition: the cleanup write failed');
+        $database->getDocument('webhooks', 'hook');
+        $adapter->reset();
+        for ($read = 0; $read < 3; $read++) {
+            $database->getDocument('webhooks', 'hook');
+        }
+        $this->assertSame(0, $adapter->documentReads, 'A failed cleanup with no writer registered must not keep the collection uncached');
+    }
+
     public function testAWritersBlockIsCachedWithTheDefinition(): void
     {
         $cache = new MemoryCache();
@@ -783,9 +805,22 @@ final class FailDocumentEpochMemory extends MemoryCache
 
     private bool $failingEpochReads = false;
 
+    public int $failCas = 0;
+
     private ?string $activationFailure = null;
 
     private int $activationFailures = 0;
+
+    #[\Override]
+    public function compareAndSwap(string $key, array|string $data, string $hash, string $version): string|false
+    {
+        if ($this->failCas > 0 && \str_ends_with($key, '#state')) {
+            $this->failCas--;
+            throw new \Utopia\Cache\Exception\Unavailable('Versioned cache unavailable');
+        }
+
+        return parent::compareAndSwap($key, $data, $hash, $version);
+    }
 
     public function failBlocks(bool $failing = true): void
     {

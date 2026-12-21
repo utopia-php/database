@@ -4511,8 +4511,16 @@ trait Documents
         $selected = self::selectedAttributes($selects);
         if ($isAggregation) {
             $rowIds = self::encryptedRowIds($collection, $parsed->groupBy, $joinedByAlias);
+            self::assertRowIdsReadable($parsed->groupBy, $rowIds);
         } elseif ($distinct) {
             $rowIds = self::encryptedRowIds($collection, $selected, $joinedByAlias);
+            // A wildcard selects the `$id` of what it covers, `*` of every collection the read covers
+            foreach ($rowIds as $alias => $column) {
+                if (\in_array('*', $selected, true) || ($alias !== '' && \in_array($alias.'.*', $selected, true))) {
+                    unset($rowIds[$alias]);
+                }
+            }
+            self::assertRowIdsReadable($selected, $rowIds);
         }
         $grouped = $distinct && $rowIds !== [];
 
@@ -6348,6 +6356,34 @@ trait Documents
         }
 
         return $ids;
+    }
+
+    /**
+     * A read that carries hidden `$id` columns is grouped by its groups or selections: none may be a wildcard, which
+     * cannot be grouped by, nor an attribute named as one of the hidden columns, whose value would be taken for it.
+     *
+     * @param  array<mixed>  $attributes  The attributes the read groups by or selects
+     * @param  array<string, string>  $rowIds  The hidden columns (see encryptedRowIds())
+     *
+     * @throws QueryException
+     */
+    private static function assertRowIdsReadable(array $attributes, array $rowIds): void
+    {
+        if ($rowIds === []) {
+            return;
+        }
+
+        foreach ($attributes as $attribute) {
+            if (! \is_string($attribute)) {
+                continue;
+            }
+            if ($attribute === '*' || \str_ends_with($attribute, '.*')) {
+                throw new QueryException('A distinct read of an encrypted attribute is grouped by its selections, so it cannot also select a wildcard: select the attributes, or `$id`');
+            }
+            if (\in_array($attribute, $rowIds, true)) {
+                throw new QueryException("Attribute '{$attribute}' is named as the hidden \$id column an encrypted group decodes with, so it cannot be grouped or selected with one");
+            }
+        }
     }
 
     /**

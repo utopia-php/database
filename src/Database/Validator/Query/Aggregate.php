@@ -22,7 +22,7 @@ class Aggregate extends Base
 
     /**
      * The name a grouped read returns one `$id` of each group's rows under, `__id` for the collection read and
-     * `__id_<alias>` for a join, which an encrypted group decodes with and no aggregate can take.
+     * `__id_<position>` for a join, which an encrypted group decodes with and no aggregate can take.
      */
     public const string HIDDEN_ID = '__id';
 

@@ -6263,8 +6263,9 @@ trait Documents
     /**
      * The column a grouped or distinct read returns one `$id` of each row's documents under, for each collection of
      * the read whose groups or selections name an attribute with the `encrypt` filter: `__id` for the collection
-     * read, `__id_<alias>` for a join. An encrypted value is bound to the document it is stored in, so it decodes
-     * only with that document's `$id`.
+     * read, `__id_<position>` for a join, its 0-based position among the read's joins, since an alias may hold
+     * characters or a length no aggregate alias can. An encrypted value is bound to the document it is stored in,
+     * so it decodes only with that document's `$id`.
      *
      * @param  array<mixed>  $attributes  The attributes the read groups by or selects, as its queries name them
      * @param  array<string, Document>  $joined  The collection each join alias reads
@@ -6282,6 +6283,8 @@ trait Documents
             return null;
         };
 
+        $positions = \array_flip(\array_map(\strval(...), \array_keys($joined)));
+
         $ids = [];
         foreach ($attributes as $attribute) {
             if (! \is_string($attribute) || $attribute === '') {
@@ -6292,7 +6295,7 @@ trait Documents
             if ($dot !== false) {
                 $alias = \substr($attribute, 0, $dot);
                 if (isset($joined[$alias]) && $encrypted($joined[$alias], \substr($attribute, $dot + 1)) === true) {
-                    $ids[$alias] = Aggregate::HIDDEN_ID.'_'.$alias;
+                    $ids[$alias] = Aggregate::HIDDEN_ID.'_'.$positions[$alias];
                 }
 
                 continue;
@@ -6316,7 +6319,8 @@ trait Documents
                 }
             }
             if (\count($owners) === 1 && \reset($owners)) {
-                $ids[(string) \array_key_first($owners)] = Aggregate::HIDDEN_ID.'_'.\array_key_first($owners);
+                $owner = (string) \array_key_first($owners);
+                $ids[$owner] = Aggregate::HIDDEN_ID.'_'.$positions[$owner];
             }
         }
 

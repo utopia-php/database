@@ -16,6 +16,7 @@ use Utopia\Cache\Feature\Versioned;
 use Utopia\Database\Adapter\Memory as DatabaseMemory;
 use Utopia\Database\Adapter\SQLite;
 use Utopia\Database\Attribute;
+use Utopia\Database\Cache\Mutation;
 use Utopia\Database\Cache\Query as ResultCache;
 use Utopia\Database\Cache\Unfinished;
 use Utopia\Database\Collection;
@@ -332,6 +333,44 @@ final class DocumentCacheEpochTest extends TestCase
         $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
         UncachedTwin::of($database)->updateDocument('webhooks', 'hook', new Document(['name' => 'changed']));
         $this->assertSame('updated', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A recovered cache must serve the collection again instead of blocking it until the writer times out');
+    }
+
+    public function testAnUnreadableEpochIsNotCachedAsABlock(): void
+    {
+        $cache = new FailDocumentEpochMemory();
+        $adapter = new CountingMemory();
+        $database = $this->createCountedDatabase($adapter, $cache);
+        $database->purgeCachedDocument(Database::METADATA, 'webhooks');
+        $cache->failEpochReads();
+
+        $this->assertSame('original', $database->getDocument('webhooks', 'hook')->getAttribute('name'), 'A read is served while the epoch cannot be read');
+        $cache->failEpochReads(false);
+
+        $this->assertSame('original', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        $adapter->reset();
+        for ($read = 0; $read < 3; $read++) {
+            $this->assertSame('original', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        }
+        $this->assertSame(0, $adapter->documentReads, 'One failed epoch read must not keep the collection uncached once the cache answers again');
+        $this->assertSame(0, $adapter->metadataReads);
+    }
+
+    public function testAWritersBlockIsCachedWithTheDefinition(): void
+    {
+        $cache = new MemoryCache();
+        $adapter = new CountingMemory();
+        $database = $this->createCountedDatabase($adapter, $cache);
+        $key = $database->getCacheKeys('webhooks')[0];
+        (new Mutation(new Cache($cache)))->begin($key, 'writer', 60);
+        $database->purgeCachedDocument(Database::METADATA, 'webhooks');
+
+        $this->assertSame('original', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        $adapter->reset();
+        for ($read = 0; $read < 3; $read++) {
+            $this->assertSame('original', $database->getDocument('webhooks', 'hook')->getAttribute('name'));
+        }
+        $this->assertSame(3, $adapter->documentReads, 'The documents of a collection being written must not be cached');
+        $this->assertSame(0, $adapter->metadataReads, 'The definition is cached with the block, so it is not read again for each document');
     }
 
     private function renameDocument(Database $database, string $collection, string $id, string $name): int
@@ -742,6 +781,8 @@ final class FailDocumentEpochMemory extends MemoryCache
 {
     private bool $failingBlocks = false;
 
+    private bool $failingEpochReads = false;
+
     private ?string $activationFailure = null;
 
     private int $activationFailures = 0;
@@ -749,6 +790,21 @@ final class FailDocumentEpochMemory extends MemoryCache
     public function failBlocks(bool $failing = true): void
     {
         $this->failingBlocks = $failing;
+    }
+
+    public function failEpochReads(bool $failing = true): void
+    {
+        $this->failingEpochReads = $failing;
+    }
+
+    #[\Override]
+    public function loadVersioned(string $key): array
+    {
+        if ($this->failingEpochReads && \str_ends_with($key, '#state')) {
+            throw new \Utopia\Cache\Exception\Unavailable('Versioned cache unavailable');
+        }
+
+        return parent::loadVersioned($key);
     }
 
     public function failActivations(?string $key = null): void

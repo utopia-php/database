@@ -189,7 +189,9 @@ final class MirrorReplicationTest extends TestCase
             $this->mirror->updateDocuments(
                 self::NOTES,
                 new Document(['title' => 'dated', '$createdAt' => '2000-01-01T00:00:00.000+00:00']),
-                onNext: fn () => $source->setPreserveDates(false),
+                onNext: function () use ($source): void {
+                    $source->setPreserveDates(false);
+                },
             );
         } finally {
             $source->setPreserveDates(false);

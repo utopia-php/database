@@ -346,8 +346,10 @@ trait EncryptedReadTests
 
         $this->assertCount(2, $rows);
         foreach ($rows as $row) {
-            $id = \substr((string) $row->getAttribute('secret'), -1);
-            $this->assertSame('secret-'.$id, $row->getAttribute('secret'));
+            $secret = $row->getAttribute('secret');
+            $this->assertIsString($secret);
+            $id = \substr($secret, -1);
+            $this->assertSame('secret-'.$id, $secret);
             $profile = $row->getAttribute('profile');
             $this->assertInstanceOf(Document::class, $profile);
             $this->assertSame('name-'.$id, $profile->getAttribute('name'));

@@ -3,6 +3,7 @@
 namespace Tests\E2E\Adapter\Scopes;
 
 use RuntimeException;
+use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
 use Utopia\Database\Collection;
@@ -12,6 +13,7 @@ use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\IntegerWidth;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
+use Utopia\Database\Relationship;
 use Utopia\Database\Role;
 
 /**
@@ -306,6 +308,50 @@ trait EncryptedReadTests
 
         $this->assertSame([$collection.'_b', $collection.'_c'], \array_map(static fn (Document $row): string => $row->getId(), $rest));
         $this->assertSame(['secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute('secret'), $rest));
+    }
+
+    /**
+     * A distinct read grouped for its encrypted selection still populates a related document it selects a path of,
+     * as a distinct read of plain attributes does.
+     */
+    public function testADistinctEncryptedReadPopulatesTheRelatedDocumentItSelects(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        $adapter = $database->getAdapter();
+        if (! $adapter->supports(Capability::Aggregations) || ! $adapter->hasFeature(Feature\Relationships::class) || ! $adapter->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $this->bindEncryptFilter();
+        $profiles = 'encRelP'.\substr(\uniqid(), -6);
+        $users = 'encRelU'.\substr(\uniqid(), -6);
+        $permissions = [Permission::read(Role::any()), Permission::create(Role::any()), Permission::update(Role::any())];
+        $database->createCollection(Collection::create(id: $profiles, attributes: [
+            Attribute::string(key: 'name', size: 64),
+        ], permissions: $permissions, documentSecurity: false));
+        $database->createCollection(Collection::create(id: $users, attributes: [
+            Attribute::string(key: 'secret', size: 255, filters: ['encrypt']),
+        ], permissions: $permissions, documentSecurity: false));
+        $database->createRelationship($users, Relationship::oneToOne($profiles, key: 'profile', twoWayKey: 'user'));
+
+        foreach (['a', 'b'] as $id) {
+            $database->createDocument($profiles, new Document(['$id' => 'p'.$id, 'name' => 'name-'.$id]));
+            $database->createDocument($users, new Document(['$id' => 'u'.$id, 'secret' => 'secret-'.$id, 'profile' => 'p'.$id]));
+        }
+
+        $rows = $database->find($users, [Query::distinct(), Query::select(['secret', 'profile.name'])]);
+
+        $this->assertCount(2, $rows);
+        foreach ($rows as $row) {
+            $id = \substr((string) $row->getAttribute('secret'), -1);
+            $this->assertSame('secret-'.$id, $row->getAttribute('secret'));
+            $profile = $row->getAttribute('profile');
+            $this->assertInstanceOf(Document::class, $profile);
+            $this->assertSame('name-'.$id, $profile->getAttribute('name'));
+        }
     }
 
     public function testJoinDecodesSelectedEncryptedAttributeWithTheJoinedId(): void

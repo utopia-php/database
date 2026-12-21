@@ -235,6 +235,46 @@ trait EncryptedReadTests
         }
     }
 
+    /**
+     * A join alias may hold a hyphen and be 63 characters long: the hidden `$id` an encrypted group or
+     * selection of that join decodes with is named apart from the alias, so it stays a valid aggregate alias.
+     */
+    public function testEncryptedGroupsAndSelectionsDecodeUnderAnyJoinAlias(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations) || ! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'encJal'.\substr(\uniqid(), -6);
+        $this->createEncryptedCollection($database, $collection);
+
+        foreach (['note-items', \str_repeat('n', 63)] as $alias) {
+            $rows = $database->aggregate($collection, [
+                Query::join($collection, $alias, [Query::on('owner', '$id')]),
+                Query::count('*', 'total'),
+                Query::groupBy(['label', $alias.'.secret']),
+            ]);
+
+            $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_column($rows, $alias.'.secret'), $alias);
+            foreach ($rows as $row) {
+                $this->assertEqualsCanonicalizing(['label', $alias.'.secret', 'total'], \array_keys($row), $alias);
+            }
+
+            $rows = $database->find($collection, [
+                Query::join($collection, $alias, [Query::on('owner', '$id')]),
+                Query::distinct(),
+                Query::select(['label', $alias.'.secret']),
+            ]);
+
+            $this->assertCount(3, $rows, $alias);
+            $this->assertEqualsCanonicalizing(['secret-a', 'secret-b', 'secret-c'], \array_map(static fn (Document $row): mixed => $row->getAttribute($alias.'.secret'), $rows), $alias);
+        }
+    }
+
     public function testJoinDecodesSelectedEncryptedAttributeWithTheJoinedId(): void
     {
         /** @var Database $database */

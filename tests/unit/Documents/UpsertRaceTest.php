@@ -538,6 +538,20 @@ final class UpsertRaceTest extends TestCase
         $this->assertStored($database, 'abc', 1, 'active');
     }
 
+    public function testADocumentRenamedToAnotherIdAfterTheExistenceReadIsLeftAsItIs(): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $this->seed($database, ['player']);
+        $fired = false;
+        $this->afterExistenceRead($engine, fn (): Document => $peer->updateDocument(self::COLLECTION, 'player', new Document([Document::ID => 'retired'])), $fired);
+
+        $this->assertSame(1, $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'player', 'score' => 2])]));
+
+        $this->assertSame(1, $database->getDocument(self::COLLECTION, 'retired')->getAttribute('score'), 'The upsert named another document');
+        $this->assertSame(2, $database->getDocument(self::COLLECTION, 'player')->getAttribute('score'));
+        $this->assertSame(2, $database->count(self::COLLECTION));
+    }
+
     /**
      * @param  Closure(Database, Document, string=): void  $upsert
      */

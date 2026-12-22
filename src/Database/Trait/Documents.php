@@ -2731,10 +2731,9 @@ trait Documents
      * fails the batch: when the failed write ran in a transaction, which rolls the whole batch back, the batch then
      * runs again, finding it stored, at most CREATE_RETRIES times. Without a transaction, as on a standalone MongoDB
      * server, the writes before it stay applied, so running them again could apply an increase twice: the failure
-     * is thrown instead. Returns the
-     * changes written and whether any has an operator, the written documents, the identities the batch resolved, the
-     * stored documents left unchanged, and each document as prepared, or the stored document it left unchanged, the
-     * changes and the documents by the key of the given document.
+     * is thrown instead. Returns the changes written and whether any has an operator, the written documents, the
+     * identities the batch resolved, the stored documents left unchanged, and each document as prepared, or the
+     * stored document it left unchanged, the changes and the documents by the key of the given document.
      *
      * @param  Adapter&Feature\Upserts  $adapter  The adapter, which has the feature itself or through the adapters it delegates to
      * @param  array<int|string, Document>  $input
@@ -3253,9 +3252,9 @@ trait Documents
 
     /**
      * Lock the stored documents an upsert batch found until the transaction it runs in ends, and read them as
-     * locked, to merge onto. The rows are locked by their sequences, in ascending order, so that two batches of the same
-     * documents wait for each other instead of deadlocking, and a concurrent change of an id's spelling is kept; a row gone since, or replaced under its id, is not matched, so
-     * its document is created.
+     * locked, to merge onto. The rows are locked by their sequences, in ascending order, so that two batches of the
+     * same documents wait for each other instead of deadlocking, and a concurrent change of an id's spelling is kept.
+     * A row gone since, replaced under its id, or renamed to another id is not matched, so its document is created.
      *
      * @param  array<string, Document>  $stored  The stored documents, by the upsertKey() of the document requesting each
      * @return array<string, array{Document, Document}> Each locked stored document with its relationships populated,
@@ -3298,9 +3297,20 @@ trait Documents
         foreach ($stored as $requested => $document) {
             $tenant = $perTenant ? $document->getTenant() : null;
             $locked = ($tenant === null ? '' : (string) $tenant)."\0".$document->getSequence();
-            if (isset($rows[$locked])) {
-                $existing[$requested] = [$populated[$locked], $rows[$locked]];
+            $row = $rows[$locked] ?? null;
+            if ($row === null) {
+                continue;
             }
+
+            if ($row->getId() !== $document->getId()) {
+                // Only the engine can tell another spelling of the id from another id
+                $named = $this->skipRelationships(fn (): array => $this->readToUpsert($collection, Document::ID, [$document->getId()], $tenant, true));
+                if (! \in_array((string) $row->getSequence(), \array_map(static fn (Document $found): string => (string) $found->getSequence(), $named), true)) {
+                    continue;
+                }
+            }
+
+            $existing[$requested] = [$populated[$locked], $row];
         }
 
         return $existing;

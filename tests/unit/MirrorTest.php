@@ -726,6 +726,29 @@ class MirrorTest extends TestCase
         $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty());
     }
 
+    public function testBatchesReplayedAtTheEnclosingCommitKeepTheAuthorizationTheyWereWrittenUnder(): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $mirror->updateCollection(self::COLLECTION, new CollectionUpdate(permissions: [Permission::read(Role::any())]));
+        $this->refuseUpsert($source, 2);
+
+        $mirror->withTransaction(function () use ($mirror, $source): void {
+            try {
+                $source->getAuthorization()->skip(fn (): int => $mirror->upsertDocuments(self::COLLECTION, [
+                    new Document([Document::ID => 'first', 'title' => 'renamed']),
+                    new Document([Document::ID => 'refused', 'title' => 'refused']),
+                ], batchSize: 1));
+                $this->fail('The engine refuses the second batch');
+            } catch (LimitException) {
+            }
+        });
+
+        $this->assertSame('renamed', $source->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertSame('renamed', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+    }
+
     public function testAnUnchangedUpsertTheCallerCannotReadReplaysTheIdTheSourceStores(): void
     {
         $source = self::sqlite();

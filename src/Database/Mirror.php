@@ -1427,7 +1427,12 @@ class Mirror extends Database
                 $accepted = \array_slice($written->getArrayCopy(), 0, $committed);
                 $replay = fn () => $this->replicateUpserts($collection, \array_slice($given, 0, $committed), $accepted, $batchSize, $increase);
                 // The caller can still commit the batches before the failed one, or roll them back
-                $this->source->getAdapter()->inTransaction() ? $this->source->onceCommitted($replay) : $replay();
+                if ($this->source->getAdapter()->inTransaction()) {
+                    $snapshot = $this->source->snapshot();
+                    $this->source->onceCommitted(fn () => $this->source->withSnapshot($snapshot, $replay));
+                } else {
+                    $replay();
+                }
             }
 
             throw $error;

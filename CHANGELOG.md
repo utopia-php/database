@@ -10,8 +10,8 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
   so a write to an attribute the upsert leaves out is kept. The rows are locked by primary key, so no other row, in
   shared tables no other tenant's, is locked.
 - An upsert's create is a plain insert. When another writer created the document first, the batch runs again and merges
-  onto it, at most twice. It never merges onto a document that only holds the same unique value: that fails with
-  `Exception\Unique` on every engine.
+  onto it, at most twice. An upsert whose unique value belongs to another document now fails with the unique-value
+  error (409).
 - A mirrored upsert hands the destination only the attributes it was given, under the stored id.
 
 ### Changed

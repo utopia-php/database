@@ -3752,6 +3752,15 @@ trait DocumentTests
             },
             fn (mixed $value): mixed => $value,
         );
+        $database->addFilter(
+            'readsCleared',
+            function (mixed $value, Document $document): string {
+                $cleared = $document->getAttribute('cleared');
+
+                return (\is_scalar($value) ? (string) $value : '').':'.(\is_string($cleared) ? $cleared : 'null');
+            },
+            fn (mixed $value): mixed => $value,
+        );
 
         $collection = 'perDocumentSibling';
         $database->getAuthorization()->cleanRoles();
@@ -3763,6 +3772,7 @@ trait DocumentTests
             Attribute::string(key: 'cleared', size: 100, default: 'fallback', filters: ['readsSecret']),
             Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
             Attribute::string(key: 'label', size: 100, filters: ['readsSecret']),
+            Attribute::string(key: 'state', size: 100, filters: ['readsCleared']),
         ], permissions: [
             Permission::read(Role::any()),
             Permission::create(Role::any()),
@@ -3776,6 +3786,7 @@ trait DocumentTests
                 'cleared' => 'before',
                 'secret' => 'old',
                 'label' => 'before',
+                'state' => 'before',
             ]));
         }
 
@@ -3784,6 +3795,7 @@ trait DocumentTests
             'cleared' => null,
             'secret' => 'new',
             'label' => 'after',
+            'state' => 'after',
         ])));
 
         foreach (['doc0', 'doc1'] as $id) {
@@ -3792,6 +3804,7 @@ trait DocumentTests
             $this->assertNull($document->getAttribute('cleared'));
             $this->assertSame('new@'.$id, $document->getAttribute('secret'));
             $this->assertSame('after:new@'.$id, $document->getAttribute('label'));
+            $this->assertSame('after:null', $document->getAttribute('state'));
         }
     }
 

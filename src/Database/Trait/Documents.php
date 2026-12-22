@@ -2344,7 +2344,8 @@ trait Documents
 
                     $document = $new;
 
-                    $encoded = $this->encode($collection, $document);
+                    // A null the update sets is stored as null, so a filter that reads it must not find a default
+                    $encoded = $this->encode($collection, $document, applyDefaults: $ownKeys === []);
 
                     if ($validator !== null && $ownKeys !== []) {
                         $ownValues = new Document(\array_intersect_key($encoded->getArrayCopy(), $ownKeys));

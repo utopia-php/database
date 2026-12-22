@@ -1220,6 +1220,28 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
     }
 
     #[\Override]
+    protected function executeUpsertBatch(
+        string $name,
+        array $changes,
+        array $spatialAttributes,
+        string $attribute,
+        array $operators,
+        array $attributeDefaults,
+        bool $hasOperators
+    ): void {
+        try {
+            parent::executeUpsertBatch($name, $changes, $spatialAttributes, $attribute, $operators, $attributeDefaults, $hasOperators);
+        } catch (PDOException $e) {
+            // Raised by getConflictGuardExpression(). Any other statement keeps this error.
+            if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {
+                throw new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
+            }
+
+            throw $e;
+        }
+    }
+
+    #[\Override]
     protected function getConflictTenantExpression(string $column): string
     {
         $quoted = $this->quote($this->filter($column));
@@ -1676,11 +1698,6 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
             }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);
-        }
-
-        // Raised by getConflictGuardExpression().
-        if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {
-            return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
         }
 
         if (($e->getCode() === '22001' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1406) ||

@@ -9,6 +9,7 @@ use Throwable;
 use Utopia\Cache\Adapter\None as NoneCacheAdapter;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Feature;
+use Utopia\Database\Adapter\MariaDB;
 use Utopia\Database\Adapter\Memory;
 use Utopia\Database\Adapter\Mongo;
 use Utopia\Database\Adapter\MySQL;
@@ -6281,6 +6282,23 @@ trait DocumentTests
         $this->assertSame(2, $db->upsertDocuments($collection, [$row('third', 'c', 30), $row('fourth', 'd', 4)]));
         $this->assertSame(30, $db->getDocument($collection, 'third')->getAttribute('num'));
         $this->assertSame('a', $db->getDocument($collection, 'first')->getAttribute('slug'));
+    }
+
+    public function testRawQueryKeepsItsOwnSubqueryError(): void
+    {
+        $adapter = $this->getDatabase()->getAdapter();
+        if (! $adapter instanceof MariaDB) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        try {
+            $adapter->rawQuery('SELECT (SELECT 1 UNION ALL SELECT 2)');
+            $this->fail('A subquery of two rows was accepted');
+        } catch (PDOException $e) {
+            $this->assertSame(1242, $e->errorInfo[1] ?? null);
+        }
     }
 
     public function testUpsertDuplicateIds(): void

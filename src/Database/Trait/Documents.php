@@ -2209,19 +2209,25 @@ trait Documents
         $updatedAt = $updates->getUpdatedAt();
         $updates[Document::UPDATED_AT] = ($updatedAt === null || ! $this->datePreservation()->get()) ? DateTime::now() : $updatedAt;
 
-        // Encrypted attributes in this update: each document gets its own ciphertext, bound to it, so they are left
-        // out of the shared encoding and written per document. A null is never encrypted, so it stays shared.
-        $encryptedKeys = [];
+        // An update that sets an encrypted attribute gives each document its own ciphertext, bound to it. A filter of
+        // another attribute may read that attribute, so every filtered attribute of such an update is left out of the
+        // shared encoding and written per document. A null is never filtered, so it stays shared.
+        $filteredKeys = [];
+        $encrypts = false;
         foreach ($collection->attributes() as $attribute) {
             $value = $updates->getAttribute($attribute->key);
 
-            if (\in_array('encrypt', $attribute->filters, true) && $updates->offsetExists($attribute->key) && $value !== null && ! ($value instanceof Operator)) {
-                $encryptedKeys[$attribute->key] = true;
+            if ($attribute->filters === [] || $value === null || $value instanceof Operator) {
+                continue;
             }
+
+            $filteredKeys[$attribute->key] = true;
+            $encrypts = $encrypts || \in_array('encrypt', $attribute->filters, true);
         }
+        $ownKeys = $encrypts ? $filteredKeys : [];
 
         $decodedUpdates = clone $updates;
-        foreach (\array_keys($encryptedKeys) as $key) {
+        foreach (\array_keys($ownKeys) as $key) {
             $updates->removeAttribute($key);
         }
         $updates = $this->encode(
@@ -2254,7 +2260,7 @@ trait Documents
         $selections = $this->validateSelections($collection, $parsed->selections);
         $decodedKeys = $selections === []
             ? []
-            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData)), ...\array_keys($encryptedKeys)]));
+            : \array_values(\array_unique([...$selections, ...\array_map(\strval(...), \array_keys($adapterData)), ...\array_keys($ownKeys)]));
         $adapterUpdates = $this->castBefore($collection, new Document($adapterData));
 
         $originalLimit = $limit;
@@ -2293,7 +2299,7 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $encryptedKeys, $validator, &$batch, $found, $currentPermissions) {
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, $ownKeys, $validator, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;
@@ -2340,10 +2346,10 @@ trait Documents
 
                     $encoded = $this->encode($collection, $document);
 
-                    if ($validator !== null && $encryptedKeys !== []) {
-                        $ciphertexts = new Document(\array_intersect_key($encoded->getArrayCopy(), $encryptedKeys));
+                    if ($validator !== null && $ownKeys !== []) {
+                        $ownValues = new Document(\array_intersect_key($encoded->getArrayCopy(), $ownKeys));
 
-                        if (! $validator->isValid($ciphertexts)) {
+                        if (! $validator->isValid($ownValues)) {
                             throw new StructureException($validator->getDescription());
                         }
                     }
@@ -2353,7 +2359,7 @@ trait Documents
 
                 $this->captureBatchPreimages($collection, $found);
 
-                if ($encryptedKeys === []) {
+                if ($ownKeys === []) {
                     $this->adapter->updateDocuments(
                         $collection,
                         $adapterUpdates,
@@ -2361,7 +2367,7 @@ trait Documents
                         \array_filter($keepsPermissions),
                     );
                 } else {
-                    // Each document is written whole, the shared update and its own ciphertext in one write, so no
+                    // Each document is written whole, the shared update and its own values in one write, so no
                     // document is ever stored with one and not the other
                     $attempted = [];
                     try {
@@ -2372,7 +2378,7 @@ trait Documents
                             foreach ($adapterUpdates->getArrayCopy() as $key => $value) {
                                 $documentUpdates->setAttribute($key, $value instanceof Operator ? clone $value : $value);
                             }
-                            foreach (\array_keys($encryptedKeys) as $key) {
+                            foreach (\array_keys($ownKeys) as $key) {
                                 $documentUpdates->setAttribute($key, $document->getAttribute($key));
                             }
 

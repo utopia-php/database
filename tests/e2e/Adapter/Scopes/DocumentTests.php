@@ -3723,6 +3723,78 @@ trait DocumentTests
         $this->assertSame('before', $untouched->getAttribute('name'));
     }
 
+    /**
+     * A filter is given the document it encodes for: beside an encrypted attribute, another attribute's filter reads
+     * that attribute in each document, as it does in a single update.
+     */
+    public function testUpdateDocumentsEncodesFiltersThatReadAnEncryptedAttribute(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+
+        if (! $this->supportsBulkWrites()) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $database->addFilter(
+            'encrypt',
+            fn (mixed $value, Document $document): string => (\is_scalar($value) ? (string) $value : '').'@'.$document->getId(),
+            fn (mixed $value): mixed => $value,
+        );
+        $database->addFilter(
+            'readsSecret',
+            function (mixed $value, Document $document): string {
+                $secret = $document->getAttribute('secret');
+
+                return (\is_scalar($value) ? (string) $value : '').':'.(\is_string($secret) ? $secret : 'missing');
+            },
+            fn (mixed $value): mixed => $value,
+        );
+
+        $collection = 'perDocumentSibling';
+        $database->getAuthorization()->cleanRoles();
+        $database->getAuthorization()->addRole(Role::any()->toString());
+
+        // 'hint' is encoded before 'secret' and reads its given value; 'label' is encoded after and reads its encoding
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'hint', size: 100, filters: ['readsSecret']),
+            Attribute::string(key: 'cleared', size: 100, default: 'fallback', filters: ['readsSecret']),
+            Attribute::string(key: 'secret', size: 100, filters: ['encrypt']),
+            Attribute::string(key: 'label', size: 100, filters: ['readsSecret']),
+        ], permissions: [
+            Permission::read(Role::any()),
+            Permission::create(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+
+        foreach (['doc0', 'doc1'] as $id) {
+            $database->createDocument($collection, new Document([
+                '$id' => $id,
+                'hint' => 'before',
+                'cleared' => 'before',
+                'secret' => 'old',
+                'label' => 'before',
+            ]));
+        }
+
+        $this->assertSame(2, $database->updateDocuments($collection, new Document([
+            'hint' => 'after',
+            'cleared' => null,
+            'secret' => 'new',
+            'label' => 'after',
+        ])));
+
+        foreach (['doc0', 'doc1'] as $id) {
+            $document = $database->getDocument($collection, $id);
+            $this->assertSame('after:new', $document->getAttribute('hint'));
+            $this->assertNull($document->getAttribute('cleared'));
+            $this->assertSame('new@'.$id, $document->getAttribute('secret'));
+            $this->assertSame('after:new@'.$id, $document->getAttribute('label'));
+        }
+    }
+
     public function testUpdateDocumentsChecksEachDocumentsOwnEncodingSize(): void
     {
         /** @var Database $database */

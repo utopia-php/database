@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
+  deletes do.
+
+## 10.5.6
+
+### Changed
+
+- A MariaDB, MySQL or PostgreSQL commit whose result is unknown is reported as `Exception\Unconfirmed` instead of
+  repeated, as on MongoDB. A commit the engine rolled back, or one that was never sent, still runs again.
+
+## 10.5.5
+
 Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwrite/appwrite/issues/12960)).
 
 ### Fixed
@@ -13,11 +27,6 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
   onto it, at most twice. An upsert whose unique value belongs to another document now fails with the unique-value
   error (409).
 - A mirrored upsert hands the destination only the attributes it was given, under the stored id.
-
-### Added
-
-- `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
-  deletes do.
 
 ### Changed
 

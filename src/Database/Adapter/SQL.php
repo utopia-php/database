@@ -41,6 +41,7 @@ use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Transaction as TransactionException;
+use Utopia\Database\Exception\Unconfirmed as UnconfirmedException;
 use Utopia\Database\Hook\Tenancy;
 use Utopia\Database\Operator;
 use Utopia\Database\OperatorType;
@@ -80,6 +81,8 @@ use Utopia\Query\Schema\Table\PostgreSQL as PostgresTable;
 
 abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQuery, Feature\QueryBuilder, Feature\Relationships, Feature\Upserts
 {
+    private const string UNCONFIRMED_COMMIT = 'Failed to commit transaction: the commit could not be confirmed';
+
     /**
      * remapRow() drops every column with this prefix from every row it reads. filter() strips `$` from
      * every column name and a join alias cannot hold one, so only the columns an emulated full outer
@@ -366,6 +369,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         return true;
     }
 
+    /**
+     * @throws TransactionException If nothing was committed.
+     * @throws UnconfirmedException If the commit was sent but its result could not be confirmed.
+     */
     #[\Override]
     public function commitTransaction(): bool
     {
@@ -385,18 +392,38 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return true;
         }
 
+        $driver = $this->getDriver();
+        // The driver refuses this COMMIT before it is sent
+        $unsent = $driver instanceof DatabasePDO && $driver->hasLostTransaction();
+
         try {
-            $result = $this->getDriver()->commit();
-            $this->inTransaction = 0;
-        } catch (PDOException $e) {
-            throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            $committed = $driver->commit();
+        } catch (Throwable $e) {
+            if ($e instanceof PDOException && ($unsent || self::isRolledBack($e))) {
+                throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            }
+
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT, previous: $e);
         }
 
-        if (! $result) {
-            throw new TransactionException('Failed to commit transaction');
+        if (! $committed) {
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT);
         }
 
-        return $result;
+        $this->inTransaction = 0;
+
+        return true;
+    }
+
+    /**
+     * Whether the engine answered that it rolled the transaction back: SQLSTATE class 40, such as a deadlock or a
+     * serialization failure, except 40003, which leaves the result open.
+     */
+    private static function isRolledBack(PDOException $error): bool
+    {
+        $state = $error->errorInfo[0] ?? $error->getCode();
+
+        return \is_string($state) && \str_starts_with($state, '40') && $state !== '40003';
     }
 
     #[\Override]

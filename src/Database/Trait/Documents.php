@@ -2465,8 +2465,9 @@ trait Documents
      * inside an enclosing transaction the batches belong to it, and its rollback discards them. A given document
      * without an id is given one at once. Once its batch has committed, or the enclosing transaction has, each given
      * document holds what was written, or the stored document when it changed nothing; an attribute increased by
-     * $increase holds the amount it was increased by. A commit that cannot be confirmed, or a transaction begun on
-     * the adapter, whose commit the database does not see, leaves the given documents as given.
+     * $increase holds the amount it was increased by, and one given an operator still holds an operator, not the
+     * value it resolved to. A commit that cannot be confirmed, or a transaction begun on the adapter, whose commit
+     * the database does not see, leaves the given documents as given.
      *
      * @param  string  $collection  The collection identifier
      * @param  array<Document>  $documents  The documents to create or update
@@ -2613,9 +2614,9 @@ trait Documents
         $resolved = [];
         $written = 0;
         foreach ($batches as $input) {
-            [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $given, $internalKeys, $declaredKeys, $time, $increase, $resolved);
-            $resolved += \array_flip($seen);
             $written += \count($input);
+            [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $given, $internalKeys, $declaredKeys, $time, $increase, $resolved, $written, $onBatch);
+            $resolved += \array_flip($seen);
 
             if ($onBatch !== null) {
                 $onBatch($written, $working);
@@ -2742,6 +2743,11 @@ trait Documents
      * @param  array<string, int>  $internalKeys
      * @param  array<string, int>  $declaredKeys
      * @param  array<int|string, int>  $resolved  The identities of the stored documents the earlier batches resolved
+     * @param  int  $count  How many documents the batches hold up to and including this one
+     * @param  (callable(int $written, array<int|string, Document> $documents): void)|null  $onBatch  Told of the batch
+     *                                                                                              here only when the
+     *                                                                                              call fails though
+     *                                                                                              the batch committed
      * @return array{array<int|string, Change>, bool, array<Document>, list<string>, list<Document>, array<int|string, Document>}
      *
      * @throws Throwable
@@ -2756,6 +2762,8 @@ trait Documents
         string $time,
         ?string $increase,
         array $resolved,
+        int $count,
+        ?callable $onBatch,
     ): array {
         $failure = null;
         /** @var array{written: array<int|string, Document>, changed: array<int|string, Change>}|null $committed */
@@ -2860,6 +2868,9 @@ trait Documents
                     $written = $committed['written'];
                     foreach (\array_keys($committed['changed']) as $key) {
                         $written[$key] = $this->decode($collection, $this->castAfterDocument($collection, clone $written[$key]));
+                    }
+                    if ($onBatch !== null) {
+                        $onBatch($count, $written);
                     }
                     $this->returnWritten($given, $written);
                 }

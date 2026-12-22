@@ -600,9 +600,12 @@ final class UpsertRaceTest extends TestCase
         $this->seed($database, ['player']);
         $operator = Operator::stringConcat('!');
 
-        $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'player', 'status' => $operator])]);
+        $document = new Document([Document::ID => 'player', 'status' => $operator]);
+
+        $database->upsertDocuments(self::COLLECTION, [$document]);
 
         $this->assertSame('', $operator->getAttribute(), 'The given operator is not named after its attribute');
+        $this->assertInstanceOf(Operator::class, $document->getAttribute('status'), 'The given document holds an operator, not what it resolved to');
         $this->assertStored($database, 'player', 1, 'active!');
     }
 

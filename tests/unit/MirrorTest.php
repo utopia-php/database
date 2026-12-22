@@ -10,6 +10,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Swoole\Runtime;
+use Tests\Unit\Event\FailingLifecycle;
 use Tests\Unit\Event\RecordingLifecycle;
 use Tests\Unit\Support\CountingMemory;
 use Tests\Unit\Support\ScopedDatabase;
@@ -695,7 +696,7 @@ class MirrorTest extends TestCase
     }
 
     #[DataProvider('outcomes')]
-    public function testBatchesBeforeAFailedOneReachTheDestinationOnlyWhenTheEnclosingTransactionCommits(bool $commits, string $title): void
+    public function testBatchesBeforeAFailedOneInAnEnclosingTransactionAreNotReplicated(bool $commits, string $title): void
     {
         $source = self::sqlite();
         $destination = self::sqlite();
@@ -703,16 +704,8 @@ class MirrorTest extends TestCase
         $this->refuseUpsert($source, 2);
 
         try {
-            $mirror->withTransaction(function () use ($mirror, $destination, $commits): void {
-                try {
-                    $mirror->upsertDocuments(self::COLLECTION, [
-                        new Document([Document::ID => 'first', 'title' => 'renamed']),
-                        new Document([Document::ID => 'refused', 'title' => 'refused']),
-                    ], batchSize: 1);
-                    $this->fail('The engine refuses the second batch');
-                } catch (LimitException) {
-                }
-                $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+            $mirror->withTransaction(function () use ($mirror, $commits): void {
+                $this->upsertUntilRefused($mirror, 'renamed');
 
                 if (! $commits) {
                     throw new ConflictException('Rolled back');
@@ -722,31 +715,64 @@ class MirrorTest extends TestCase
         }
 
         $this->assertSame($title, $source->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
-        $this->assertSame($title, $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
         $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty());
     }
 
-    public function testBatchesReplayedAtTheEnclosingCommitKeepTheAuthorizationTheyWereWrittenUnder(): void
+    public function testAWriteAfterACaughtBatchFailureStaysTheLastOneOnTheDestination(): void
     {
         $source = self::sqlite();
         $destination = self::sqlite();
         $mirror = $this->seed(new Mirror($source, $destination));
-        $mirror->updateCollection(self::COLLECTION, new CollectionUpdate(permissions: [Permission::read(Role::any())]));
         $this->refuseUpsert($source, 2);
 
-        $mirror->withTransaction(function () use ($mirror, $source): void {
-            try {
-                $source->getAuthorization()->skip(fn (): int => $mirror->upsertDocuments(self::COLLECTION, [
-                    new Document([Document::ID => 'first', 'title' => 'renamed']),
-                    new Document([Document::ID => 'refused', 'title' => 'refused']),
-                ], batchSize: 1));
-                $this->fail('The engine refuses the second batch');
-            } catch (LimitException) {
-            }
+        $mirror->withTransaction(function () use ($mirror): void {
+            $this->upsertUntilRefused($mirror, 'earlier');
+            $mirror->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'first', 'title' => 'later'])]);
         });
+
+        $this->assertSame('later', $source->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertSame('later', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+    }
+
+    public function testABatchWhosePurgeListenerFailsAfterTheCommitIsReplicated(): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $source->addHook(new FailingLifecycle(Event::DocumentPurge, new LimitException('A purge listener failed')));
+
+        try {
+            $mirror->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'first', 'title' => 'renamed']),
+                new Document([Document::ID => 'unreached', 'title' => 'unreached']),
+            ], batchSize: 1);
+            $this->fail('The purge listener fails the call');
+        } catch (LimitException $error) {
+            $this->assertSame('A purge listener failed', $error->getMessage());
+        }
 
         $this->assertSame('renamed', $source->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
         $this->assertSame('renamed', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertTrue($source->getDocument(self::COLLECTION, 'unreached')->isEmpty());
+        $this->assertTrue($destination->getDocument(self::COLLECTION, 'unreached')->isEmpty());
+    }
+
+    /**
+     * Upsert the seeded document as $title in one batch, then a document the engine refuses in the next.
+     */
+    private function upsertUntilRefused(Mirror $mirror, string $title): void
+    {
+        try {
+            $mirror->upsertDocuments(self::COLLECTION, [
+                new Document([Document::ID => 'first', 'title' => $title]),
+                new Document([Document::ID => 'refused', 'title' => 'refused']),
+            ], batchSize: 1);
+        } catch (LimitException) {
+            return;
+        }
+
+        $this->fail('The engine refuses the second batch');
     }
 
     public function testAnUnchangedUpsertTheCallerCannotReadReplaysTheIdTheSourceStores(): void

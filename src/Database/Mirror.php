@@ -1423,16 +1423,11 @@ class Mirror extends Database
         try {
             $modified = $this->source->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase, $track);
         } catch (Throwable $error) {
-            if ($committed > 0) {
+            // In an open transaction the batches before the failed one can still be rolled back, and replaying them at
+            // its commit would overwrite what the caller writes to the same documents until then
+            if ($committed > 0 && ! $this->source->getAdapter()->inTransaction()) {
                 $accepted = \array_slice($written->getArrayCopy(), 0, $committed);
-                $replay = fn () => $this->replicateUpserts($collection, \array_slice($given, 0, $committed), $accepted, $batchSize, $increase);
-                // The caller can still commit the batches before the failed one, or roll them back
-                if ($this->source->getAdapter()->inTransaction()) {
-                    $snapshot = $this->source->snapshot();
-                    $this->source->onceCommitted(fn () => $this->source->withSnapshot($snapshot, $replay));
-                } else {
-                    $replay();
-                }
+                $this->replicateUpserts($collection, \array_slice($given, 0, $committed), $accepted, $batchSize, $increase);
             }
 
             throw $error;

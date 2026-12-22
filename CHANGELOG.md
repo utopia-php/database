@@ -30,6 +30,7 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
 ### Known limits
 
 - Redis has no row locks: an upsert there can still overwrite an update that lands between its read and its write.
+- A standalone MongoDB server has no transactions, so an upsert there can do the same.
 
 ## 10.5.1
 

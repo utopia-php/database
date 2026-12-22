@@ -3917,7 +3917,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string, Operator>  $operators  Operator map keyed by attribute name
      * @param  array<string, mixed>  $attributeDefaults  Attribute default values
      *
-     * @throws DatabaseException
+     * @throws DatabaseException|PDOException
      */
     protected function executeUpsertBatch(
         string $name,
@@ -4027,7 +4027,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             ));
         }
 
+        $guard = $this->getConflictGuardExpression();
+        if ($guard !== null) {
+            // Assigned first, so the row is checked before any column changes.
+            $updateColumns = [Storage::UID, ...$updateColumns];
+        }
+
         $builder->onConflict($conflictKeys, $updateColumns);
+
+        if ($guard !== null) {
+            $builder->conflictSetRaw(Storage::UID, $guard);
+        }
 
         // conflictSetRaw() takes the column names given to onConflict(); the expression methods quote their own.
         if (! empty($attribute)) {
@@ -4053,6 +4063,9 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
         } elseif ($this->sharedTables) {
             foreach ($updateColumns as $column) {
+                if ($column === Storage::UID) {
+                    continue;
+                }
                 $builder->conflictSetRaw($column, $this->getConflictTenantExpression($column));
             }
         }
@@ -7071,6 +7084,16 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     protected function insertRequiresAlias(): bool
     {
         return false;
+    }
+
+    /**
+     * The value an upsert's conflict clause assigns to the document ID: the ID
+     * itself when the matched row is the upserted document, an error otherwise.
+     * Null where the clause names its conflict columns and matches no other row.
+     */
+    protected function getConflictGuardExpression(): ?string
+    {
+        return null;
     }
 
     /**

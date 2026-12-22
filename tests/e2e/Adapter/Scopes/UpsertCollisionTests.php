@@ -3,11 +3,13 @@
 namespace Tests\E2E\Adapter\Scopes;
 
 use Closure;
+use Utopia\Database\Adapter\SQL;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
+use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Unique as UniqueException;
@@ -111,6 +113,62 @@ trait UpsertCollisionTests
         });
 
         $this->assertSame(['a' => ['a', 5, 'kept']] + $before, $this->colliding($database));
+    }
+
+    /**
+     * Shared tables hold every tenant's documents under the same ids, stored between each other. While an upsert holds
+     * its locks, a second connection asks which rows are free, then writes as the other tenant.
+     */
+    public function testAnUpsertLocksNoRowOfAnotherTenant(): void
+    {
+        [$database, $other] = $this->collidingDatabases();
+        $adapter = $other->getAdapter();
+        if (! $database->hasSharedTables() || ! $adapter instanceof SQL) {
+            $this->markTestSkipped('Needs shared tables on a SQL engine.');
+        }
+
+        $tenant = (int) $database->getTenant();
+        $neighbour = $tenant + 1;
+        $definition = $database->getCollection(self::COLLIDING);
+        $database->withTenant($neighbour, static fn (): Collection => $database->createCollection($definition));
+        $rows = fn (int $from, int $to, int $num): array => \array_map(
+            fn (int $index): Document => $this->collidingRow("row{$index}", ['slug' => "row{$index}", 'num' => $num]),
+            \range($from, $to),
+        );
+        for ($from = 0; $from < 1000; $from += 50) {
+            foreach ([$tenant, $neighbour] as $owner) {
+                $database->withTenant($owner, static fn (): int => $database->createDocuments(self::COLLIDING, $rows($from, $from + 49, 1)));
+            }
+        }
+
+        $adapter->rawMutation('SET SESSION innodb_lock_wait_timeout = 1');
+        $table = "`{$other->getDatabase()}`.`{$other->getNamespace()}_".self::COLLIDING.'`';
+        $free = static fn (int $owner): int => \count($adapter->rawQuery("SELECT _id FROM {$table} FORCE INDEX (PRIMARY) WHERE _tenant = {$owner} FOR UPDATE SKIP LOCKED"));
+        $found = [];
+        $blocked = null;
+
+        $this->beforeNextUpsert($database, function () use ($other, $free, $tenant, $neighbour, &$found, &$blocked): void {
+            $found = [$free($tenant), $free($neighbour)];
+            try {
+                $other->withTenant($neighbour, function () use ($other): void {
+                    foreach (['row0', 'row500', 'row999'] as $id) {
+                        $other->updateDocument(self::COLLIDING, $id, new Document(['num' => 7]));
+                    }
+                    foreach (['aaa', 'row500a', 'zzz'] as $id) {
+                        $other->createDocument(self::COLLIDING, $this->collidingRow($id, ['slug' => $id, 'num' => 7]));
+                    }
+                });
+            } catch (DatabaseException $error) {
+                $blocked = $error->getMessage();
+            }
+        }, function () use ($database, $rows): void {
+            $this->assertSame(1000, $database->upsertDocuments(self::COLLIDING, $rows(0, 999, 2)));
+        });
+
+        $this->assertSame([1, 1000], $found, 'The upsert locks its 1,000 rows, not its tenant\'s other row and none of the other tenant');
+        $this->assertNull($blocked, 'The other tenant writes while the locks are held');
+        $this->assertSame(1000, $database->count(self::COLLIDING, [Query::equal('num', [2])]));
+        $this->assertSame(6, $other->withTenant($neighbour, static fn (): int => $other->count(self::COLLIDING, [Query::equal('num', [7])])));
     }
 
     /**

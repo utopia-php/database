@@ -419,6 +419,11 @@ trait Documents
 
     private const int CREATE_RETRIES = 2;
 
+    /**
+     * MariaDB turns a list of 1,000 values or more into a join, which can lock rows the list does not name.
+     */
+    private const int LOCK_BATCH_SIZE = 500;
+
     /** @var array<string, Aggregate> Aggregate validators of sums of declared attributes, by collection schema. */
     private array $sumValidatorCache = [];
 
@@ -2596,9 +2601,14 @@ trait Documents
             throw new DuplicateException('Duplicate document IDs found in the input array.');
         }
 
+        $batches = \array_chunk($documents, $batchSize, true);
+        if (\count($batches) > 1) {
+            $this->checkUpsert($collection, $batches, $internalKeys, $declaredKeys, $time, $increase);
+        }
+
         $resolved = [];
         $written = 0;
-        foreach (\array_chunk($documents, $batchSize, true) as $input) {
+        foreach ($batches as $input) {
             [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $internalKeys, $declaredKeys, $time, $increase, $resolved);
             $resolved += \array_flip($seen);
             $written += \count($input);
@@ -2677,6 +2687,41 @@ trait Documents
     }
 
     /**
+     * Check every document of an upsert of several batches against the stored documents, without locks, before the
+     * first batch is written: each batch commits on its own, so a document refused in a later one would leave the
+     * earlier ones written. Each batch checks its documents again as locked, so only a concurrent write can still fail
+     * a later batch.
+     *
+     * @param  list<array<int|string, Document>>  $batches
+     * @param  array<string, int>  $internalKeys
+     * @param  array<string, int>  $declaredKeys
+     *
+     * @throws Throwable
+     */
+    private function checkUpsert(
+        Collection $collection,
+        array $batches,
+        array $internalKeys,
+        array $declaredKeys,
+        string $time,
+        ?string $increase,
+    ): void {
+        $identities = [];
+        foreach ($batches as $input) {
+            $stored = $this->findDocumentsToUpsert($collection, $input, lock: false);
+            foreach ($input as $document) {
+                $old = $stored[$this->upsertKey($document)] ?? new Document();
+                $identities[] = $this->getDocumentIdentity($old->isEmpty() ? $document : $old);
+                $this->mergeUpsert($collection, self::workingCopy($document), $old, $old, $internalKeys, $declaredKeys, $time, $increase);
+            }
+        }
+
+        if (\count($identities) !== \count(\array_unique($identities))) {
+            throw new DuplicateException('Duplicate document IDs found in the input array.');
+        }
+    }
+
+    /**
      * Write one batch of an upsert in a transaction of its own, merging each document onto its stored document as
      * locked there. A document with no stored document is created, and a concurrent write that created it first
      * fails the batch: when the failed write ran in a transaction, which rolls the whole batch back, the batch then
@@ -2709,7 +2754,8 @@ trait Documents
         $failure = null;
 
         for ($attempt = 0; ; $attempt++) {
-            $stored = $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null);
+            // Populated from the locked rows instead
+            $stored = $this->skipRelationships(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null));
             if ($failure !== null && \array_intersect_key($stored, $failure->created) === []) {
                 throw $failure->duplicate;
             }
@@ -2850,7 +2896,7 @@ trait Documents
     }
 
     /**
-     * Merge a document an upsert was given onto the stored document it updates, check the caller may write it, and
+     * Merge a document an upsert was given onto the stored document it updates, relate its related documents, and
      * prepare it for the adapter.
      *
      * @param  Document  $document  A copy of the given document, which this changes
@@ -2876,6 +2922,49 @@ trait Documents
         string $time,
         ?string $increase,
     ): ?Change {
+        $document = $this->mergeUpsert($collection, $document, $old, $row, $internalKeys, $declaredKeys, $time, $increase);
+        if ($document === null) {
+            return null;
+        }
+
+        $hook = $this->relationshipHook;
+        if ($hook?->isEnabled()) {
+            $document = $this->silent(fn (): Document => $hook->afterDocumentCreate($collection, $document));
+        }
+
+        return new Change(
+            old: $this->castBefore($collection, $old),
+            new: $this->castBefore($collection, $document),
+        );
+    }
+
+    /**
+     * Merge a document an upsert was given onto the stored document it updates and check that the caller may write it
+     * and that it is valid. Writes nothing.
+     *
+     * @param  Document  $document  A copy of the given document, which this changes
+     * @param  Document  $old  The stored document, or an empty one when the document is created
+     * @param  Document  $row  The stored document with its relationships as stored, not populated
+     * @param  array<string, int>  $internalKeys
+     * @param  array<string, int>  $declaredKeys
+     * @return Document|null The encoded document to write, or null when it leaves the stored one unchanged
+     *
+     * @throws AuthorizationException
+     * @throws ConflictException
+     * @throws DatabaseException
+     * @throws StructureException
+     * @throws Throwable
+     */
+    private function mergeUpsert(
+        Collection $collection,
+        Document $document,
+        Document $old,
+        Document $row,
+        array $internalKeys,
+        array $declaredKeys,
+        string $time,
+        ?string $increase,
+    ): ?Document {
         if (! $old->isEmpty() && $old->getId() !== $document->getId()) {
             $document->setAttribute(Document::ID, $old->getId());
         }
@@ -3001,15 +3090,7 @@ trait Documents
             }
         }
 
-        $hook = $this->relationshipHook;
-        if ($hook?->isEnabled()) {
-            $document = $this->silent(fn (): Document => $hook->afterDocumentCreate($collection, $document));
-        }
-
-        return new Change(
-            old: $this->castBefore($collection, $old),
-            new: $this->castBefore($collection, $document),
-        );
+        return $document;
     }
 
     /**
@@ -3097,7 +3178,7 @@ trait Documents
             $batches[$key]['ids'][] = $document->getId();
         }
 
-        $size = \max(1, $this->maxQueryValues);
+        $size = $lock ? $this->lockSize() : \max(1, $this->maxQueryValues);
 
         $existing = [];
         foreach ($batches as $batch) {
@@ -3105,7 +3186,7 @@ trait Documents
 
             $stored = [];
             foreach (\array_chunk($ids, $size) as $chunk) {
-                foreach ($this->readToUpsert($collection, $chunk, $batch['tenant'], $lock) as $document) {
+                foreach ($this->readToUpsert($collection, Document::ID, $chunk, $batch['tenant'], $lock) as $document) {
                     $stored[$this->upsertKey($document)] = $document;
                 }
             }
@@ -3131,12 +3212,12 @@ trait Documents
             // that comes back is a variant of one of them, and only then is each missed id looked up alone.
             // A variant is among the rows the batch already read, so a batch that read none has no variant.
             foreach (\array_chunk($missed, $size, true) as $chunk) {
-                if ($this->readToUpsert($collection, \array_values($chunk), $batch['tenant'], $lock) === []) {
+                if ($this->readToUpsert($collection, Document::ID, \array_values($chunk), $batch['tenant'], $lock) === []) {
                     continue;
                 }
 
                 foreach ($chunk as $key => $id) {
-                    $variant = $this->readToUpsert($collection, [$id], $batch['tenant'], $lock)[0] ?? null;
+                    $variant = $this->readToUpsert($collection, Document::ID, [$id], $batch['tenant'], $lock)[0] ?? null;
                     if ($variant instanceof Document) {
                         $existing[$key] = $variant;
                     }
@@ -3149,8 +3230,8 @@ trait Documents
 
     /**
      * Lock the stored documents an upsert batch found until the transaction it runs in ends, and read them as
-     * locked, to merge onto. Each locked row is matched to the document that found it by its sequence, which a
-     * concurrent change of its id's spelling keeps; a row gone since, or replaced under its id, is not matched, so
+     * locked, to merge onto. The rows are locked by their sequences, in ascending order, so that two batches of the same
+     * documents wait for each other instead of deadlocking, and a concurrent change of an id's spelling is kept; a row gone since, or replaced under its id, is not matched, so
      * its document is created.
      *
      * @param  array<string, Document>  $stored  The stored documents, by the upsertKey() of the document requesting each
@@ -3169,22 +3250,26 @@ trait Documents
             $key = $tenant === null ? '' : (string) $tenant;
 
             if (! isset($batches[$key])) {
-                $batches[$key] = ['tenant' => $tenant, 'ids' => []];
+                $batches[$key] = ['tenant' => $tenant, 'sequences' => []];
             }
 
-            $batches[$key]['ids'][] = $document->getId();
+            $batches[$key]['sequences'][] = (string) $document->getSequence();
         }
 
         $rows = [];
+        $populated = [];
         foreach ($batches as $key => $batch) {
-            foreach (\array_chunk(\array_values(\array_unique($batch['ids'])), \max(1, $this->maxQueryValues)) as $chunk) {
-                foreach ($this->skipRelationships(fn (): array => $this->readToUpsert($collection, $chunk, $batch['tenant'], true)) as $document) {
-                    $rows[$key."\0".$document->getSequence()] = $document;
+            $locked = [];
+            $sequences = \array_values(\array_unique($batch['sequences']));
+            \sort($sequences);
+            foreach (\array_chunk($sequences, $this->lockSize()) as $chunk) {
+                foreach ($this->skipRelationships(fn (): array => $this->readToUpsert($collection, Document::SEQUENCE, $chunk, $batch['tenant'], true)) as $document) {
+                    $locked[$key."\0".$document->getSequence()] = $document;
                 }
             }
+            $rows += $locked;
+            $populated += $this->populateToUpsert($collection, $locked, $batch['tenant']);
         }
-
-        $populated = $this->populateToUpsert($collection, $rows);
 
         $existing = [];
         foreach ($stored as $requested => $document) {
@@ -3199,14 +3284,15 @@ trait Documents
     }
 
     /**
-     * Copies of locked rows with their relationships populated, as a read with relationships would hand them back.
+     * Copies of one tenant's locked rows with their relationships populated, as a read with relationships would hand
+     * them back: with every related document, also one the caller cannot read, and of the tenant that holds the rows.
      *
      * @param  array<string, Document>  $rows
      * @return array<string, Document> The copies, by the same keys
      *
      * @throws Throwable
      */
-    private function populateToUpsert(Collection $collection, array $rows): array
+    private function populateToUpsert(Collection $collection, array $rows, int|string|null $tenant): array
     {
         $copies = \array_map(static fn (Document $row): Document => clone $row, $rows);
 
@@ -3216,25 +3302,48 @@ trait Documents
         }
 
         $keys = \array_keys($copies);
-        $documents = $this->silent(fn () => $this->skipQueryHooks(fn () => $hook->populateDocuments(\array_values($copies), $collection, $hook->getFetchDepth())));
+        $documents = $this->readStoredFor($tenant, fn (): array => $hook->populateDocuments(\array_values($copies), $collection, $hook->getFetchDepth()));
 
         return \array_combine($keys, $documents);
     }
 
     /**
-     * @param  list<string>  $ids
+     * How many documents one locking read asks for.
+     *
+     * @return int<1, max>
+     */
+    private function lockSize(): int
+    {
+        return \max(1, \min(self::LOCK_BATCH_SIZE, $this->maxQueryValues));
+    }
+
+    /**
+     * @param  list<string>  $values
      * @return array<Document>
      *
      * @throws Throwable
      */
-    private function readToUpsert(Collection $collection, array $ids, int|string|null $tenant, bool $lock): array
+    private function readToUpsert(Collection $collection, string $attribute, array $values, int|string|null $tenant, bool $lock): array
     {
-        $read = fn (): array => $this->authorization->skip(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch($collection, [
-            Query::equal(Document::ID, $ids),
+        return $this->readStoredFor($tenant, fn (): array => $this->fetch($collection, [
+            Query::equal($attribute, $values),
             Query::limit($this->maxQueryValues),
-        ], PermissionType::Update, false, forUpdate: $lock))));
+        ], PermissionType::Update, false, forUpdate: $lock));
+    }
 
-        return $this->hasSharedTables() && $this->isTenantPerDocument() ? $this->withTenant($tenant, $read) : $read();
+    /**
+     * Run a read of what an upsert merges onto, whatever the caller may read, as the tenant that holds it.
+     *
+     * @param  Closure(): array<Document>  $read
+     * @return array<Document>
+     *
+     * @throws Throwable
+     */
+    private function readStoredFor(int|string|null $tenant, Closure $read): array
+    {
+        $unrestricted = fn (): array => $this->authorization->skip(fn (): array => $this->silent(fn (): array => $this->skipQueryHooks($read)));
+
+        return $this->hasSharedTables() && $this->isTenantPerDocument() ? $this->withTenant($tenant, $unrestricted) : $unrestricted();
     }
 
     /**

@@ -13,12 +13,17 @@ use Utopia\Cache\Cache;
 use Utopia\Database\Adapter;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
+use Utopia\Database\Collection\Update as CollectionUpdate;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
+use Utopia\Database\Exception as DatabaseException;
+use Utopia\Database\Exception\Authorization as AuthorizationException;
+use Utopia\Database\Exception\Conflict as ConflictException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Hook\Permissions;
 use Utopia\Database\Hook\Relationships;
 use Utopia\Database\Operator;
@@ -125,9 +130,9 @@ final class UpsertRaceTest extends TestCase
 
         $this->assertStored($database, 'c', 2, 'banned');
         $this->assertSame(
-            [[false, ['a', 'b']], [true, ['a', 'b']], [false, ['c']], [true, ['c']]],
+            [[false, ['a', 'b']], [false, ['c']], [false, ['a', 'b']], [true, ['a', 'b']], [false, ['c']], [true, ['c']]],
             $this->reads($engine),
-            'Each batch reads its documents once, then locks the ones it found in one more read',
+            'Every batch is checked first, then each reads its documents once and locks the ones it found in one more read',
         );
     }
 
@@ -370,14 +375,14 @@ final class UpsertRaceTest extends TestCase
         $this->assertStored($database, 'abc', 1, 'active');
     }
 
-    public function testACaseVariantOfAStoredIdInALaterBatchIsRefusedAfterTheEarlierBatchCommits(): void
+    public function testACaseVariantOfAStoredIdInALaterBatchIsRefusedBeforeAnyWrite(): void
     {
         [$database] = $this->database();
         $this->seed($database, ['abc']);
 
         $this->upsertCaseVariants($database, batchSize: 1);
 
-        $this->assertStored($database, 'abc', 2, 'active');
+        $this->assertStored($database, 'abc', 1, 'active');
     }
 
     public function testADuplicateIdFailsTheUpsertBeforeAnyBatchIsWritten(): void
@@ -661,6 +666,86 @@ final class UpsertRaceTest extends TestCase
         $this->assertStored($database, $created->getId(), 1, 'active');
     }
 
+    /**
+     * @return iterable<string, array{array<string, mixed>, class-string<DatabaseException>}>
+     */
+    public static function refusals(): iterable
+    {
+        yield 'an invalid attribute' => [[Document::ID => 'last', 'score' => 'many'], StructureException::class];
+        yield 'an update the caller may not make' => [[Document::ID => 'player', 'score' => 2], AuthorizationException::class];
+        yield 'an update of a document changed after the request' => [[Document::ID => 'player', 'score' => 2], ConflictException::class];
+    }
+
+    /**
+     * @param  array<string, mixed>  $refused
+     * @param  class-string<DatabaseException>  $expected
+     */
+    #[DataProvider('refusals')]
+    public function testADocumentRefusedInALaterBatchLeavesNoEarlierBatchWritten(array $refused, string $expected): void
+    {
+        [$database, $engine] = $this->database();
+        $this->seed($database, ['player']);
+        if ($expected === AuthorizationException::class) {
+            $database->updateCollection(self::COLLECTION, new CollectionUpdate(permissions: [Permission::create(Role::any()), Permission::read(Role::any())]));
+        }
+        $documents = [];
+        for ($index = 0; $index < Database::BATCH_SIZE; $index++) {
+            $documents[] = new Document([Document::ID => "new{$index}", 'score' => 1]);
+        }
+        $documents[] = new Document($refused);
+        $upsert = static fn (): int => $database->upsertDocuments(self::COLLECTION, $documents);
+
+        $thrown = null;
+        try {
+            $expected === ConflictException::class ? $database->withRequestTimestamp(new \DateTime('-1 hour'), $upsert) : $upsert();
+        } catch (DatabaseException $error) {
+            $thrown = $error::class;
+        }
+
+        $this->assertSame($expected, $thrown);
+        $this->assertSame(0, $engine->upserts, 'No batch reaches the engine');
+        $this->assertSame(1, $database->count(self::COLLECTION));
+        $this->assertNull($documents[0]->getUpdatedAt(), 'The given documents are left as given');
+    }
+
+    public function testAnUnchangedUpsertOfADocumentWhoseRelatedDocumentsTheCallerCannotReadIsAccepted(): void
+    {
+        [$database, $engine] = $this->relatedDatabase();
+        $this->createTeam($database);
+        $database->updateCollection(self::MEMBERS, new CollectionUpdate(permissions: [Permission::create(Role::any())]));
+
+        $given = new Document([Document::ID => self::TEAM, 'name' => 'team']);
+        $this->assertSame(0, $database->upsertDocuments(self::TEAMS, [$given]));
+        $this->assertSame(0, $engine->upserts);
+        $this->assertSame(['member'], self::ids($given->getAttribute(self::MEMBERS)));
+    }
+
+    public function testAnUnchangedUpsertHoldsTheRelatedDocumentsOfItsOwnTenant(): void
+    {
+        [$database] = $this->relatedDatabase(tenantPerDocument: true);
+        foreach ([1, 2] as $tenant) {
+            $database->withTenant($tenant, fn () => $this->createTeam($database, "member{$tenant}", $tenant));
+        }
+
+        $given = [];
+        foreach ([1, 2] as $tenant) {
+            $given[$tenant] = new Document([Document::ID => self::TEAM, Document::TENANT => $tenant, 'name' => 'team']);
+        }
+        $this->assertSame(0, $database->withTenant(3, fn (): int => $database->upsertDocuments(self::TEAMS, $given)));
+
+        foreach ([1, 2] as $tenant) {
+            $this->assertSame(["member{$tenant}"], self::ids($given[$tenant]->getAttribute(self::MEMBERS)));
+        }
+    }
+
+    private function createTeam(Database $database, string $member = 'member', ?int $tenant = null): void
+    {
+        $owner = $tenant === null ? [] : [Document::TENANT => $tenant];
+        $database->createDocument(self::TEAMS, new Document([Document::ID => self::TEAM, 'name' => 'team', self::MEMBERS => [
+            new Document([Document::ID => $member, 'name' => $member] + $owner),
+        ]] + $owner));
+    }
+
     private function assertStored(Database $database, string $id, int $score, string $status, ?int $tenant = null): void
     {
         $read = static fn (): Document => $database->getDocument(self::COLLECTION, $id);
@@ -834,11 +919,11 @@ final class UpsertRaceTest extends TestCase
     /**
      * @return array{Database, SQLite, Database}
      */
-    private function relatedDatabase(): array
+    private function relatedDatabase(bool $tenantPerDocument = false): array
     {
         $engine = SQLite::inMemory();
         $namespace = 'upsert_race_'.\uniqid();
-        $database = $this->connect($engine, $namespace, false)
+        $database = $this->connect($engine, $namespace, $tenantPerDocument)
             ->addHook(new Permissions())
             ->addHook(new Relationships());
         $database->create();
@@ -864,7 +949,7 @@ final class UpsertRaceTest extends TestCase
             onDelete: RelationshipDeleteAction::SetNull,
         ));
 
-        $peer = $this->connect($engine->peer(), $namespace, false)
+        $peer = $this->connect($engine->peer(), $namespace, $tenantPerDocument)
             ->addHook(new Permissions())
             ->addHook(new Relationships());
 

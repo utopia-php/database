@@ -35,6 +35,19 @@ final class FindForUpdateTest extends TestCase
         $this->assertStringEndsWith('FOR UPDATE', \trim($this->statements[0]), 'A locking find should end its statement with FOR UPDATE');
     }
 
+    public function testALockingFindUsesTheIndexOfTheIdsItNames(): void
+    {
+        $this->adapter()->find($this->collection(), [Query::equal(Document::SEQUENCE, ['1'])], forUpdate: true);
+        $this->adapter()->find($this->collection(), [Query::equal(Document::ID, ['a'])], forUpdate: true);
+        $this->adapter()->find($this->collection(), [Query::equal('title', ['value'])], forUpdate: true);
+        $this->adapter()->find($this->collection(), [Query::equal(Document::SEQUENCE, ['1'])]);
+
+        $this->assertStringContainsString(' FORCE INDEX (`PRIMARY`) WHERE ', $this->statements[0]);
+        $this->assertStringContainsString(' FORCE INDEX (`_uid`) WHERE ', $this->statements[1]);
+        $this->assertStringNotContainsString('FORCE INDEX', $this->statements[2]);
+        $this->assertStringNotContainsString('FORCE INDEX', $this->statements[3], 'A plain find leaves the index to the engine');
+    }
+
     public function testAPlainFindDoesNotLockItsRows(): void
     {
         $this->adapter()->find($this->collection(), [Query::equal('title', ['value'])]);

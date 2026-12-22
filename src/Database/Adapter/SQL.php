@@ -1747,10 +1747,11 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
 
             $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases);
-            if ($forUpdate && $this->supports(Capability::UpdateLock)) {
+            $locks = $forUpdate && $this->supports(Capability::UpdateLock);
+            if ($locks) {
                 $builder->forUpdate();
             }
-            $results = $this->executeSelect($builder, Event::DocumentFind, $name);
+            $results = $this->executeSelect($builder, Event::DocumentFind, $name, $locks ? $this->lockingIndex($queries) : null);
         }
 
         $documents = [];
@@ -6384,12 +6385,21 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     /**
      * @return array<int, array<string, mixed>>
      */
-    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = ''): array
+    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = '', ?string $index = null): array
     {
         try {
             $result = $builder->build();
         } catch (ValidationException|UnsupportedException $e) {
             throw new QueryException($e->getMessage(), $e->getCode(), $e);
+        }
+
+        if ($index !== null) {
+            $table = ' AS '.$this->quote(Query::DEFAULT_ALIAS);
+            $from = \strpos($result->query, $table);
+            if ($from !== false) {
+                $query = \substr_replace($result->query, $table.' FORCE INDEX ('.$this->quote($index).')', $from, \strlen($table));
+                $result = new Statement($query, $result->bindings, $result->readOnly);
+            }
         }
 
         return $this->runSelect($result, $event, $collection);
@@ -7115,6 +7125,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     protected function insertRequiresAlias(): bool
     {
         return false;
+    }
+
+    /**
+     * The index a locking read must use, on engines that lock every row they examine and not only the rows returned.
+     * Null leaves the choice to the engine.
+     *
+     * @param  array<Query>  $queries
+     */
+    protected function lockingIndex(array $queries): ?string
+    {
+        return null;
     }
 
     /**

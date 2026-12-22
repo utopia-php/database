@@ -49,10 +49,11 @@ trait Interleaves
 
         $documents = parent::find($collection, $queries, $limit, $offset, $orderAttributes, $orderTypes, $cursor, $cursorDirection, $forPermission, $forUpdate);
 
+        $found = \array_values(\array_map(static fn (Document $document): string => $document->getId(), $documents));
         $this->reads[] = new Read(
             $collection->getId(),
-            self::requested($queries),
-            \array_values(\array_map(static fn (Document $document): string => $document->getId(), $documents)),
+            self::namesSequences($queries) ? $found : self::requested($queries),
+            $found,
             $this->getTenant(),
             $forUpdate && $this->inTransaction(),
             $this->inTransaction(),
@@ -87,6 +88,22 @@ trait Interleaves
         }
 
         return parent::increaseDocumentAttribute($collection, $id, $attribute, $value, $updatedAt, $min, $max);
+    }
+
+    /**
+     * Whether a find names its documents by sequence, so the ids it asks for are those of the documents it finds.
+     *
+     * @param  array<mixed>  $queries
+     */
+    private static function namesSequences(array $queries): bool
+    {
+        foreach ($queries as $query) {
+            if ($query instanceof Query && $query->getMethod() === Method::Equal && \in_array($query->getAttribute(), [Document::SEQUENCE, '_id'], true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

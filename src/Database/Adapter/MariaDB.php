@@ -39,6 +39,7 @@ use Utopia\Database\Schema\Column as SchemaColumn;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Storage;
 use Utopia\Query\Builder\SQL as SQLBuilder;
+use Utopia\Query\Method;
 use Utopia\Query\Query as BaseQuery;
 use Utopia\Query\Schema\ColumnType;
 use Utopia\Query\Schema\IndexType;
@@ -1199,6 +1200,31 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         $driver = $this->getDriver();
 
         return $driver instanceof PDOProxy ? $driver->getRound() : 0;
+    }
+
+    /**
+     * For many ids the optimizer prefers an index on the tenant or a scan of the table, and InnoDB then locks rows no
+     * id asked for, in shared tables also those of other tenants.
+     */
+    #[\Override]
+    protected function lockingIndex(array $queries): ?string
+    {
+        $index = null;
+        foreach ($queries as $query) {
+            if ($query->getMethod() !== Method::Equal) {
+                continue;
+            }
+
+            $attribute = $query->getAttribute();
+            if ($attribute === Document::SEQUENCE || $attribute === Storage::SEQUENCE) {
+                return 'PRIMARY';
+            }
+            if ($attribute === Document::ID || $attribute === Storage::UID) {
+                $index = Storage::UID;
+            }
+        }
+
+        return $index;
     }
 
     /**

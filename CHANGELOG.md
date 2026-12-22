@@ -17,8 +17,9 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
 ### Changed
 
 - Each batch of `upsertDocuments()` reads and writes in one transaction and commits on its own, unless a transaction is
-  already open. All documents are checked before the first batch is written, but a concurrent write can still fail a
-  later batch and leave the earlier ones written.
+  already open. All documents are checked before the first batch is written. A later batch can still fail, and the
+  earlier ones then stay written, on a concurrent write, an invalid relationship value, a unique value that another
+  stored document holds, or two new ids in different batches that differ only in case.
 - An upsert that names a stored document twice is refused before anything is written, also when a copy changes nothing
   or the ids differ only in case.
 - An upsert that changes nothing still opens a transaction and locks the rows it found. Overlapping bulk upserts wait

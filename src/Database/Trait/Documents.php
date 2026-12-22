@@ -2693,8 +2693,9 @@ trait Documents
     /**
      * Check every document of an upsert of several batches against the stored documents, without locks, before the
      * first batch is written: each batch commits on its own, so a document refused in a later one would leave the
-     * earlier ones written. Each batch checks its documents again as locked, so only a concurrent write can still fail
-     * a later batch.
+     * earlier ones written. Each batch checks its documents again as locked. A later batch can still fail, and the
+     * earlier ones then stay written, on a concurrent write, an invalid relationship value, a unique value that another
+     * stored document holds, or two new ids in different batches that differ only in case.
      *
      * @param  list<array<int|string, Document>>  $batches
      * @param  array<string, int>  $internalKeys

@@ -239,17 +239,31 @@ final class MirrorReplicationTest extends TestCase
         $this->assertNotSame('2000-01-01T00:00:00.000+00:00', $replica->getUpdatedAt());
     }
 
-    public function testABulkUpdateReachesTheDestinationWithoutTheAttributesTheSourceDropped(): void
+    /**
+     * What the source drops follows the setting it wrote under, even when a callback changes it afterwards.
+     */
+    #[DataProvider('dropSettingsAfterTheSourceWrite')]
+    public function testABulkUpdateReachesTheDestinationWithoutTheAttributesTheSourceDropped(bool $dropsAfterwards): void
     {
-        $this->mirror->getSource()->setDropUnknownAttributes(true);
+        $source = $this->mirror->getSource()->setDropUnknownAttributes(true);
         $updates = new Document(['title' => 'bulk', 'unknown' => 'dropped']);
 
-        $this->mirror->updateDocuments(self::NOTES, $updates);
+        $this->mirror->updateDocuments(self::NOTES, $updates, onNext: static function () use ($source, $dropsAfterwards): void {
+            $source->setDropUnknownAttributes($dropsAfterwards);
+        });
 
         $this->assertSame([], $this->errors);
-        $this->assertSame('bulk', $this->mirror->getSource()->getDocument(self::NOTES, 'public')->getAttribute('title'));
+        $this->assertSame('bulk', $source->getDocument(self::NOTES, 'public')->getAttribute('title'));
         $this->assertSame('bulk', $this->destination->getDocument(self::NOTES, 'public')->getAttribute('title'));
         $this->assertSame('dropped', $updates->getAttribute('unknown'));
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function dropSettingsAfterTheSourceWrite(): array
+    {
+        return ['unchanged' => [true], 'turned off by the callback' => [false]];
     }
 
     public function testReplicationRunsUnderTheCallersStateAfterTheCallerLeftItsScope(): void

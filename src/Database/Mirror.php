@@ -1283,10 +1283,21 @@ class Mirror extends Database
     ): int {
         $onNext = $this->decorating(Event::DocumentsUpdate, $collection, $onNext);
 
-        // The source stamps every document of the call with one $updatedAt, which the destination is given to keep,
-        // and keeps a creation date by the policy it writes under, which a callback could change afterwards
+        $destination = $this->destination;
+
+        // The destination keeps the dates and attributes it is given, so its update leaves out those the source will
+        // not keep, by the settings the source writes under: a callback could change them afterwards
+        $clone = clone $updates;
+        if (! $this->source->isPreservingDates()) {
+            $clone->removeAttribute(Document::CREATED_AT);
+            $clone->removeAttribute(Document::UPDATED_AT);
+        }
+        if ($destination !== null && $this->source->isDroppingUnknownAttributes()) {
+            $clone = $this->source->removeUnknownAttributes($this->source->silent(fn () => $this->source->getCollection($collection)), $clone);
+        }
+
+        // The source stamps every document of the call with one $updatedAt, which the destination is given to keep
         $updatedAt = null;
-        $preservingDates = $this->source->isPreservingDates();
         $modified = $this->source->updateDocuments(
             $collection,
             $updates,
@@ -1300,7 +1311,6 @@ class Mirror extends Database
             },
         );
 
-        $destination = $this->destination;
         if (
             \in_array($collection, self::SOURCE_ONLY_COLLECTIONS)
             || $destination === null
@@ -1313,18 +1323,8 @@ class Mirror extends Database
             return $modified;
         }
 
-        $clone = clone $updates;
-        // The destination keeps dates, so it is not given the dates of an update whose source did not keep them
-        if (! $preservingDates) {
-            $clone->removeAttribute(Document::CREATED_AT);
-            $clone->removeAttribute(Document::UPDATED_AT);
-        }
         if ($updatedAt !== null) {
             $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
-        }
-        // Nor is it given an attribute the source dropped
-        if ($this->source->isDroppingUnknownAttributes()) {
-            $clone = $this->source->removeUnknownAttributes($this->source->silent(fn () => $this->source->getCollection($collection)), $clone);
         }
 
         $this->replicate('updateDocuments', function () use ($destination, $collection, $clone, $queries, $batchSize): void {

@@ -4,10 +4,8 @@ declare(strict_types=1);
 
 namespace Utopia\Database\Adapter;
 
-use Closure;
 use Redis as RedisClient;
 use Utopia\Database\Adapter;
-use Utopia\Database\Adapter\Redis\Swap;
 use Utopia\Database\Adapter\Redis\Write;
 use Utopia\Database\Attribute;
 use Utopia\Database\Capability;
@@ -17,7 +15,6 @@ use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
-use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -71,58 +68,12 @@ class Redis extends Adapter implements
 
     private const int JSON_DECODE_DEPTH = 512;
 
-    private const string COMPARE_AND_SET = <<<'LUA'
-        for index, key in ipairs(KEYS) do
-            local stored = redis.call('GET', key)
-            if stored == false then
-                stored = ''
-            end
-            if stored ~= ARGV[index * 2 - 1] then
-                return index
-            end
-        end
-        for index, key in ipairs(KEYS) do
-            local replacement = ARGV[index * 2]
-            if replacement ~= '' then
-                local reply = redis.pcall('SET', key, replacement)
-                if type(reply) == 'table' and reply.err then
-                    for written = index - 1, 1, -1 do
-                        if ARGV[written * 2] ~= '' then
-                            local expected = ARGV[written * 2 - 1]
-                            if expected == '' then
-                                redis.call('DEL', KEYS[written])
-                            else
-                                redis.call('SET', KEYS[written], expected)
-                            end
-                        end
-                    end
-                    return redis.error_reply(reply.err)
-                end
-            end
-        end
-        for index, key in ipairs(KEYS) do
-            if ARGV[index * 2] == '' then
-                redis.call('DEL', key)
-            end
-        end
-        return 0
-        LUA;
-
     private RedisClient $client;
 
     /**
      * @var array<int, array<int, array{op: string, payload: array<string, mixed>}>>
      */
     private array $journalStack = [];
-
-    /**
-     * The payload of each document read for update in the open transaction, by its key, kept current with the
-     * transaction's own writes. Redis holds no row locks, so a write that relies on one compares the stored payload
-     * with this read instead.
-     *
-     * @var array<string, string>
-     */
-    private array $locked = [];
 
     public function __construct(RedisClient $client)
     {
@@ -192,16 +143,8 @@ class Redis extends Adapter implements
             \array_push($this->journalStack[$outerIndex], ...$frame);
         }
         $this->inTransaction--;
-        $this->releaseLocks();
 
         return true;
-    }
-
-    private function releaseLocks(): void
-    {
-        if ($this->inTransaction === 0) {
-            $this->locked = [];
-        }
     }
 
     #[\Override]
@@ -214,11 +157,9 @@ class Redis extends Adapter implements
         try {
             $this->rollbackJournal();
             $this->inTransaction--;
-            $this->releaseLocks();
         } catch (\Throwable $error) {
             $this->inTransaction = 0;
             $this->journalStack = [];
-            $this->releaseLocks();
 
             throw $error;
         }
@@ -993,12 +934,10 @@ class Redis extends Adapter implements
     public function getDocument(Document $collection, string $id, array $queries = [], bool $forUpdate = false): Document
     {
         $col = $this->filter($collection->getId());
-        $key = $this->docKey($col, $id);
-        $payload = $this->client->get($key);
+        $payload = $this->client->get($this->docKey($col, $id));
 
         if ((! \is_string($payload) || $payload === '') && $this->hasSharedTables() && $col === Database::METADATA) {
-            $key = $this->docKey($col, $id, '_');
-            $payload = $this->client->get($key);
+            $payload = $this->client->get($this->docKey($col, $id, '_'));
         }
 
         if (! \is_string($payload) || $payload === '') {
@@ -1014,10 +953,6 @@ class Redis extends Adapter implements
             if (! $allowNullTenant && $rowTenant !== $tenant) {
                 return new Document([]);
             }
-        }
-
-        if ($forUpdate && $this->inTransaction > 0) {
-            $this->locked[$key] = $payload;
         }
 
         if ($col !== Database::METADATA) {
@@ -1137,9 +1072,8 @@ class Redis extends Adapter implements
         }
 
         return $this->transaction(function (RedisClient $redis) use ($col, $id, $document, $skipPermissions, $oldKey, $idxKey, $useNullTenant): Document {
-            $existingPayload = $this->storedPayload($redis->get($oldKey));
-            $this->assertUnchanged($oldKey, $existingPayload);
-            if ($existingPayload === null) {
+            $existingPayload = $redis->get($oldKey);
+            if (! \is_string($existingPayload) || $existingPayload === '') {
                 throw new NotFoundException('Document not found');
             }
 
@@ -1164,13 +1098,11 @@ class Redis extends Adapter implements
 
             $payload = $this->encode($mergedDocument);
 
-            $this->compareAndSet($redis, $newKey === $oldKey
-                ? [new Swap($oldKey, $existingPayload, $payload)]
-                : [new Swap($oldKey, $existingPayload, null), new Swap($newKey, null, $payload)]);
-
             if ($newId !== $id) {
+                $redis->del($oldKey);
                 $redis->sRem($effectiveIdxKey, \strtolower($id));
             }
+            $redis->set($newKey, $payload);
             $redis->sAdd($effectiveIdxKey, \strtolower($newId));
 
             $this->journal('updateDoc', [
@@ -1237,9 +1169,8 @@ class Redis extends Adapter implements
 
             $writes = [];
             foreach ($documents as $i => $doc) {
-                $existingPayload = $this->storedPayload($existingPayloads[$i] ?? false);
-                $this->assertUnchanged($docKeys[$i], $existingPayload);
-                if ($existingPayload === null) {
+                $existingPayload = $existingPayloads[$i] ?? false;
+                if (! \is_string($existingPayload) || $existingPayload === '') {
                     continue;
                 }
 
@@ -1274,9 +1205,9 @@ class Redis extends Adapter implements
                 );
             }
 
-            $this->compareAndSet($redis, \array_map($this->swapOf(...), $writes));
-
             foreach ($writes as $write) {
+                $redis->set($write->key, $this->encode($write->document));
+
                 $this->journal('updateDoc', [
                     'collection' => $col,
                     'id' => $write->id,
@@ -1310,17 +1241,14 @@ class Redis extends Adapter implements
 
         $col = $this->filter($collection->getId());
         $attribute = $increase ?? '';
-        $changes = \array_values($changes);
 
         return $this->transaction(function (RedisClient $redis) use ($col, $attribute, $changes): array {
-            $keys = [];
-            foreach ($changes as $change) {
-                $keys[] = $this->docKey($col, $change->new->getId(), $change->new->getTenant());
-            }
+            $results = [];
 
             $redis->multi(\Redis::PIPELINE);
-            foreach ($keys as $key) {
-                $redis->get($key);
+            foreach ($changes as $change) {
+                $document = $change->new;
+                $redis->get($this->docKey($col, $document->getId(), $document->getTenant()));
             }
             $existingPayloads = $redis->exec();
             if (! \is_array($existingPayloads)) {
@@ -1338,15 +1266,10 @@ class Redis extends Adapter implements
             foreach ($changes as $i => $change) {
                 $document = $change->new;
                 $id = $document->getId();
-                $key = $keys[$i];
-                $stored = $this->storedPayload($existingPayloads[$i] ?? false);
+                $existingPayload = $existingPayloads[$i] ?? false;
 
-                if (! $change->old->isEmpty()) {
-                    $this->assertUnchanged($key, $stored);
-                }
-
-                if ($stored === null) {
-                    $writes[] = new Write($id, $key, null, $document, $document->getTenant());
+                if (! \is_string($existingPayload) || $existingPayload === '') {
+                    $writes[] = new Write($id, $this->docKey($col, $id, $document->getTenant()), null, $document, $document->getTenant());
 
                     continue;
                 }
@@ -1355,7 +1278,7 @@ class Redis extends Adapter implements
                     throw new DuplicateException('Document already exists');
                 }
 
-                $existing = $this->decode($stored);
+                $existing = $this->decode($existingPayload);
                 if (! empty($relationshipKeys)) {
                     $existing = $this->surfaceRelationshipAttributesUsing($relationshipKeys, $existing);
                 }
@@ -1372,154 +1295,74 @@ class Redis extends Adapter implements
                     $merged[$attribute] = $previousNumeric + $deltaNumeric;
                 }
 
-                $writes[] = new Write($id, $key, $stored, new Document($merged), $document->getTenant());
+                $writes[] = new Write($id, $this->docKey($col, $id, $document->getTenant()), $existingPayload, new Document($merged), $document->getTenant());
             }
 
             $this->enforceUniqueIndexesInOrder($redis, $col, $writes);
 
             foreach ($writes as $write) {
-                if ($write->payload === null) {
-                    $this->prepareCreate($redis, $col, $write);
-                }
-            }
+                $id = $write->id;
+                $document = $write->document;
+                $tenant = $write->tenant;
 
-            $this->compareAndSet($redis, \array_map($this->swapOf(...), $writes));
-
-            foreach ($writes as $write) {
                 if ($write->payload !== null) {
+                    $redis->set($write->key, $this->encode($document));
+
                     $this->journal('updateDoc', [
                         'collection' => $col,
-                        'id' => $write->id,
-                        'newId' => $write->id,
+                        'id' => $id,
+                        'newId' => $id,
                         'payload' => $write->payload,
                         'docKey' => $write->key,
                     ]);
 
+                    $this->clearPermissions($col, $id, $tenant);
+                    $this->writePermissions($col, $id, $document);
+
+                    $results[] = $document;
+
                     continue;
                 }
 
+                $idxKey = $this->idxKey($col, $tenant);
+                $seqKey = $this->seqKey($col, $tenant);
+                $sequence = $document->getSequence();
+                if (empty($sequence)) {
+                    $next = $redis->incr($seqKey);
+                    $sequence = (string) $next;
+                } else {
+                    $sequence = (string) $sequence;
+                    $current = $redis->get($seqKey);
+                    if (! \is_string($current) || (int) $sequence > (int) $current) {
+                        $redis->set($seqKey, $sequence);
+                    }
+                }
+                $document->setAttribute(Document::SEQUENCE, $sequence);
+
+                $resolved = $this->applyOperators($document->getArrayCopy(), []);
+                foreach ($resolved as $attr => $value) {
+                    $document->setAttribute($attr, $value);
+                }
+
+                if ($redis->set($write->key, $this->encode($document), ['nx']) !== true) {
+                    throw new DuplicateException('Document already exists');
+                }
+                $redis->sAdd($idxKey, \strtolower($id));
+
+                $this->writePermissions($col, $id, $document);
                 $this->journal('createDoc', [
                     'collection' => $col,
-                    'id' => $write->id,
+                    'id' => $id,
                     'docKey' => $write->key,
-                    'idxKey' => $this->idxKey($col, $write->tenant),
-                    'permDocKey' => $this->permDocKey($col, $write->id, $write->tenant),
+                    'idxKey' => $idxKey,
+                    'permDocKey' => $this->permDocKey($col, $id, $tenant),
                 ]);
-            }
 
-            $results = [];
-            foreach ($writes as $write) {
-                if ($write->payload !== null) {
-                    $this->clearPermissions($col, $write->id, $write->tenant);
-                } else {
-                    $redis->sAdd($this->idxKey($col, $write->tenant), \strtolower($write->id));
-                }
-                $this->writePermissions($col, $write->id, $write->document);
-
-                $results[] = $write->document;
+                $results[] = $document;
             }
 
             return $results;
         });
-    }
-
-    private function prepareCreate(RedisClient $redis, string $collection, Write $write): void
-    {
-        $document = $write->document;
-        $seqKey = $this->seqKey($collection, $write->tenant);
-        $sequence = $document->getSequence();
-        if (empty($sequence)) {
-            $sequence = (string) $redis->incr($seqKey);
-        } else {
-            $sequence = (string) $sequence;
-            $current = $redis->get($seqKey);
-            if (! \is_string($current) || (int) $sequence > (int) $current) {
-                $redis->set($seqKey, $sequence);
-            }
-        }
-        $document->setAttribute(Document::SEQUENCE, $sequence);
-
-        foreach ($this->applyOperators($document->getArrayCopy(), []) as $attribute => $value) {
-            $document->setAttribute($attribute, $value);
-        }
-    }
-
-    /**
-     * Write every key of a batch in one atomic step, and only while each still holds the payload its swap expects, or
-     * is absent when it expects none: a concurrent write in between fails the batch with nothing written.
-     *
-     * @param list<Swap> $swaps
-     *
-     * @throws ContentionException When a document was changed or deleted since it was read
-     * @throws DuplicateException When a document was stored since it was read as missing
-     * @throws TransactionException When the server refused a write, after the script restored the keys it wrote
-     * @throws DatabaseException
-     */
-    private function compareAndSet(RedisClient $redis, array $swaps): void
-    {
-        if ($swaps === []) {
-            return;
-        }
-
-        $keys = [];
-        $arguments = [];
-        foreach ($swaps as $swap) {
-            $keys[] = $swap->key;
-            $arguments[] = $swap->expected ?? '';
-            $arguments[] = $swap->replacement ?? '';
-        }
-
-        $result = $redis->eval(self::COMPARE_AND_SET, [...$keys, ...$arguments], \count($keys));
-        if ($result === 0) {
-            foreach ($swaps as $swap) {
-                $this->relock($swap->key, $swap->replacement);
-            }
-
-            return;
-        }
-
-        $failed = \is_int($result) ? ($swaps[$result - 1] ?? null) : null;
-        if ($failed === null) {
-            throw new DatabaseException('Failed to write the documents: '.($redis->getLastError() ?? 'unexpected reply'));
-        }
-        if ($failed->expected === null) {
-            throw new DuplicateException('Document already exists');
-        }
-
-        throw new ContentionException('Document was changed since it was read');
-    }
-
-    private function swapOf(Write $write): Swap
-    {
-        return new Swap($write->key, $write->payload, $this->encode($write->document));
-    }
-
-    private function storedPayload(mixed $payload): ?string
-    {
-        return \is_string($payload) && $payload !== '' ? $payload : null;
-    }
-
-    /**
-     * @throws ContentionException When the key no longer holds what the open transaction read for update
-     */
-    private function assertUnchanged(string $key, ?string $stored): void
-    {
-        if (\array_key_exists($key, $this->locked) && $this->locked[$key] !== $stored) {
-            throw new ContentionException('Document was changed since it was read for update');
-        }
-    }
-
-    private function relock(string $key, ?string $payload): void
-    {
-        if (! \array_key_exists($key, $this->locked)) {
-            return;
-        }
-        if ($payload === null) {
-            unset($this->locked[$key]);
-
-            return;
-        }
-        $this->locked[$key] = $payload;
     }
 
     #[\Override]
@@ -1601,7 +1444,6 @@ class Redis extends Adapter implements
 
             $this->clearPermissions($collectionId, $id);
             $redis->del($docKey);
-            $this->relock($docKey, null);
             $redis->sRem($idxKey, \strtolower($id));
 
             return true;
@@ -1679,7 +1521,6 @@ class Redis extends Adapter implements
                 ]);
                 $this->clearPermissions($collectionId, (string) $documentId);
                 $redis->del($deletedKey);
-                $this->relock($deletedKey, null);
                 $redis->sRem($indexKey, \strtolower((string) $documentId));
             }
 
@@ -1705,9 +1546,8 @@ class Redis extends Adapter implements
             throw new NotFoundException('Collection not found');
         }
 
-        return $this->transaction(function (RedisClient $client) use ($collectionId, $queries, $limit, $offset, $orderAttributes, $orderTypes, $cursor, $cursorDirection, $forPermission, $forUpdate): array {
-            $sources = $forUpdate && $this->inTransaction > 0 ? [] : null;
-            $documents = $this->loadCollectionDocuments($client, $collectionId, $forPermission, $sources);
+        return $this->transaction(function (RedisClient $client) use ($collectionId, $queries, $limit, $offset, $orderAttributes, $orderTypes, $cursor, $cursorDirection, $forPermission): array {
+            $documents = $this->loadCollectionDocuments($client, $collectionId, $forPermission);
             $documents = $this->filterDocumentsByQueries($collectionId, $documents, $queries);
             $documents = $this->orderDocuments($documents, $orderAttributes, $orderTypes, $cursorDirection);
             $documents = $this->cursorDocuments($documents, $orderAttributes, $orderTypes, $cursor, $cursorDirection);
@@ -1717,10 +1557,6 @@ class Redis extends Adapter implements
             }
             if (! \is_null($limit)) {
                 $documents = \array_slice($documents, 0, $limit);
-            }
-
-            if ($sources !== null) {
-                $this->lock($collectionId, $documents, $sources);
             }
 
             $selections = $this->extractSelections($queries);
@@ -1827,9 +1663,8 @@ class Redis extends Adapter implements
         $docKey = $this->docKey($collectionId, $id);
 
         return $this->transaction(function (RedisClient $redis) use ($collectionId, $id, $attribute, $value, $updatedAt, $min, $max, $docKey): bool {
-            $payload = $this->storedPayload($redis->get($docKey));
-            $this->assertUnchanged($docKey, $payload);
-            if ($payload === null) {
+            $payload = $redis->get($docKey);
+            if (! \is_string($payload) || $payload === '') {
                 throw new NotFoundException('Document not found');
             }
 
@@ -1862,7 +1697,7 @@ class Redis extends Adapter implements
             $document->setAttribute($attribute, $result);
             $document->setAttribute(Document::UPDATED_AT, $updatedAt);
 
-            $this->compareAndSet($redis, [new Swap($docKey, $payload, $this->encode($document))]);
+            $redis->set($docKey, $this->encode($document));
 
             $this->journal('updateDoc', [
                 'collection' => $collectionId,
@@ -2313,13 +2148,11 @@ class Redis extends Adapter implements
                     $beforePayload = $this->payloadStringOr($payload, 'payload', '');
                     $docKey = $this->payloadString($payload, 'docKey') ?? $this->docKey($collection, $id);
                     $this->client->set($docKey, $beforePayload);
-                    $this->relock($docKey, $beforePayload);
                     $newId = $this->payloadString($payload, 'newId');
                     if ($newId !== null && $newId !== $id) {
                         $newDocKey = $this->payloadString($payload, 'newDocKey') ?? $this->docKey($collection, $newId);
                         if ($newDocKey !== $docKey) {
                             $this->client->del($newDocKey);
-                            $this->relock($newDocKey, null);
                         }
                         $idxKey = $this->payloadString($payload, 'idxKey') ?? $this->idxKey($collection);
                         $this->client->sRem($idxKey, \strtolower($newId));
@@ -2361,9 +2194,7 @@ class Redis extends Adapter implements
     private function rawDeleteDoc(string $collection, string $id, ?string $docKey = null, ?string $idxKey = null, ?string $permDocKey = null): void
     {
         $lowerId = \strtolower($id);
-        $docKey ??= $this->docKey($collection, $lowerId);
-        $this->client->del($docKey);
-        $this->relock($docKey, null);
+        $this->client->del($docKey ?? $this->docKey($collection, $lowerId));
         $this->client->sRem($idxKey ?? $this->idxKey($collection), $lowerId);
         $this->client->del($permDocKey ?? $this->permDocKey($collection, $lowerId));
     }
@@ -2371,9 +2202,7 @@ class Redis extends Adapter implements
     private function rawRestoreDoc(string $collection, string $id, string $payload, ?string $docKey = null, ?string $idxKey = null): void
     {
         $lowerId = \strtolower($id);
-        $docKey ??= $this->docKey($collection, $lowerId);
-        $this->client->set($docKey, $payload);
-        $this->relock($docKey, $payload);
+        $this->client->set($docKey ?? $this->docKey($collection, $lowerId), $payload);
         $this->client->sAdd($idxKey ?? $this->idxKey($collection), $lowerId);
     }
 
@@ -2866,6 +2695,7 @@ class Redis extends Adapter implements
 
     private function renameDocumentField(string $collection, string $oldKey, string $newKey): void
     {
+        $collection = $this->filter($collection);
         $oldKey = $this->filter($oldKey);
         $newKey = $this->filter($newKey);
 
@@ -2873,45 +2703,9 @@ class Redis extends Adapter implements
             return;
         }
 
-        $this->rewriteDocuments($collection, static function (array $fields) use ($oldKey, $newKey): ?array {
-            if (! \array_key_exists($oldKey, $fields)) {
-                return null;
-            }
-
-            $fields[$newKey] = $fields[$oldKey];
-            unset($fields[$oldKey]);
-
-            return $fields;
-        });
-    }
-
-    private function dropDocumentField(string $collection, string $field): void
-    {
-        $field = $this->filter($field);
-
-        $this->rewriteDocuments($collection, static function (array $fields) use ($field): ?array {
-            if (! \array_key_exists($field, $fields)) {
-                return null;
-            }
-
-            unset($fields[$field]);
-
-            return $fields;
-        });
-    }
-
-    /**
-     * Rewrite the stored fields of every document of a collection, each only while it still holds what was read:
-     * a document a concurrent write changed is read and rewritten again, so neither write is lost.
-     *
-     * @param  Closure(array<string, mixed>): (array<string, mixed>|null)  $rewrite  Given a document's fields, returns them rewritten, or null to leave the document as stored
-     */
-    private function rewriteDocuments(string $collection, Closure $rewrite): void
-    {
-        $collection = $this->filter($collection);
         $idxKey = $this->idxKey($collection);
 
-        $this->transaction(function (RedisClient $client) use ($collection, $idxKey, $rewrite): void {
+        $this->transaction(function (RedisClient $client) use ($collection, $oldKey, $newKey, $idxKey): void {
             /** @var array<int, string>|false $docIds */
             $docIds = $client->sMembers($idxKey);
             if (! \is_array($docIds) || $docIds === []) {
@@ -2920,31 +2714,60 @@ class Redis extends Adapter implements
 
             foreach ($docIds as $docId) {
                 $docKey = $this->docKey($collection, $docId);
-                while (true) {
-                    $payload = $this->storedPayload($client->get($docKey));
-                    if ($payload === null) {
-                        break;
-                    }
-
-                    /** @var array<string, mixed> $fields */
-                    $fields = \json_decode($payload, true, self::JSON_DECODE_DEPTH, JSON_THROW_ON_ERROR);
-                    $rewritten = $rewrite($fields);
-                    if ($rewritten === null) {
-                        break;
-                    }
-
-                    try {
-                        $this->compareAndSet($client, [new Swap(
-                            $docKey,
-                            $payload,
-                            \json_encode($rewritten, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION),
-                        )]);
-
-                        break;
-                    } catch (ContentionException) {
-                        continue;
-                    }
+                $payload = $client->get($docKey);
+                if (! \is_string($payload) || $payload === '') {
+                    continue;
                 }
+
+                /** @var array<string, mixed> $decoded */
+                $decoded = \json_decode($payload, true, self::JSON_DECODE_DEPTH, JSON_THROW_ON_ERROR);
+                if (! \array_key_exists($oldKey, $decoded)) {
+                    continue;
+                }
+
+                $decoded[$newKey] = $decoded[$oldKey];
+                unset($decoded[$oldKey]);
+
+                $client->set(
+                    $docKey,
+                    \json_encode($decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION),
+                );
+            }
+        });
+    }
+
+    private function dropDocumentField(string $collection, string $field): void
+    {
+        $collection = $this->filter($collection);
+        $field = $this->filter($field);
+        $idxKey = $this->idxKey($collection);
+
+        $this->transaction(function (RedisClient $client) use ($collection, $field, $idxKey): void {
+            /** @var array<int, string>|false $docIds */
+            $docIds = $client->sMembers($idxKey);
+            if (! \is_array($docIds) || $docIds === []) {
+                return;
+            }
+
+            foreach ($docIds as $docId) {
+                $docKey = $this->docKey($collection, $docId);
+                $payload = $client->get($docKey);
+                if (! \is_string($payload) || $payload === '') {
+                    continue;
+                }
+
+                /** @var array<string, mixed> $decoded */
+                $decoded = \json_decode($payload, true, self::JSON_DECODE_DEPTH, JSON_THROW_ON_ERROR);
+                if (! \array_key_exists($field, $decoded)) {
+                    continue;
+                }
+
+                unset($decoded[$field]);
+
+                $client->set(
+                    $docKey,
+                    \json_encode($decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION),
+                );
             }
         });
     }
@@ -3039,10 +2862,9 @@ class Redis extends Adapter implements
     }
 
     /**
-     * @param array<int, string>|null $sources Filled, when given, with the payload each loaded document was decoded from, by its object id
      * @return array<int, Document>
      */
-    private function loadCollectionDocuments(RedisClient $client, string $collection, PermissionType $forPermission, ?array &$sources = null): array
+    private function loadCollectionDocuments(RedisClient $client, string $collection, PermissionType $forPermission): array
     {
         $idxKey = $this->idxKey($collection);
         /** @var array<int, string>|false $ids */
@@ -3096,28 +2918,10 @@ class Redis extends Adapter implements
                 $document = $this->surfaceRelationshipAttributesUsing($relationshipKeys, $document);
             }
 
-            if ($sources !== null) {
-                $sources[\spl_object_id($document)] = $payload;
-            }
-
             $documents[] = $document;
         }
 
         return $documents;
-    }
-
-    /**
-     * @param array<int, Document> $documents
-     * @param array<int, string> $sources
-     */
-    private function lock(string $collection, array $documents, array $sources): void
-    {
-        foreach ($documents as $document) {
-            $source = $sources[\spl_object_id($document)] ?? null;
-            if ($source !== null) {
-                $this->locked[$this->docKey($collection, $document->getId())] = $source;
-            }
-        }
     }
 
     /**

@@ -2268,13 +2268,12 @@ trait Documents
                 $new[] = Query::cursorAfter($last);
             }
 
-            $fetchBatch = fn (): array => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
+            $batch = $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
                 $collection,
                 array_merge($new, $queries),
                 PermissionType::Update,
                 false,
             )));
-            $batch = $fetchBatch();
 
             if (empty($batch)) {
                 break;
@@ -2286,21 +2285,7 @@ trait Documents
 
             $cacheTarget = $collection->getId() === self::METADATA ? $batch : $collection->getId();
             $found = $batch;
-            $attempted = false;
-            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, &$batch, &$found, &$old, &$attempted, $fetchBatch, $currentPermissions) {
-                if ($attempted) {
-                    $found = $fetchBatch();
-                    $batch = $found;
-                    $old = \array_map(fn (Document $document): Document => clone $document, $found);
-                    if ($collection->getId() === self::METADATA) {
-                        $this->blockMutation(Event::DocumentsUpdate, $found);
-                    }
-                }
-                $attempted = true;
-                if ($found === []) {
-                    return;
-                }
-
+            $this->withMutation(Event::DocumentsUpdate, $cacheTarget, function () use ($collection, $updates, $decodedUpdates, $adapterUpdates, &$batch, $found, $currentPermissions) {
                 $keepsPermissions = [];
                 foreach ($found as $index => $document) {
                     $skipPermissionsUpdate = true;

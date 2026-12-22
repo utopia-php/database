@@ -641,28 +641,6 @@ final class RedisAdapterPathsTest extends TestCase
 
             return $this->reply($client, true);
         });
-        $client->method('eval')->willReturnCallback(function (string $script, array $arguments = [], int $keyCount = 0) use ($client): mixed {
-            $keys = \array_map($this->text(...), \array_slice($arguments, 0, $keyCount));
-            $values = \array_map($this->text(...), \array_slice($arguments, $keyCount));
-            foreach ($keys as $index => $key) {
-                if (($this->strings[$key] ?? '') !== $values[$index * 2]) {
-                    return $this->reply($client, $index + 1);
-                }
-            }
-            foreach ($keys as $index => $key) {
-                if ($values[$index * 2 + 1] !== '') {
-                    $this->forget($key);
-                    $this->strings[$key] = $values[$index * 2 + 1];
-                }
-            }
-            foreach ($keys as $index => $key) {
-                if ($values[$index * 2 + 1] === '') {
-                    $this->forget($key);
-                }
-            }
-
-            return $this->reply($client, 0);
-        });
         $client->method('incr')->willReturnCallback(function (string $key, int $by = 1) use ($client): mixed {
             $value = (int) ($this->strings[$key] ?? 0) + $by;
             $this->strings[$key] = (string) $value;

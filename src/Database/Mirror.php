@@ -1321,6 +1321,10 @@ class Mirror extends Database
         if (! $preservingDates) {
             $clone->removeAttribute(Document::CREATED_AT);
         }
+        // Nor is it given an attribute the source dropped
+        if ($this->source->isDroppingUnknownAttributes()) {
+            $clone = $this->source->removeUnknownAttributes($this->source->silent(fn () => $this->source->getCollection($collection)), $clone);
+        }
 
         $this->replicate('updateDocuments', function () use ($destination, $collection, $clone, $queries, $batchSize): void {
             foreach ($this->writeFilters as $filter) {

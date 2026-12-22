@@ -218,6 +218,27 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame($source->getCreatedAt(), $replica->getCreatedAt());
     }
 
+    /**
+     * The source keeps no date it is given here, and with no match it has none of its own to hand over.
+     */
+    public function testABulkUpdateThatMatchesOnlyTheDestinationDoesNotKeepTheGivenUpdatedAt(): void
+    {
+        $this->destination->updateDocument(self::NOTES, 'public', new Document(['title' => 'replica']));
+
+        $modified = $this->mirror->updateDocuments(
+            self::NOTES,
+            new Document(['title' => 'bulk', '$updatedAt' => '2000-01-01T00:00:00.000+00:00']),
+            [Query::equal('title', ['replica'])],
+        );
+
+        $replica = $this->destination->getDocument(self::NOTES, 'public');
+
+        $this->assertSame([], $this->errors);
+        $this->assertSame(0, $modified);
+        $this->assertSame('bulk', $replica->getAttribute('title'));
+        $this->assertNotSame('2000-01-01T00:00:00.000+00:00', $replica->getUpdatedAt());
+    }
+
     public function testABulkUpdateReachesTheDestinationWithoutTheAttributesTheSourceDropped(): void
     {
         $this->mirror->getSource()->setDropUnknownAttributes(true);

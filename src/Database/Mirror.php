@@ -1314,12 +1314,13 @@ class Mirror extends Database
         }
 
         $clone = clone $updates;
-        if ($updatedAt !== null) {
-            $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
-        }
-        // The destination keeps dates, so it is not given a creation date the source did not keep
+        // The destination keeps dates, so it is not given the dates of an update whose source did not keep them
         if (! $preservingDates) {
             $clone->removeAttribute(Document::CREATED_AT);
+            $clone->removeAttribute(Document::UPDATED_AT);
+        }
+        if ($updatedAt !== null) {
+            $clone->setAttribute(Document::UPDATED_AT, $updatedAt);
         }
         // Nor is it given an attribute the source dropped
         if ($this->source->isDroppingUnknownAttributes()) {

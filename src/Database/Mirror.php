@@ -1293,7 +1293,11 @@ class Mirror extends Database
             $clone->removeAttribute(Document::UPDATED_AT);
         }
         if ($destination !== null && $this->source->isDroppingUnknownAttributes()) {
-            $clone = $this->source->removeUnknownAttributes($this->source->silent(fn () => $this->source->getCollection($collection)), $clone);
+            // A missing collection is for the source to refuse
+            $definition = $this->source->silent(fn () => $this->source->findCollection($collection));
+            if ($definition !== null) {
+                $clone = $this->source->removeUnknownAttributes($definition, $clone);
+            }
         }
 
         // The source stamps every document of the call with one $updatedAt, which the destination is given to keep

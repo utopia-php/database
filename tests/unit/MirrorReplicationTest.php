@@ -258,6 +258,14 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame('dropped', $updates->getAttribute('unknown'));
     }
 
+    public function testAnEmptyBulkUpdateOfAMissingCollectionIsANoOpWhenTheSourceDropsAttributes(): void
+    {
+        $this->mirror->getSource()->setDropUnknownAttributes(true);
+
+        $this->assertSame(0, $this->mirror->updateDocuments('missing', new Document()));
+        $this->assertSame([], $this->errors);
+    }
+
     /**
      * @return array<string, array{bool}>
      */

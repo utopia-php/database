@@ -23,6 +23,7 @@ use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Refused as RefusedException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Index;
+use Utopia\Database\Permission;
 use Utopia\Database\Relationship;
 use Utopia\Database\Relationship\Update as RelationshipUpdate;
 use Utopia\Database\RelationshipSide;
@@ -526,6 +527,27 @@ trait Relationships
         try {
             $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
             $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
+
+            // A relationship is an attribute, so a permission may name it as its column. Both
+            // sides lose their key here, so both lose the grants that named it -- a grant left
+            // behind would name a column the collection no longer has, which createCollection()
+            // refuses outright. The same rule deleteAttribute() follows for an ordinary column.
+            //
+            // After the re-fetch above, not before it: these are in-memory edits to the
+            // documents this block goes on to persist, and the re-fetch replaces them.
+            $collection->setPermissions(Permission::withoutColumn($collection->declaredPermissions() ?? [], $key));
+
+            if ($twoWayKey !== '') {
+                // A relationship pointing back at its own collection holds both keys on the one
+                // document, and {@see self::updateRelatedCollections()} persists the related one
+                // only when it is a different collection. Stripping the two-way key off the other
+                // instance would write neither, so both come off the document that is written.
+                $sameCollection = $relatedCollection->getId() === $collection->getId();
+                $target = $sameCollection ? $collection : $relatedCollection;
+
+                $target->setPermissions(Permission::withoutColumn($target->declaredPermissions() ?? [], $twoWayKey));
+            }
+
             $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
             $this->writeIndexList($collection, $shrunk[$collection->getId()]);
             $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
@@ -761,7 +783,14 @@ trait Relationships
         }
 
         $definition->setAttribute(self::COLLECTION_ATTRIBUTES, \array_map(static fn (Attribute $stored): Document => $stored->toDocument(), $attributes));
+
+        // The one place a relationship's key changes on either side, so the one place a grant
+        // naming it has to follow. Left alone it would name a key nothing has -- unreachable,
+        // and a grant createCollection() refuses. deleteRelationship() drops them the same way
+        // when the key goes entirely.
         if ($attribute->key !== $key) {
+            $definition->setPermissions(Permission::renameColumn($definition->declaredPermissions() ?? [], $key, $attribute->key));
+
             $this->writeIndexList($definition, \array_map(
                 static fn (Index $index): Index => $index->key === Index::RELATIONSHIP_PREFIX.$key
                     ? $index

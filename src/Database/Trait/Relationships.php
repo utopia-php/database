@@ -2,6 +2,8 @@
 
 namespace Utopia\Database\Trait;
 
+use Closure;
+use Exception;
 use Throwable;
 use Utopia\Console;
 use Utopia\Database\Adapter\Feature;
@@ -15,6 +17,7 @@ use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Authorization as AuthorizationException;
 use Utopia\Database\Exception\Conflict as ConflictException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Refused as RefusedException;
@@ -108,10 +111,19 @@ trait Relationships
 
         $collectionId = $collection->getId();
         $relatedCollectionId = $relatedCollection->getId();
+        $selfReferencing = $collectionId === $relatedCollectionId;
+        if ($selfReferencing) {
+            $relatedCollection = $collection;
+        }
+
         $key = $relationship->key ?: $adapter->filter($relatedCollectionId);
         $twoWayKey = $relationship->twoWayKey ?: $adapter->filter($collectionId);
         $relationship = $relationship->apply(new RelationshipUpdate(key: $key, twoWayKey: $twoWayKey));
         $type = $relationship->type;
+
+        if ($selfReferencing && \strtolower($key) === \strtolower($twoWayKey)) {
+            throw new DuplicateException('Related attribute already exists');
+        }
 
         foreach ($collection->attributes() as $attribute) {
             if (\strtolower($attribute->key) === \strtolower($key)) {
@@ -132,7 +144,7 @@ trait Relationships
         $child = Attribute::relationship($twoWayKey, $relationship->inverse($collectionId), RelationshipSide::Child);
 
         $this->checkAttribute($collectionId, $parent);
-        $this->checkAttribute($relatedCollectionId, $child);
+        $this->checkAttribute($relatedCollectionId, $child, $selfReferencing ? [$parent] : []);
 
         $junctionCollection = null;
         if ($type === RelationshipType::ManyToMany) {
@@ -142,8 +154,8 @@ trait Relationships
                 Attribute::string(key: $twoWayKey, required: true),
             ];
             $junctionIndexes = [
-                Index::key(key: '_index_'.$key, attributes: [$key]),
-                Index::key(key: '_index_'.$twoWayKey, attributes: [$twoWayKey]),
+                Index::key(key: Index::RELATIONSHIP_PREFIX.$key, attributes: [$key]),
+                Index::key(key: Index::RELATIONSHIP_PREFIX.$twoWayKey, attributes: [$twoWayKey]),
             ];
             try {
                 $this->silent(fn () => $this->createCollection(Collection::create($junctionCollection, attributes: $junctionAttributes, indexes: $junctionIndexes)));
@@ -165,10 +177,7 @@ trait Relationships
             $committedFailure = null;
             try {
                 $this->withRetries(function () use ($collection, $relatedCollection) {
-                    $this->withTransaction(function () use ($collection, $relatedCollection) {
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
-                    });
+                    $this->withTransaction(fn () => $this->updateRelatedCollections($collection, $relatedCollection));
                 });
             } catch (Throwable $error) {
                 if (! $this->mayHaveCommitted($error)) {
@@ -185,8 +194,8 @@ trait Relationships
                 $committedFailure = $error;
             }
 
-            $indexKey = '_index_'.$key;
-            $twoWayIndexKey = '_index_'.$twoWayKey;
+            $indexKey = Index::RELATIONSHIP_PREFIX.$key;
+            $twoWayIndexKey = Index::RELATIONSHIP_PREFIX.$twoWayKey;
             $indexes = match ($relationship->type) {
                 RelationshipType::OneToOne => $relationship->twoWay
                     ? [
@@ -226,10 +235,8 @@ trait Relationships
                 try {
                     $this->withTransaction(function () use ($collection, $relatedCollection, $key, $twoWayKey) {
                         $this->forgetAttribute($collection, $key);
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-
                         $this->forgetAttribute($relatedCollection, $twoWayKey);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+                        $this->updateRelatedCollections($collection, $relatedCollection);
                     });
                 } catch (Throwable $cleanupError) {
                     $definitionsRemoved = $this->failedAfterCommit($cleanupError);
@@ -266,6 +273,7 @@ trait Relationships
      * @throws ConflictException
      * @throws DatabaseException
      * @throws DuplicateException
+     * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not rename the relationship's columns
      */
@@ -312,11 +320,25 @@ trait Relationships
         $updated = $current->apply($update);
         $newKey = $update->key ?? $key;
         $newTwoWayKey = $update->twoWayKey ?? $oldTwoWayKey;
+        if ($collectionId === $relatedCollectionId && \strtolower($newKey) === \strtolower($newTwoWayKey)) {
+            throw new DuplicateException('Related attribute already exists');
+        }
+
         $altering = $newKey !== $key || $newTwoWayKey !== $oldTwoWayKey;
         $renamed = $updated->apply(new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey));
         $junction = $current->type === RelationshipType::ManyToMany
             ? $this->getJunctionCollection($collection, $relatedCollection, $side)
             : null;
+
+        [$childCollectionId, $childKey] = $side === RelationshipSide::Parent
+            ? [$relatedCollectionId, $oldTwoWayKey]
+            : [$collectionId, $key];
+        [, $restore] = $this->shrinkIndexes(
+            $current->type === RelationshipType::OneToOne && $current->twoWay && ! $updated->twoWay ? [$childCollectionId => [$childKey]] : [],
+            keep: [Index::RELATIONSHIP_PREFIX.$childKey],
+            store: true,
+            retained: true,
+        );
 
         $adapterUpdated = false;
         if ($altering) {
@@ -328,9 +350,9 @@ trait Relationships
                     new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey, twoWay: $updated->twoWay),
                 );
             } catch (Throwable $error) {
-                $columnRenames = self::relationshipIndexRenames($current->type, $side, $updated->twoWay, $collectionId, $relatedCollectionId, $junction, $key, $newKey, $oldTwoWayKey, $newTwoWayKey);
-                $remaining = $this->relationshipColumnsLeft($columnRenames);
                 try {
+                    $columnRenames = self::relationshipIndexRenames($current->type, $side, $updated->twoWay, $collectionId, $relatedCollectionId, $junction, $key, $newKey, $oldTwoWayKey, $newTwoWayKey);
+                    $remaining = $this->relationshipColumnsLeft($columnRenames);
                     if ($remaining === null || \count($remaining) === \count($columnRenames)) {
                         throw $error;
                     }
@@ -345,6 +367,7 @@ trait Relationships
                         new RelationshipUpdate(key: $newKey, twoWayKey: $newTwoWayKey, twoWay: $updated->twoWay),
                     );
                 } catch (Throwable $failure) {
+                    $restore($failure);
                     if ($failure instanceof DuplicateException || $failure instanceof NotFoundException) {
                         throw $failure;
                     }
@@ -354,12 +377,12 @@ trait Relationships
             }
 
             if (! $adapterUpdated) {
-                throw new RefusedException("Failed to update relationship '{$key}'");
+                $refused = new RefusedException("Failed to update relationship '{$key}'");
+                $restore($refused);
+
+                throw $refused;
             }
         }
-
-        $parentAfter = Attribute::relationship($newKey, $renamed, $side);
-        $inverseAfter = Attribute::relationship($newTwoWayKey, $renamed->inverse($collectionId), $inverse->side);
 
         /** @var list<array{string, Attribute}> $updatedAttributes */
         $updatedAttributes = [];
@@ -367,6 +390,9 @@ trait Relationships
         $restores = [];
 
         try {
+            $parentAfter = Attribute::relationship($newKey, $renamed, $side);
+            $inverseAfter = Attribute::relationship($newTwoWayKey, $renamed->inverse($collectionId), $inverse->side);
+
             $this->replaceAttribute($collectionId, $key, $parentAfter);
             $updatedAttributes[] = [$collectionId, $parentAfter];
             $restores[] = fn () => $this->replaceAttribute($collectionId, $newKey, $attribute);
@@ -385,15 +411,8 @@ trait Relationships
             }
         } catch (Throwable $error) {
             self::bestEffort($restores);
-
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $updated->twoWay),
-                )]);
-            }
+            $undoFailure = $adapterUpdated ? self::undoAdapterRename($adapter, $collectionId, $renamed, $side, $key, $oldTwoWayKey) : null;
+            self::completeRollback($key, $undoFailure, $restore, $error);
 
             throw $error;
         }
@@ -406,20 +425,13 @@ trait Relationships
                 $indexRenamesCompleted[] = [$indexedCollection, $to, $from];
             }
         } catch (Throwable $error) {
-            if ($adapterUpdated) {
-                self::bestEffort([fn () => $adapter->updateRelationship(
-                    $collectionId,
-                    $renamed,
-                    $side,
-                    new RelationshipUpdate(key: $key, twoWayKey: $oldTwoWayKey, twoWay: $current->twoWay),
-                )]);
-            }
-
+            $undoFailure = $adapterUpdated ? self::undoAdapterRename($adapter, $collectionId, $renamed, $side, $key, $oldTwoWayKey) : null;
             self::bestEffort(\array_map(
                 fn (array $rename): callable => fn () => $this->renameRelationshipIndex(...$rename),
                 \array_reverse($indexRenamesCompleted),
             ));
             self::bestEffort($restores);
+            self::completeRollback($key, $undoFailure, $restore, $error);
 
             throw new DatabaseException("Failed to update relationship indexes for '{$key}': ".$error->getMessage(), previous: $error);
         }
@@ -443,11 +455,28 @@ trait Relationships
      * @throws AuthorizationException
      * @throws ConflictException
      * @throws DatabaseException
+     * @throws DuplicateException When the engine already holds an index rebuilt without the relationship's key
+     * @throws IndexException
      * @throws NotFoundException
      * @throws RefusedException When the adapter does not drop the relationship
      * @throws StructureException
      */
     public function deleteRelationship(string $collection, string $key): void
+    {
+        $this->dropRelationship($collection, $key);
+    }
+
+    /**
+     * @throws AuthorizationException
+     * @throws ConflictException
+     * @throws DatabaseException
+     * @throws DuplicateException
+     * @throws IndexException
+     * @throws NotFoundException
+     * @throws RefusedException
+     * @throws StructureException
+     */
+    private function dropRelationship(string $collection, string $key, ?string $deleting = null): void
     {
         if (! $this->adapterHasFeature(Feature\Relationships::class)) {
             throw new DatabaseException('Adapter does not support relationships');
@@ -464,51 +493,55 @@ trait Relationships
 
         $relatedCollection = $this->silent(fn () => $this->getCollection($relationship->relatedCollection));
         $twoWayKey = $relationship->twoWayKey ?? '';
+        $selfReferencing = $collection->getId() === $relatedCollection->getId();
 
-        $collectionAttributes = self::attributeDocuments($collection->attributes(), $key);
+        $collectionAttributes = $selfReferencing
+            ? self::attributeDocuments($collection->attributes(), $key, $twoWayKey)
+            : self::attributeDocuments($collection->attributes(), $key);
         $relatedCollectionAttributes = self::attributeDocuments($relatedCollection->attributes(), $twoWayKey);
 
-        /** @var list<array{string, Index}> $deletedIndexes */
-        $deletedIndexes = [];
-        $deletedJunction = null;
+        $removals = [$collection->getId() => [$key]];
+        $removals[$relatedCollection->getId()][] = $twoWayKey;
+        [$shrunk, $restore] = $this->shrinkIndexes($removals, $deleting);
 
-        $this->silent(function () use ($collection, $relatedCollection, $relationship, $side, $key, $twoWayKey, &$deletedIndexes, &$deletedJunction) {
-            if ($relationship->type === RelationshipType::ManyToMany) {
-                $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
+        /** @var list<callable(): mixed> $restores */
+        $restores = [];
+        if ($relationship->type === RelationshipType::ManyToMany) {
+            $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
-                $deletedJunction = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
-                $this->deleteDocument(self::METADATA, $junction);
+            try {
+                $junctionDocument = $this->silent(fn () => $this->getDocument(self::METADATA, $junction));
+                $this->silent(fn () => $this->deleteDocument(self::METADATA, $junction));
+            } catch (Throwable $error) {
+                $restore($error);
 
-                return;
+                throw $error;
             }
 
-            foreach (self::relationshipIndexes($relationship->type, $side, $relationship->twoWay, $collection->getId(), $relatedCollection->getId(), $key, $twoWayKey) as [$indexCollection, $index]) {
-                $this->deleteIndex($indexCollection, $index->key);
-                $deletedIndexes[] = [$indexCollection, $index];
+            if (! $junctionDocument->isEmpty()) {
+                $restores[] = fn () => $this->silent(fn () => $this->createDocument(self::METADATA, $junctionDocument));
             }
-        });
-
-        $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
-        $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
-        $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
-        $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
+        }
 
         try {
+            $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
+            $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
+            $collection->setAttribute(self::COLLECTION_ATTRIBUTES, $collectionAttributes);
+            $this->writeIndexList($collection, $shrunk[$collection->getId()]);
+            $relatedCollection->setAttribute(self::COLLECTION_ATTRIBUTES, $relatedCollectionAttributes);
+            $this->writeIndexList($relatedCollection, $shrunk[$relatedCollection->getId()]);
+
             $shouldRollback = $this->deleteRelationshipFromSchema($collection->getId(), $relationship, $side);
         } catch (Throwable $error) {
-            self::bestEffort($this->relationshipDefinitionRestores($deletedIndexes, $deletedJunction));
+            self::bestEffort($restores);
+            $restore($error);
 
             throw $error;
         }
 
         try {
             $this->withRetries(function () use ($collection, $relatedCollection) {
-                $this->silent(function () use ($collection, $relatedCollection) {
-                    $this->withTransaction(function () use ($collection, $relatedCollection) {
-                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
-                    });
-                });
+                $this->silent(fn () => $this->withTransaction(fn () => $this->updateRelatedCollections($collection, $relatedCollection)));
             });
         } catch (Throwable $error) {
             if ($this->mayHaveCommitted($error)) {
@@ -522,12 +555,15 @@ trait Relationships
                     : fn () => $adapter->createRelationship($relatedCollection->getId(), $relationship->inverse($collection->getId()));
             }
 
-            self::bestEffort([...$rollbacks, ...$this->relationshipDefinitionRestores($deletedIndexes, $deletedJunction)]);
+            self::bestEffort([...$rollbacks, ...$restores]);
 
-            throw new DatabaseException(
+            $failure = new DatabaseException(
                 "Failed to persist metadata after retries for relationship deletion '{$key}': ".$error->getMessage(),
                 previous: $error
             );
+            $restore($failure);
+
+            throw $failure;
         }
 
         $this->purgeCommittedCollection($collection->getId());
@@ -537,27 +573,6 @@ trait Relationships
         if ($listeners !== []) {
             $this->dispatch(new Event\Attribute\Deleted($collection->getId(), $attribute), $listeners);
         }
-    }
-
-    /**
-     * The steps that put back what deleteRelationship() removed before dropping the relationship: its indexes, or
-     * the definition of its junction collection.
-     *
-     * @param  list<array{string, Index}>  $deletedIndexes
-     * @return list<callable(): mixed>
-     */
-    private function relationshipDefinitionRestores(array $deletedIndexes, ?Document $deletedJunction): array
-    {
-        $restores = [];
-        foreach ($deletedIndexes as [$indexCollection, $index]) {
-            $restores[] = fn () => $this->silent(fn () => $this->createIndex($indexCollection, $index));
-        }
-
-        if ($deletedJunction !== null && ! $deletedJunction->isEmpty()) {
-            $restores[] = fn () => $this->silent(fn () => $this->createDocument(self::METADATA, $deletedJunction));
-        }
-
-        return $restores;
     }
 
     /**
@@ -653,42 +668,6 @@ trait Relationships
     }
 
     /**
-     * The indexes createRelationship() creates for a relationship, by the collection each is on, seen from $side.
-     *
-     * @return list<array{string, Index}>
-     */
-    private static function relationshipIndexes(
-        RelationshipType $type,
-        RelationshipSide $side,
-        bool $twoWay,
-        string $collection,
-        string $relatedCollection,
-        string $key,
-        string $twoWayKey,
-    ): array {
-        $parent = $side === RelationshipSide::Parent;
-        $own = [$collection, '_index_'.$key, $key];
-        $other = [$relatedCollection, '_index_'.$twoWayKey, $twoWayKey];
-
-        [$unique, $keyed] = match ($type) {
-            RelationshipType::OneToOne => [$twoWay ? ($parent ? [$own, $other] : [$other, $own]) : [$parent ? $own : $other], []],
-            RelationshipType::OneToMany => [[], [$parent ? $other : $own]],
-            RelationshipType::ManyToOne => [[], [$parent ? $own : $other]],
-            RelationshipType::ManyToMany => [[], []],
-        };
-
-        $indexes = [];
-        foreach ($unique as [$indexCollection, $indexKey, $indexed]) {
-            $indexes[] = [$indexCollection, Index::unique(key: $indexKey, attributes: [$indexed])];
-        }
-        foreach ($keyed as [$indexCollection, $indexKey, $indexed]) {
-            $indexes[] = [$indexCollection, Index::key(key: $indexKey, attributes: [$indexed])];
-        }
-
-        return $indexes;
-    }
-
-    /**
      * The relationship indexes a rename of its keys renames, as [collection, from key, to key].
      *
      * @return list<array{string, string, string}>
@@ -729,13 +708,13 @@ trait Relationships
     private function renameRelationshipIndex(string $collection, string $key, string $newKey): void
     {
         $definition = $this->silent(fn () => $this->getCollection($collection));
-        $indexKey = '_index_'.$key;
+        $indexKey = Index::RELATIONSHIP_PREFIX.$key;
 
         $indexes = $definition->indexes();
         $found = false;
         foreach ($indexes as $position => $index) {
             if ($index->key === $indexKey) {
-                $indexes[$position] = Index::fromDocument($index->toDocument()->setAttribute(self::INDEX_ATTRIBUTES, [$newKey]));
+                $indexes[$position] = $index->withAttributes([$newKey]);
                 $found = true;
                 break;
             }
@@ -745,7 +724,7 @@ trait Relationships
             throw new NotFoundException('Index not found');
         }
 
-        $definition->setAttribute(self::COLLECTION_INDEXES, \array_map(static fn (Index $index): Document => $index->toDocument(), $indexes));
+        $this->writeIndexList($definition, $indexes);
         $this->updateMetadata(
             collection: $definition,
             rollbackOperation: null,
@@ -754,12 +733,13 @@ trait Relationships
         );
         $this->withRetries(fn () => $this->purgeCachedCollection($collection));
 
-        $this->silent(fn () => $this->renameIndex($collection, $indexKey, '_index_'.$newKey));
+        $this->silent(fn () => $this->renameIndex($collection, $indexKey, Index::RELATIONSHIP_PREFIX.$newKey));
     }
 
     /**
      * Store $attribute in place of the attribute stored under $key on $collection.
      *
+     * @throws IndexException
      * @throws NotFoundException
      */
     private function replaceAttribute(string $collection, string $key, Attribute $attribute): Attribute
@@ -781,6 +761,14 @@ trait Relationships
         }
 
         $definition->setAttribute(self::COLLECTION_ATTRIBUTES, \array_map(static fn (Attribute $stored): Document => $stored->toDocument(), $attributes));
+        if ($attribute->key !== $key) {
+            $this->writeIndexList($definition, \array_map(
+                static fn (Index $index): Index => $index->key === Index::RELATIONSHIP_PREFIX.$key
+                    ? $index
+                    : self::renameIndexedAttribute([$index], $key, $attribute->key)[0],
+                $definition->indexes(),
+            ));
+        }
         $this->updateMetadata(
             collection: $definition,
             rollbackOperation: null,
@@ -818,18 +806,18 @@ trait Relationships
     }
 
     /**
-     * The stored form of $attributes, the first one under $without left out.
+     * The stored form of $attributes, the first one under each key in $without left out.
      *
      * @param  list<Attribute>  $attributes
      * @return list<Document>
      */
-    private static function attributeDocuments(array $attributes, string $without): array
+    private static function attributeDocuments(array $attributes, string ...$without): array
     {
         $documents = [];
-        $removed = false;
         foreach ($attributes as $attribute) {
-            if (! $removed && $attribute->key === $without) {
-                $removed = true;
+            $position = \array_search($attribute->key, $without, true);
+            if ($position !== false) {
+                unset($without[$position]);
 
                 continue;
             }
@@ -837,6 +825,17 @@ trait Relationships
         }
 
         return $documents;
+    }
+
+    /**
+     * A collection related to itself is written once, so $collection must then hold the changes of both sides.
+     */
+    private function updateRelatedCollections(Collection $collection, Collection $relatedCollection): void
+    {
+        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
+        if ($relatedCollection->getId() !== $collection->getId()) {
+            $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+        }
     }
 
     /**
@@ -877,15 +876,19 @@ trait Relationships
         }
 
         $left = [];
-        foreach ($renames as $rename) {
-            [$renamedCollection, $from, $to] = $rename;
-            $moved = $this->hasSchemaColumn($renamedCollection, $to);
-            if ($moved === $this->hasSchemaColumn($renamedCollection, $from)) {
-                return null;
+        try {
+            foreach ($renames as $rename) {
+                [$renamedCollection, $from, $to] = $rename;
+                $moved = $this->hasSchemaColumn($renamedCollection, $to);
+                if ($moved === $this->hasSchemaColumn($renamedCollection, $from)) {
+                    return null;
+                }
+                if (! $moved) {
+                    $left[] = $rename;
+                }
             }
-            if (! $moved) {
-                $left[] = $rename;
-            }
+        } catch (Exception) {
+            return null;
         }
 
         return $left;
@@ -909,6 +912,53 @@ trait Relationships
         }
 
         return false;
+    }
+
+    /**
+     * Rename the fields the adapter moved to the keys of $renamed back to $key and $twoWayKey, with the same direction
+     * the forward rename was made in, and return the failure that left them moved.
+     */
+    private static function undoAdapterRename(Feature\Relationships $adapter, string $collection, Relationship $renamed, RelationshipSide $side, string $key, string $twoWayKey): ?Throwable
+    {
+        try {
+            $undone = $adapter->updateRelationship(
+                $collection,
+                $renamed,
+                $side,
+                new RelationshipUpdate(key: $key, twoWayKey: $twoWayKey, twoWay: $renamed->twoWay),
+            );
+        } catch (Throwable $failure) {
+            return $failure;
+        }
+
+        return $undone ? null : new RefusedException("Failed to rename relationship '{$renamed->key}' back to '{$key}'");
+    }
+
+    /**
+     * Restore the shrunk indexes, unless the adapter's rename could not be undone: then they are still restored, and
+     * the rollback is reported incomplete naming the undo's failure and any restore's, with the original error as its
+     * cause.
+     *
+     * @param  Closure(?Throwable): void  $restore
+     *
+     * @throws DatabaseException
+     */
+    private static function completeRollback(string $key, ?Throwable $undoFailure, Closure $restore, Throwable $error): void
+    {
+        if ($undoFailure === null) {
+            $restore($error);
+
+            return;
+        }
+
+        $message = "Failed to restore relationship '{$key}' (rollback incomplete): ".$undoFailure->getMessage();
+        try {
+            $restore(null);
+        } catch (Throwable $restoreFailure) {
+            $message .= ' | '.$restoreFailure->getMessage();
+        }
+
+        throw new DatabaseException($message.' | Cause: '.$error->getMessage(), previous: $error);
     }
 
     /**

@@ -183,8 +183,6 @@ class Database
 
     private const string COLLECTION_DOCUMENT_SECURITY = Collection::DOCUMENT_SECURITY;
 
-    private const string INDEX_ATTRIBUTES = 'attributes';
-
     /**
      * Keys of a collection definition that createCollection() sets itself rather than carrying over as metadata.
      */
@@ -634,6 +632,10 @@ class Database
     {
         if ($value instanceof \stdClass && $old instanceof \stdClass) {
             return self::valuesEqual((array)$value, (array)$old);
+        }
+
+        if ($value instanceof Document && $old instanceof Document) {
+            return self::valuesEqual($value->getArrayCopy(), $old->getArrayCopy());
         }
 
         if (is_array($value) && is_array($old)) {

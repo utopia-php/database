@@ -15,6 +15,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
+use Utopia\Database\Index;
 
 final class CreateAttributesRollbackTest extends TestCase
 {
@@ -37,6 +38,15 @@ final class CreateAttributesRollbackTest extends TestCase
     private bool $driverErrors = false;
 
     private ?TypeError $dropError = null;
+
+    private ?string $deletedColumn = null;
+
+    private ?RuntimeException $recreateFailure = null;
+
+    /**
+     * @var list<array{string, list<string>}>
+     */
+    private array $createdIndexes = [];
 
     public function testCleanupErrorsForEveryColumnThatCouldNotBeDroppedFollowTheMetadataError(): void
     {
@@ -135,6 +145,29 @@ final class CreateAttributesRollbackTest extends TestCase
         $this->assertSame($this->dropError, $thrown, 'a programming error in the rollback is not folded into the metadata failure');
     }
 
+    public function testAColumnTheDeleteRollbackCannotRecreateIsReportedAndItsIndexesAreStillRestored(): void
+    {
+        $database = $this->database();
+        $database->createAttributes(self::COLLECTION, $this->attributes('title', 'nick'));
+        $database->createIndex(self::COLLECTION, Index::key(key: 'pair', attributes: ['title', 'nick']));
+        $this->metadataFailure = new RuntimeException('metadata store is read-only');
+        $this->deletedColumn = 'nick';
+        $this->recreateFailure = new RuntimeException("Column 'nick' cannot be recreated");
+        $this->createdIndexes = [];
+
+        try {
+            $database->deleteAttribute(self::COLLECTION, 'nick');
+            $this->fail('a failed metadata write must fail the delete');
+        } catch (DatabaseException $error) {
+            $this->assertSame("Failed to persist metadata after retries for attribute deletion 'nick': metadata store is read-only | Cleanup error: Column 'nick' cannot be recreated", $error->getMessage());
+            $this->assertSame($this->metadataFailure, $error->getPrevious());
+        }
+
+        $this->assertSame(['title', 'nick'], $this->storedKeys($database));
+        $this->assertSame(['title', 'nick'], $database->getCollection(self::COLLECTION)->indexes()[0]->attributes, 'the index is restored though the column is not');
+        $this->assertSame([['pair', ['title']], ['pair', ['title', 'nick']]], $this->createdIndexes, 'the delete shrinks the engine index and the rollback rebuilds it on both columns');
+    }
+
     /**
      * @return list<Attribute>
      */
@@ -166,7 +199,14 @@ final class CreateAttributesRollbackTest extends TestCase
 
     private function adapter(): Memory
     {
-        $metadataFailure = fn (): ?RuntimeException => $this->metadataFailure;
+        $metadataFailure = fn (Document $document): ?RuntimeException => $this->deletedColumn === null
+            || ! \in_array($this->deletedColumn, \array_map(static fn (Attribute $attribute): string => $attribute->key, Collection::fromDocument($document)->attributes()), true)
+                ? $this->metadataFailure
+                : null;
+        $recreateFailure = fn (): ?RuntimeException => $this->recreateFailure;
+        $createIndex = function (Index $index): void {
+            $this->createdIndexes[] = [$index->key, $index->attributes];
+        };
         $drop = function (string $id): void {
             if (\in_array($id, $this->lockedColumns, true)) {
                 throw $this->dropError ?? ($this->driverErrors
@@ -177,8 +217,8 @@ final class CreateAttributesRollbackTest extends TestCase
             $this->dropped[] = $id;
         };
 
-        return new class ($metadataFailure, $drop) extends Memory {
-            public function __construct(private readonly \Closure $metadataFailure, private readonly \Closure $drop)
+        return new class ($metadataFailure, $drop, $recreateFailure, $createIndex) extends Memory {
+            public function __construct(private readonly \Closure $metadataFailure, private readonly \Closure $drop, private readonly \Closure $recreateFailure, private readonly \Closure $createIndex)
             {
                 parent::__construct();
             }
@@ -186,7 +226,7 @@ final class CreateAttributesRollbackTest extends TestCase
             #[\Override]
             public function updateDocument(Document $collection, string $id, Document $document, bool $skipPermissions): Document
             {
-                $failure = ($this->metadataFailure)();
+                $failure = ($this->metadataFailure)($document);
                 if ($failure instanceof RuntimeException && $collection->getId() === Database::METADATA) {
                     throw $failure;
                 }
@@ -200,6 +240,25 @@ final class CreateAttributesRollbackTest extends TestCase
                 ($this->drop)($id);
 
                 return parent::deleteAttribute($collection, $id);
+            }
+
+            #[\Override]
+            public function createAttribute(string $collection, Attribute $attribute): bool
+            {
+                $failure = ($this->recreateFailure)();
+                if ($failure instanceof RuntimeException) {
+                    throw $failure;
+                }
+
+                return parent::createAttribute($collection, $attribute);
+            }
+
+            #[\Override]
+            public function createIndex(string $collection, Index $index, array $indexAttributeTypes = [], array $collation = []): bool
+            {
+                ($this->createIndex)($index);
+
+                return parent::createIndex($collection, $index, $indexAttributeTypes, $collation);
             }
         };
     }

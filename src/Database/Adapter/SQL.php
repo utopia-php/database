@@ -1326,7 +1326,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, \array_values($permissionIds), $context));
         } catch (Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+            throw $this->processWriteException($e);
         }
 
         return $deleted;
@@ -1501,11 +1501,28 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, [$id], $context));
-        } catch (\Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+        } catch (Throwable $e) {
+            throw $this->processWriteException($e);
         }
 
         return $deleted > 0;
+    }
+
+    /**
+     * The failure of a document write as this library's exception: a driver error mapped by processException(),
+     * so that a lock conflict stays a retryable `Exception\Contention`, and an exception of this library unchanged.
+     */
+    protected function processWriteException(Throwable $e): DatabaseException
+    {
+        if ($e instanceof PDOException) {
+            $e = $this->processException($e);
+        }
+
+        if ($e instanceof DatabaseException) {
+            return $e;
+        }
+
+        return new DatabaseException($e->getMessage(), $e->getCode(), $e);
     }
 
     /**
@@ -3922,7 +3939,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  bool  $insert  Whether the changes are created: inserted with no conflict clause, so that a stored
      *                        document with the same id fails the statement instead of being overwritten
      *
-     * @throws DatabaseException
+     * @throws DatabaseException|PDOException
      */
     protected function executeUpsertBatch(
         string $name,
@@ -4041,7 +4058,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             ));
         }
 
+        $guard = $this->getConflictGuardExpression();
+        if ($guard !== null) {
+            // Assigned first, so the row is checked before any column changes.
+            $updateColumns = [Storage::UID, ...$updateColumns];
+        }
+
         $builder->onConflict($conflictKeys, $updateColumns);
+
+        if ($guard !== null) {
+            $builder->conflictSetRaw(Storage::UID, $guard);
+        }
 
         // conflictSetRaw() takes the column names given to onConflict(); the expression methods quote their own.
         if (! empty($attribute)) {
@@ -4067,6 +4094,9 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
         } elseif ($this->sharedTables) {
             foreach ($updateColumns as $column) {
+                if ($column === Storage::UID) {
+                    continue;
+                }
                 $builder->conflictSetRaw($column, $this->getConflictTenantExpression($column));
             }
         }
@@ -7085,6 +7115,16 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     protected function insertRequiresAlias(): bool
     {
         return false;
+    }
+
+    /**
+     * The value an upsert's conflict clause assigns to the document ID: the ID
+     * itself when the matched row is the upserted document, an error otherwise.
+     * Null where the clause names its conflict columns and matches no other row.
+     */
+    protected function getConflictGuardExpression(): ?string
+    {
+        return null;
     }
 
     /**

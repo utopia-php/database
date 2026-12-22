@@ -903,6 +903,8 @@ trait Documents
         if ($cacheable && $definition) {
             $describedKey = $this->getCacheBaseKeys($id)[0];
             $collectionState = $this->loadDocumentCacheState($describedKey);
+            // A failed epoch read shows no writer. Saved, it would stop every reader from caching the collection's documents.
+            $fillDefinition = $fillDefinition && ($collectionState->value !== null || $collectionState->blockedAt !== null);
         }
 
         $document = $this->castAfterDocument($collection, $document);
@@ -3708,6 +3710,7 @@ trait Documents
         $last = $cursor;
         $found = 0;
         $modified = 0;
+        $enclosed = $this->adapter->inTransaction();
 
         while (true) {
             if ($limit && $limit < $batchSize && $limit > 0) {
@@ -3742,7 +3745,7 @@ trait Documents
             try {
                 $deleted = $this->withMutation(Event::DocumentsDelete, $cacheTarget, fn (): array => $this->deleteBatch($collection, $batch, $parsed));
             } catch (ContentionException $error) {
-                if ($modified > 0 && ! $this->adapter->inTransaction()) {
+                if ($modified > 0 && ! $enclosed) {
                     $this->announceBatchDeleted($collection, $modified);
                 }
 
@@ -4158,7 +4161,10 @@ trait Documents
         }
     }
 
-    /** Current CAS identity, or a blocked state while writers are registered. */
+    /**
+     * Current CAS identity, or a blocked state while writers are registered. A state that cannot be read has neither:
+     * no writer was seen, so it must not be cached as a block.
+     */
     private function loadDocumentCacheState(string $collectionKey): Epoch
     {
         if (! $this->cache->supportsVersioning()) {
@@ -4169,7 +4175,7 @@ trait Documents
         } catch (Throwable $error) {
             Console::warning('Warning: Failed to load document cache epoch: '.$error->getMessage());
 
-            return new Epoch(blockedAt: \time());
+            return new Epoch();
         }
     }
 

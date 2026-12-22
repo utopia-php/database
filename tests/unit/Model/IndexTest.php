@@ -222,6 +222,19 @@ final class IndexTest extends TestCase
         $this->assertSame('by_age', $index->key);
     }
 
+    public function testWithAttributesReturnsACopyWithNewAttributes(): void
+    {
+        $index = Index::unique('by_city', ['city', 'name'], [32, null], [OrderDirection::Desc, null]);
+        $changed = $index->withAttributes(['town', 'name']);
+
+        $this->assertSame(['town', 'name'], $changed->attributes);
+        $this->assertSame('by_city', $changed->key);
+        $this->assertSame(IndexType::Unique, $changed->type);
+        $this->assertSame([32, null], $changed->lengths);
+        $this->assertSame([OrderDirection::Desc, null], $changed->orders);
+        $this->assertSame(['city', 'name'], $index->attributes);
+    }
+
     public function testWithLengthsReturnsACopyWithNewLengths(): void
     {
         $index = Index::key('by_name', ['first', 'last'], [16, 16]);

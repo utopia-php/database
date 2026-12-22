@@ -12,6 +12,7 @@ use Utopia\Database\Adapter\Memory;
 use Utopia\Database\Attribute;
 use Utopia\Database\Cache\Invalidator;
 use Utopia\Database\Cache\Query;
+use Utopia\Database\Cache\Unfinished;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
@@ -54,6 +55,7 @@ final class InvalidationRestoreFailureTest extends TestCase
         } finally {
             $this->failing = false;
         }
+        Unfinished::reset();
 
         $this->assertSame('kept', $database->getDocument(self::COLLECTION, 'kept')->getAttribute('entry'));
 

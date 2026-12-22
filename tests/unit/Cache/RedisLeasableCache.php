@@ -192,6 +192,11 @@ class RedisLeasableCache implements CacheAdapter, Versioned
         $this->failingCompletions = true;
     }
 
+    public function recoverCompletions(): void
+    {
+        $this->failingCompletions = false;
+    }
+
     public function failFieldPurges(): void
     {
         $this->failingFieldPurges = true;

@@ -14,6 +14,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Builder\MariaDB as MariaDBBuilder;
 use Utopia\Database\Builder\Scoping;
 use Utopia\Database\Capability;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
@@ -594,6 +595,41 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
     }
 
     /**
+     * @return list<string>
+     *
+     * @throws DatabaseException
+     */
+    #[\Override]
+    public function getSharedIndexes(string $collection, int|string|null $owner): array
+    {
+        if (! $this->sharedTables) {
+            return [];
+        }
+
+        $statement = $this->prepareStatement(
+            'SELECT '.$this->quote(Collection::INDEXES).' FROM '.$this->getTable(Database::METADATA).' WHERE '.$this->quote(Storage::UID).' = ? AND NOT ('.$this->quote(Storage::TENANT).' <=> ?)',
+            Event::IndexDelete,
+        );
+        $statement->bindValue(1, $collection);
+        $statement->bindValue(2, $owner);
+
+        try {
+            $this->execute($statement);
+            $definitions = $statement->fetchAll(PDO::FETCH_COLUMN);
+            $statement->closeCursor();
+        } catch (PDOException $e) {
+            throw $this->processException($e);
+        }
+
+        $keys = [];
+        foreach ($definitions as $indexes) {
+            \array_push($keys, ...self::indexKeys($indexes));
+        }
+
+        return $keys;
+    }
+
+    /**
      * @throws Exception
      */
     #[\Override]
@@ -1163,6 +1199,47 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         $driver = $this->getDriver();
 
         return $driver instanceof PDOProxy ? $driver->getRound() : 0;
+    }
+
+    /**
+     * ON DUPLICATE KEY UPDATE matches a row by any unique key, not only by its
+     * ID. A subquery of two rows is an error in every SQL mode, and is only
+     * evaluated for a row that is not the upserted document.
+     */
+    #[\Override]
+    protected function getConflictGuardExpression(): string
+    {
+        $uid = $this->quote(Storage::UID);
+        $same = "{$uid} = VALUES({$uid})";
+        if ($this->sharedTables) {
+            $tenant = $this->quote(Storage::TENANT);
+            $same .= " AND {$tenant} <=> VALUES({$tenant})";
+        }
+
+        return "IF({$same}, {$uid}, (SELECT 1 UNION ALL SELECT 2))";
+    }
+
+    #[\Override]
+    protected function executeUpsertBatch(
+        string $name,
+        array $changes,
+        array $spatialAttributes,
+        string $attribute,
+        array $operators,
+        array $attributeDefaults,
+        bool $hasOperators,
+        bool $insert = false,
+    ): void {
+        try {
+            parent::executeUpsertBatch($name, $changes, $spatialAttributes, $attribute, $operators, $attributeDefaults, $hasOperators, $insert);
+        } catch (PDOException $e) {
+            // Raised by getConflictGuardExpression(). Any other statement keeps this error.
+            if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {
+                throw new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
+            }
+
+            throw $e;
+        }
     }
 
     #[\Override]

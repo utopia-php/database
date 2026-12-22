@@ -3934,7 +3934,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string, Operator>  $operators  Operator map keyed by attribute name
      * @param  array<string, mixed>  $attributeDefaults  Attribute default values
      *
-     * @throws DatabaseException
+     * @throws DatabaseException|PDOException
      */
     protected function executeUpsertBatch(
         string $name,

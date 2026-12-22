@@ -6296,7 +6296,8 @@ trait DocumentTests
         try {
             $adapter->rawQuery('SELECT (SELECT 1 UNION ALL SELECT 2)');
             $this->fail('A subquery of two rows was accepted');
-        } catch (PDOException $e) {
+        } catch (Throwable $e) {
+            $this->assertInstanceOf(PDOException::class, $e);
             $this->assertSame(1242, $e->errorInfo[1] ?? null);
         }
     }

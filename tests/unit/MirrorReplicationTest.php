@@ -218,6 +218,19 @@ final class MirrorReplicationTest extends TestCase
         $this->assertSame($source->getCreatedAt(), $replica->getCreatedAt());
     }
 
+    public function testABulkUpdateReachesTheDestinationWithoutTheAttributesTheSourceDropped(): void
+    {
+        $this->mirror->getSource()->setDropUnknownAttributes(true);
+        $updates = new Document(['title' => 'bulk', 'unknown' => 'dropped']);
+
+        $this->mirror->updateDocuments(self::NOTES, $updates);
+
+        $this->assertSame([], $this->errors);
+        $this->assertSame('bulk', $this->mirror->getSource()->getDocument(self::NOTES, 'public')->getAttribute('title'));
+        $this->assertSame('bulk', $this->destination->getDocument(self::NOTES, 'public')->getAttribute('title'));
+        $this->assertSame('dropped', $updates->getAttribute('unknown'));
+    }
+
     public function testReplicationRunsUnderTheCallersStateAfterTheCallerLeftItsScope(): void
     {
         $this->inCoroutine(function (): void {

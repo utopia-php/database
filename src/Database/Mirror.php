@@ -1345,7 +1345,10 @@ class Mirror extends Database
     public function upsertDocument(string $collection, Document $document): Document
     {
         $given = self::givenKeys($document);
-        $upserted = $this->source->upsertDocument($collection, $document);
+        $id = $document->getId();
+        $upserted = $this->source->upsertSingle($collection, $document, static function (string $stored) use (&$id): void {
+            $id = $stored;
+        });
 
         $destination = $this->destination;
         if (
@@ -1360,10 +1363,7 @@ class Mirror extends Database
             return $this->decorate(Event::DocumentUpsert, $collection, $upserted);
         }
 
-        $clone = self::supplied($document, $given);
-        if (! $upserted->isEmpty()) {
-            $clone->setAttribute(Document::ID, $upserted->getId());
-        }
+        $clone = self::supplied($document, $given)->setAttribute(Document::ID, $id);
         foreach ([Document::CREATED_AT, Document::UPDATED_AT] as $key) {
             $date = $upserted->getAttribute($key);
             if ($date !== null) {
@@ -1423,8 +1423,11 @@ class Mirror extends Database
         try {
             $modified = $this->source->upsertInBatches($collection, $documents, $batchSize, $onNext, $increase, $track);
         } catch (Throwable $error) {
-            if ($committed > 0 && ! $this->source->getAdapter()->inTransaction()) {
-                $this->replicateUpserts($collection, \array_slice($given, 0, $committed), \array_slice($written->getArrayCopy(), 0, $committed), $batchSize, $increase);
+            if ($committed > 0) {
+                $accepted = \array_slice($written->getArrayCopy(), 0, $committed);
+                $replay = fn () => $this->replicateUpserts($collection, \array_slice($given, 0, $committed), $accepted, $batchSize, $increase);
+                // The caller can still commit the batches before the failed one, or roll them back
+                $this->source->getAdapter()->inTransaction() ? $this->source->onceCommitted($replay) : $replay();
             }
 
             throw $error;

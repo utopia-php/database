@@ -7131,7 +7131,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * The index a locking read must use, on engines that lock every row they examine and not only the rows returned.
      * Null leaves the choice to the engine.
      *
-     * @param  array<Query>  $queries
+     * @param  array<BaseQuery>  $queries
      */
     protected function lockingIndex(array $queries): ?string
     {

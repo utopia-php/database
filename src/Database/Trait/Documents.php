@@ -2409,6 +2409,21 @@ trait Documents
         string $collection,
         Document $document,
     ): Document {
+        return $this->upsertSingle($collection, $document);
+    }
+
+    /**
+     * upsertDocument(), telling $onStored the id the document is stored under, which the result does not hold when
+     * nothing changed and the caller may not read it.
+     *
+     * @internal
+     *
+     * @param  (callable(string $id): void)|null  $onStored
+     *
+     * @throws Throwable
+     */
+    protected function upsertSingle(string $collection, Document $document, ?callable $onStored = null): Document
+    {
         $result = null;
         $created = false;
         $id = $document->getId();
@@ -2426,6 +2441,10 @@ trait Documents
                 $id = $stored->getId();
             },
         );
+
+        if ($onStored !== null) {
+            $onStored($result?->getId() ?? $id);
+        }
 
         if ($result === null) {
             return $this->skipQueryHooks(fn (): Document => $this->getDocument($collection, $id));
@@ -2594,7 +2613,7 @@ trait Documents
         $resolved = [];
         $written = 0;
         foreach ($batches as $input) {
-            [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $internalKeys, $declaredKeys, $time, $increase, $resolved);
+            [$chunk, $hasOperators, $batch, $seen, $skipped, $working] = $this->upsertBatch($adapter, $collection, $input, $given, $internalKeys, $declaredKeys, $time, $increase, $resolved);
             $resolved += \array_flip($seen);
             $written += \count($input);
 
@@ -2719,6 +2738,7 @@ trait Documents
      *
      * @param  Adapter&Feature\Upserts  $adapter  The adapter, which has the feature itself or through the adapters it delegates to
      * @param  array<int|string, Document>  $input
+     * @param  array<int|string, Document>  $given  The documents the caller passed, by the keys of $input
      * @param  array<string, int>  $internalKeys
      * @param  array<string, int>  $declaredKeys
      * @param  array<int|string, int>  $resolved  The identities of the stored documents the earlier batches resolved
@@ -2730,6 +2750,7 @@ trait Documents
         Adapter $adapter,
         Collection $collection,
         array $input,
+        array $given,
         array $internalKeys,
         array $declaredKeys,
         string $time,
@@ -2737,6 +2758,9 @@ trait Documents
         array $resolved,
     ): array {
         $failure = null;
+        /** @var array{written: array<int|string, Document>, changed: array<int|string, Change>}|null $committed */
+        $committed = null;
+        $enclosed = $adapter->inTransaction();
 
         for ($attempt = 0; ; $attempt++) {
             // Populated from the locked rows instead
@@ -2745,7 +2769,7 @@ trait Documents
                 throw $failure->duplicate;
             }
 
-            $write = function () use ($adapter, $collection, $input, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved): array {
+            $write = function () use ($adapter, $collection, $input, &$committed, $stored, $internalKeys, $declaredKeys, $time, $increase, $resolved): array {
                 $existing = $this->lockDocumentsToUpsert($collection, $stored);
                 $chunk = [];
                 $working = [];
@@ -2812,6 +2836,9 @@ trait Documents
                 }
 
                 $this->queueDocumentPurges($collection->getId(), $batch);
+                $this->onceCommitted(static function () use (&$committed, $working, $chunk): void {
+                    $committed = ['written' => $working, 'changed' => $chunk];
+                });
 
                 return [$chunk, $hasOperators, $batch, $identities, $skipped, $working];
             };
@@ -2827,6 +2854,17 @@ trait Documents
                 }
 
                 $failure = $collision;
+            } catch (Throwable $error) {
+                // A purge listener that throws after the commit ends the call, though the batch is written
+                if (! $enclosed && $committed !== null) {
+                    $written = $committed['written'];
+                    foreach (\array_keys($committed['changed']) as $key) {
+                        $written[$key] = $this->decode($collection, $this->castAfterDocument($collection, clone $written[$key]));
+                    }
+                    $this->returnWritten($given, $written);
+                }
+
+                throw $error;
             }
         }
     }

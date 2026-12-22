@@ -33,10 +33,11 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception\Conflict as ConflictException;
-use Utopia\Database\Exception\Structure as StructureException;
+use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Filter\Registry;
 use Utopia\Database\Hook\Decorator;
 use Utopia\Database\Hook\Relationships;
+use Utopia\Database\Hook\Transform;
 use Utopia\Database\Index;
 use Utopia\Database\Mirror;
 use Utopia\Database\Mirror\Failure;
@@ -644,14 +645,16 @@ class MirrorTest extends TestCase
         $mirror = $this->seed(new Mirror($source, $destination));
         $destination->updateDocument(self::COLLECTION, 'first', new Document(['title' => 'stale']));
 
+        $this->refuseUpsert($source, 2);
+
         try {
             $mirror->upsertDocuments(self::COLLECTION, [
                 new Document([Document::ID => 'first', 'title' => 'first']),
                 new Document([Document::ID => 'created', 'title' => 'created']),
-                new Document([Document::ID => 'refused', 'title' => \str_repeat('x', 65)]),
+                new Document([Document::ID => 'refused', 'title' => 'refused']),
             ], batchSize: 2);
-            $this->fail('A title longer than the attribute allows must be refused');
-        } catch (StructureException) {
+            $this->fail('The engine refuses the second batch');
+        } catch (LimitException) {
         }
 
         $this->assertSame('created', $destination->getDocument(self::COLLECTION, 'created')->getAttribute('title'), 'The committed batch reaches the destination');
@@ -667,17 +670,95 @@ class MirrorTest extends TestCase
         $mirror = $this->seed(new Mirror($source, $destination));
         $destination->updateDocument(self::COLLECTION, 'first', new Document(['title' => 'stale']));
 
+        $this->refuseUpsert($source, 1);
+
         try {
             $mirror->upsertDocuments(self::COLLECTION, [
                 new Document([Document::ID => 'first', 'title' => 'first']),
-                new Document([Document::ID => 'refused', 'title' => \str_repeat('x', 65)]),
+                new Document([Document::ID => 'refused', 'title' => 'refused']),
             ], batchSize: 1);
-            $this->fail('A title longer than the attribute allows must be refused');
-        } catch (StructureException) {
+            $this->fail('The engine refuses the second batch');
+        } catch (LimitException) {
         }
 
         $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'), 'The committed batch that changed nothing repairs the destination');
         $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty(), 'The refused batch does not reach it');
+    }
+
+    /**
+     * @return iterable<string, array{bool, string}>
+     */
+    public static function outcomes(): iterable
+    {
+        yield 'committed' => [true, 'renamed'];
+        yield 'rolled back' => [false, 'first'];
+    }
+
+    #[DataProvider('outcomes')]
+    public function testBatchesBeforeAFailedOneReachTheDestinationOnlyWhenTheEnclosingTransactionCommits(bool $commits, string $title): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $this->refuseUpsert($source, 2);
+
+        try {
+            $mirror->withTransaction(function () use ($mirror, $destination, $commits): void {
+                try {
+                    $mirror->upsertDocuments(self::COLLECTION, [
+                        new Document([Document::ID => 'first', 'title' => 'renamed']),
+                        new Document([Document::ID => 'refused', 'title' => 'refused']),
+                    ], batchSize: 1);
+                    $this->fail('The engine refuses the second batch');
+                } catch (LimitException) {
+                }
+                $this->assertSame('first', $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+
+                if (! $commits) {
+                    throw new ConflictException('Rolled back');
+                }
+            });
+        } catch (ConflictException) {
+        }
+
+        $this->assertSame($title, $source->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertSame($title, $destination->getDocument(self::COLLECTION, 'first')->getAttribute('title'));
+        $this->assertTrue($destination->getDocument(self::COLLECTION, 'refused')->isEmpty());
+    }
+
+    public function testAnUnchangedUpsertTheCallerCannotReadReplaysTheIdTheSourceStores(): void
+    {
+        $source = self::sqlite();
+        $destination = self::sqlite();
+        $mirror = $this->seed(new Mirror($source, $destination));
+        $source->createDocument(self::COLLECTION, new Document([Document::ID => 'abc', 'title' => 'stored', 'views' => 1]));
+        $source->updateCollection(self::COLLECTION, new CollectionUpdate(permissions: [Permission::create(Role::any()), Permission::update(Role::any())]));
+
+        $mirror->withTransaction(static fn (): Document => $mirror->upsertDocument(self::COLLECTION, new Document([Document::ID => 'ABC', 'title' => 'stored'])));
+
+        $this->assertSame('abc', $destination->getDocument(self::COLLECTION, 'abc')->getId());
+    }
+
+    /**
+     * Make a database's engine refuse the upsert statement of the given number, counted from now.
+     */
+    private function refuseUpsert(Database $database, int $number): void
+    {
+        $database->getAdapter()->addTransform('refuse', new class ($number) implements Transform {
+            public function __construct(private int $remaining)
+            {
+            }
+
+            #[\Override]
+            public function transform(Event $event, string $query): string
+            {
+                if ($event === Event::DocumentsUpsert && --$this->remaining === 0) {
+                    throw new LimitException('Refused');
+                }
+
+                return $query;
+            }
+        });
     }
 
     public function testSingleUpsertThroughMirrorHonoursTheRequestTimestamp(): void

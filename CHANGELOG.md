@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwrite/appwrite/issues/12960)).
+
+### Fixed
+
+- `upsertDocument()` and `upsertDocuments()` merge onto the stored rows as locked in the transaction that writes them,
+  so a write to an attribute the upsert leaves out is kept. The rows are locked by primary key, so no other row, in
+  shared tables no other tenant's, is locked.
+- An upsert's create is a plain insert. When another writer created the document first, the batch runs again and merges
+  onto it, at most twice. It never merges onto a document that only holds the same unique value: that fails with
+  `Exception\Unique` on every engine.
+- A mirrored upsert hands the destination only the attributes it was given, under the stored id.
+
+### Changed
+
+- Each batch of `upsertDocuments()` reads and writes in one transaction and commits on its own, unless a transaction is
+  already open. All documents are checked before the first batch is written, but a concurrent write can still fail a
+  later batch and leave the earlier ones written.
+- An upsert that names a stored document twice is refused before anything is written, also when a copy changes nothing
+  or the ids differ only in case.
+- An upsert that changes nothing still opens a transaction and locks the rows it found. Overlapping bulk upserts wait
+  for each other, so they take longer than when they overwrote each other.
+- `Adapter::find()` takes `bool $forUpdate = false` as its last parameter. An adapter that overrides `find()` must
+  accept it.
+
+### Known limits
+
+- Redis has no row locks: an upsert there can still overwrite an update that lands between its read and its write.
+
 ## 10.5.1
 
 10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship and how a failed relationship update

@@ -478,14 +478,16 @@ final class UpsertRaceTest extends TestCase
         [$database, $engine] = $this->database();
         $database->addHook(new FailingLifecycle(Event::DocumentPurge, new DuplicateException('A purge listener failed')));
 
+        $given = new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active']);
         try {
-            $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active'])], increase: 'score');
+            $database->upsertDocuments(self::COLLECTION, [$given], increase: 'score');
             $this->fail('The purge listener\'s failure reaches the caller');
         } catch (DuplicateException $error) {
             $this->assertSame('A purge listener failed', $error->getMessage());
         }
 
         $this->assertSame(1, $engine->upserts, 'The committed batch is not written again');
+        $this->assertNotNull($given->getUpdatedAt(), 'The given document holds what was written');
         $this->assertStored($database, 'rookie', 1, 'active');
     }
 

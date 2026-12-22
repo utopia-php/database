@@ -14,6 +14,11 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
   error (409).
 - A mirrored upsert hands the destination only the attributes it was given, under the stored id.
 
+### Added
+
+- `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
+  deletes do.
+
 ### Changed
 
 - Each batch of `upsertDocuments()` reads and writes in one transaction and commits on its own, unless a transaction is

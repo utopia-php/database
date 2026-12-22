@@ -200,12 +200,61 @@ final class PreimagesTest extends TestCase
         $this->assertSame(['a', 'b', 'batch', 'c'], $this->values($recorder, 'title'));
     }
 
-    public function testUpsertsAndCreatesThatSkipDuplicatesGiveNothing(): void
+    public function testAnUpsertGivesTheRowItReplaces(): void
     {
         [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
 
         $database->upsertDocument(self::POSTS, new Document([Document::ID => 'a', 'title' => 'upserted', 'views' => 9]));
-        $database->upsertDocument(self::POSTS, $this->post('b'));
+        $database->upsertDocument(self::POSTS, new Document([Document::ID => 'a', 'title' => 'again', 'views' => 9]));
+
+        $this->assertSame([self::POSTS.'/a', self::POSTS.'/a'], $recorder->names());
+        $this->assertSame(['a', 'upserted'], $this->values($recorder, 'title'));
+        $this->assertTrue($recorder->captured[0]->confirmed);
+    }
+
+    public function testAnUpsertThatChangesNothingGivesTheRowItLocked(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
+
+        $database->upsertDocument(self::POSTS, $this->post('a'));
+
+        $this->assertSame(['a'], $this->values($recorder, 'title'));
+    }
+
+    public function testABatchUpsertGivesTheRowsItReplacesInSequenceOrderAndNothingForTheOthers(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['c', 'a', 'b']);
+
+        $database->upsertDocuments(self::POSTS, \array_map(
+            static fn (string $id): Document => new Document([Document::ID => $id, 'title' => 'upserted', 'views' => 9]),
+            ['a', 'new', 'b', 'c'],
+        ));
+
+        $this->assertSame(['c', 'a', 'b'], $this->values($recorder, 'title'));
+    }
+
+    public function testARolledBackUpsertGivesNothing(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
+
+        $error = null;
+        try {
+            $database->withTransaction(function () use ($database): void {
+                $database->upsertDocument(self::POSTS, new Document([Document::ID => 'a', 'title' => 'upserted', 'views' => 9]));
+                throw new \RuntimeException('roll back');
+            });
+        } catch (\RuntimeException $thrown) {
+            $error = $thrown;
+        }
+
+        $this->assertSame('roll back', $error->getMessage());
+        $this->assertSame([], $recorder->names());
+    }
+
+    public function testCreatesThatSkipDuplicatesGiveNothing(): void
+    {
+        [$database, $recorder] = $this->recorded(HookFixture::sqlite(...), ['a']);
+
         $database->ignoreDuplicates(fn (): int => $database->createDocuments(self::POSTS, [$this->post('a'), $this->post('c')]));
 
         $this->assertSame([], $recorder->names());
@@ -279,6 +328,12 @@ final class PreimagesTest extends TestCase
         $this->assertSame($sql ? '["x","y"]' : ['x', 'y'], $before->getAttribute('tags'), 'An array attribute is given as the adapter stores it');
         $this->assertSame('s1', $before->getId());
         $this->assertNotNull($before->getSequence());
+
+        if ($sql) {
+            $row = $database->getAdapter()->getDocument($database->getCollection('secrets'), 's1');
+            $database->upsertDocument('secrets', new Document([Document::ID => 's1', 'tags' => ['upserted']]));
+            $this->assertEquals($row, $recorder->captured[1]->before, 'An upsert gives the row as the adapter returned it');
+        }
     }
 
     public function testOnlyARegisteredHookCostsABatchItsExtraReads(): void
@@ -297,12 +352,13 @@ final class PreimagesTest extends TestCase
             $database->updateDocument(self::POSTS, 'a', new Document(['title' => 'changed']));
             $database->updateDocuments(self::POSTS, new Document(['title' => 'batch']), [Query::equal('$id', ['a', 'b'])]);
             $database->deleteDocuments(self::POSTS, [Query::equal('$id', ['b', 'c'])]);
+            $database->upsertDocuments(self::POSTS, [new Document([Document::ID => 'd', 'title' => 'upserted', 'views' => 9]), $this->post('f')]);
 
             $counts[$hooked ? 'hooked' : 'plain'] = $adapter->take();
         }
 
         [$reads, $lookups] = $counts['plain'];
-        $this->assertSame([$reads + 4, $lookups + 1], $counts['hooked']);
+        $this->assertSame([$reads + 5, $lookups + 1], $counts['hooked']);
     }
 
     /**
@@ -443,6 +499,38 @@ final class PreimagesTest extends TestCase
         $given = \array_map(static fn ($preimage): array => [$preimage->tenant, $preimage->before?->getAttribute('title')], $recorder->captured);
         $this->assertSame([[8, 'tenant 8'], [8, 'changed']], $given);
         $this->assertSame('tenant 7', $database->withTenant(7, fn (): Document => $database->getDocument(self::POSTS, 'same'))->getAttribute('title'));
+    }
+
+    public function testAnUpsertUnderTenantPerDocumentGivesEachRowWithItsTenant(): void
+    {
+        $authorization = new Authorization();
+        $authorization->addRole(Role::any()->toString());
+        $database = (new Database(new SQLite(new PDO('sqlite::memory:')), new Cache(new None())))
+            ->setAuthorization($authorization)
+            ->setDatabase('preimages_upsert_tenants')
+            ->setNamespace('preimages_upsert_tenants_'.\uniqid())
+            ->setSharedTables(true)
+            ->setTenant(null)
+            ->setTenantPerDocument(true);
+        $database->create();
+        $database->createCollection(Collection::create(
+            id: self::POSTS,
+            attributes: [Attribute::string(key: 'title', size: 64)],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any()), Permission::update(Role::any()), Permission::delete(Role::any())],
+        ));
+        foreach ([7, 8] as $tenant) {
+            $database->createDocument(self::POSTS, new Document([Document::ID => 'same', '$tenant' => $tenant, 'title' => 'tenant '.$tenant]));
+        }
+        $recorder = new PreimagesRecorder();
+        $database->addHook($recorder);
+
+        $database->upsertDocuments(self::POSTS, \array_map(
+            static fn (int $tenant): Document => new Document([Document::ID => 'same', '$tenant' => $tenant, 'title' => 'upserted']),
+            [7, 8, 9],
+        ));
+
+        $given = \array_map(static fn ($preimage): array => [$preimage->tenant, $preimage->before?->getAttribute('title')], $recorder->captured);
+        $this->assertEquals([[7, 'tenant 7'], [8, 'tenant 8']], $given);
     }
 
     /**

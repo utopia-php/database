@@ -3267,6 +3267,7 @@ trait Documents
      * locked, to merge onto. The rows are locked by their sequences, in ascending order, so that two batches of the
      * same documents wait for each other instead of deadlocking, and a concurrent change of an id's spelling is kept.
      * A row gone since, replaced under its id, or renamed to another id is not matched, so its document is created.
+     * Each matched row is given to the {@see Hook\Preimages} hooks once the transaction commits.
      *
      * @param  array<string, Document>  $stored  The stored documents, by the upsertKey() of the document requesting each
      * @return array<string, array{Document, Document}> Each locked stored document with its relationships populated,
@@ -3306,6 +3307,7 @@ trait Documents
         }
 
         $existing = [];
+        $replaced = [];
         foreach ($stored as $requested => $document) {
             $tenant = $perTenant ? $document->getTenant() : null;
             $locked = ($tenant === null ? '' : (string) $tenant)."\0".$document->getSequence();
@@ -3323,7 +3325,10 @@ trait Documents
             }
 
             $existing[$requested] = [$populated[$locked], $row];
+            $replaced[$locked] = true;
         }
+
+        $this->captureBatchPreimages($collection, \array_values(\array_intersect_key($rows, $replaced)));
 
         return $existing;
     }

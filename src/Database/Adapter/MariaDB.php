@@ -39,6 +39,7 @@ use Utopia\Database\Schema\Column as SchemaColumn;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Storage;
 use Utopia\Query\Builder\SQL as SQLBuilder;
+use Utopia\Query\Method;
 use Utopia\Query\Query as BaseQuery;
 use Utopia\Query\Schema\ColumnType;
 use Utopia\Query\Schema\IndexType;
@@ -1202,6 +1203,31 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
     }
 
     /**
+     * For many ids the optimizer prefers an index on the tenant or a scan of the table, and InnoDB then locks rows no
+     * id asked for, in shared tables also those of other tenants.
+     */
+    #[\Override]
+    protected function lockingIndex(array $queries): ?string
+    {
+        $index = null;
+        foreach ($queries as $query) {
+            if ($query->getMethod() !== Method::Equal) {
+                continue;
+            }
+
+            $attribute = $query->getAttribute();
+            if ($attribute === Document::SEQUENCE || $attribute === Storage::SEQUENCE) {
+                return 'PRIMARY';
+            }
+            if ($attribute === Document::ID || $attribute === Storage::UID) {
+                $index = Storage::UID;
+            }
+        }
+
+        return $index;
+    }
+
+    /**
      * ON DUPLICATE KEY UPDATE matches a row by any unique key, not only by its
      * ID. A subquery of two rows is an error in every SQL mode, and is only
      * evaluated for a row that is not the upserted document.
@@ -1227,10 +1253,11 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         string $attribute,
         array $operators,
         array $attributeDefaults,
-        bool $hasOperators
+        bool $hasOperators,
+        bool $insert = false,
     ): void {
         try {
-            parent::executeUpsertBatch($name, $changes, $spatialAttributes, $attribute, $operators, $attributeDefaults, $hasOperators);
+            parent::executeUpsertBatch($name, $changes, $spatialAttributes, $attribute, $operators, $attributeDefaults, $hasOperators, $insert);
         } catch (PDOException $e) {
             // Raised by getConflictGuardExpression(). Any other statement keeps this error.
             if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {

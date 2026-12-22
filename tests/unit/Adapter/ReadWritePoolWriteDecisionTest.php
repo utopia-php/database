@@ -15,6 +15,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Permission;
+use Utopia\Database\PermissionType;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
 use Utopia\Database\Validator\Authorization;
@@ -92,6 +93,23 @@ final class ReadWritePoolWriteDecisionTest extends TestCase
 
         $this->assertSame(1, $upserted, 'The existing document was read from a replica that has not seen the renewal');
         $this->assertSame('2025', $this->readFromThePrimary('session')->getAttribute('expiry'));
+    }
+
+    public function testALockingFindReadsThePrimary(): void
+    {
+        $primary = $this->createDatabase($this->primary);
+        $primary->updateDocument(self::COLLECTION, 'session', new Document(['expiry' => '2099']));
+        $collection = $primary->getCollection(self::COLLECTION);
+
+        $documents = $this->database->getAuthorization()->skip(fn (): array => $this->database->getAdapter()->find(
+            $collection,
+            [Query::equal('$id', ['session'])],
+            forPermission: PermissionType::Read,
+            forUpdate: true,
+        ));
+
+        $this->assertCount(1, $documents, 'The locking find should return the session');
+        $this->assertSame('2099', $documents[0]->getAttribute('expiry'), 'The locking find was routed to a replica that has not seen the renewal');
     }
 
     private function readFromThePrimary(string $id): Document

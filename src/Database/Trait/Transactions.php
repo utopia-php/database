@@ -199,6 +199,26 @@ trait Transactions
     }
 
     /**
+     * Run the callback once the open transaction's commit is confirmed; a rollback drops it, and so does a transaction
+     * begun on the adapter, whose commit the database does not see.
+     *
+     * @internal
+     *
+     * @param  Closure(): void  $callback
+     */
+    protected function onceCommitted(Closure $callback): void
+    {
+        $context = $this->getEventContext();
+        if (isset($this->afterCommit[$context])) {
+            $this->afterCommit[$context][] = static function (bool $confirmed) use ($callback): void {
+                if ($confirmed) {
+                    $callback();
+                }
+            };
+        }
+    }
+
+    /**
      * Run every queued after-commit callback, even after one of them fails.
      *
      * @param  list<Closure(bool): void>  $events

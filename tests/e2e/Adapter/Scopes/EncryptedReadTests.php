@@ -210,6 +210,45 @@ trait EncryptedReadTests
     }
 
     /**
+     * count() and sum() over distinct rows read the rows find() returns, so they refuse the selections it refuses.
+     */
+    public function testCountAndSumRefuseADistinctEncryptedSelection(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Aggregations) || ! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'encCnt'.\substr(\uniqid(), -6);
+        $this->createEncryptedCollection($database, $collection);
+
+        foreach ([
+            'secret' => [Query::select(['position', 'secret'])],
+            'j.secret' => [Query::join($collection, 'j', [Query::on('owner', '$id')]), Query::select(['position', 'j.secret'])],
+        ] as $attribute => $queries) {
+            foreach ([
+                'count' => static fn (): int => $database->count($collection, [Query::distinct(), ...$queries]),
+                'sum' => static fn (): int|float => $database->sum($collection, 'position', [Query::distinct(), ...$queries]),
+            ] as $method => $read) {
+                try {
+                    $read();
+                    $this->fail($method.'() read distinct encrypted attribute '.$attribute);
+                } catch (QueryException $e) {
+                    $this->assertSame('Cannot select distinct encrypted attribute: '.$attribute, $e->getMessage());
+                }
+            }
+        }
+
+        $this->assertSame(2, $database->count($collection, [Query::distinct(), Query::select(['label'])]));
+        $this->assertSame(3, $database->count($collection, [Query::distinct(), Query::select(['*'])]));
+        $this->assertEquals(\ord('a') + \ord('b') + \ord('c'), $database->sum($collection, 'position', [Query::distinct(), Query::select(['position'])]));
+        $this->assertSame(3, $database->count($collection, [Query::select(['secret'])]));
+    }
+
+    /**
      * A join alias may hold a hyphen and be 63 characters long: a selected encrypted attribute of that join decodes
      * with the joined `$id` read beside it.
      */

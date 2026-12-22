@@ -4507,14 +4507,6 @@ trait Documents
 
         $outerJoinIds = $distinct ? [] : $this->outerJoinIdSelections($selects, $joins, $joinedCollections);
 
-        // A distinct read compares stored values, and an encrypted value is stored with a random IV
-        if ($distinct) {
-            $encrypted = self::encryptedAttribute($collection, self::selectedAttributes($selects), $joinedByAlias);
-            if ($encrypted !== null) {
-                throw new QueryException('Cannot select distinct encrypted attribute: '.$encrypted);
-            }
-        }
-
         $queries = $this->readQueries($collection, $parsed, $joinedByAlias, $outerJoinIds);
 
         $selections = $this->validateSelections($collection, $selects, $distinct);
@@ -4886,16 +4878,24 @@ trait Documents
     }
 
     /**
-     * The queries the adapter reads for aggregate() and find(), and for count() over the same rows.
+     * The queries the adapter reads for aggregate() and find(), and for count() and sum() over the same rows.
      *
      * @param  array<string, Document>  $joinedByAlias  The collection each join alias reads
      * @param  list<string>  $outerJoinIds  The joined ids selected to tell an unmatched outer row (see outerJoinIdSelections())
      * @return array<Query>
      *
-     * @throws QueryException
+     * @throws QueryException When a distinct read selects an encrypted attribute
      */
     private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds): array
     {
+        // A distinct read compares stored values, and an encrypted value is stored with a random IV
+        if ($parsed->distinct) {
+            $encrypted = self::encryptedAttribute($collection, self::selectedAttributes($parsed->selections), $joinedByAlias);
+            if ($encrypted !== null) {
+                throw new QueryException('Cannot select distinct encrypted attribute: '.$encrypted);
+            }
+        }
+
         $queries = \array_merge(
             $parsed->selections,
             $outerJoinIds === [] ? [] : [Query::select($outerJoinIds)],

@@ -31,6 +31,7 @@ use Tests\E2E\Adapter\Scopes\RelationshipTests;
 use Tests\E2E\Adapter\Scopes\SchemalessTests;
 use Tests\E2E\Adapter\Scopes\SchemaReconciliationTests;
 use Tests\E2E\Adapter\Scopes\SpatialTests;
+use Tests\E2E\Adapter\Scopes\UpsertCollisionTests;
 use Tests\E2E\Adapter\Scopes\VectorTests;
 use Utopia\Database\Adapter;
 use Utopia\Database\Adapter\MariaDB;
@@ -78,6 +79,7 @@ abstract class Base extends TestCase
     use SchemaReconciliationTests;
     use SchemalessTests;
     use SpatialTests;
+    use UpsertCollisionTests;
     use VectorTests;
 
     /**

@@ -3310,7 +3310,8 @@ trait Documents
         $replaced = [];
         foreach ($stored as $requested => $document) {
             $tenant = $perTenant ? $document->getTenant() : null;
-            $locked = ($tenant === null ? '' : (string) $tenant)."\0".$document->getSequence();
+            $key = $tenant === null ? '' : (string) $tenant;
+            $locked = $key."\0".$document->getSequence();
             $row = $rows[$locked] ?? null;
             if ($row === null) {
                 continue;
@@ -3325,10 +3326,13 @@ trait Documents
             }
 
             $existing[$requested] = [$populated[$locked], $row];
-            $replaced[$locked] = true;
+            $replaced[$key][$locked] = $row;
         }
 
-        $this->captureBatchPreimages($collection, \array_values(\array_intersect_key($rows, $replaced)));
+        // Tenant by tenant, as the rows were locked
+        foreach (\array_keys($batches) as $key) {
+            $this->captureBatchPreimages($collection, \array_values($replaced[$key] ?? []));
+        }
 
         return $existing;
     }

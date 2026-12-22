@@ -526,11 +526,11 @@ final class PreimagesTest extends TestCase
 
         $database->upsertDocuments(self::POSTS, \array_map(
             static fn (int $tenant): Document => new Document([Document::ID => 'same', '$tenant' => $tenant, 'title' => 'upserted']),
-            [7, 8, 9],
+            [8, 9, 7],
         ));
 
         $given = \array_map(static fn ($preimage): array => [$preimage->tenant, $preimage->before?->getAttribute('title')], $recorder->captured);
-        $this->assertEquals([[7, 'tenant 7'], [8, 'tenant 8']], $given);
+        $this->assertEquals([[8, 'tenant 8'], [7, 'tenant 7']], $given, 'In the order the upsert locked the rows');
     }
 
     /**

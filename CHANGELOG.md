@@ -7,6 +7,10 @@
 - `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
   deletes do.
 
+### Changed
+
+- An upsert repeats its locking read after a deadlock.
+
 ## 10.5.6
 
 ### Changed

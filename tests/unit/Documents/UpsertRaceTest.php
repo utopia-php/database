@@ -423,6 +423,80 @@ final class UpsertRaceTest extends TestCase
         $this->assertSame(2, $engine->upserts, 'The create failed on the stored document, and the retry updated it');
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function deadlocks(): iterable
+    {
+        yield 'deadlock on MySQL and MariaDB, serialization failure on PostgreSQL' => ['40001'];
+        yield 'deadlock on PostgreSQL' => ['40P01'];
+    }
+
+    #[DataProvider('deadlocks')]
+    public function testALockingReadIsRepeatedAfterADeadlock(string $state): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $failures = 0;
+        $this->failLockingRead($engine, $peer, new ContentionException(self::DEADLOCK, $state), 2, $failures);
+
+        $database->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'score' => 1]));
+
+        $this->assertSame(2, $failures, 'The read failed twice and succeeded on its last attempt');
+        $this->assertSame(2, $engine->upserts, 'The create collided, and the retry updated the document once');
+        $this->assertStored($database, 'rookie', 1, 'banned');
+    }
+
+    /**
+     * @return iterable<string, array{string, string, int, int}>
+     */
+    public static function lockFailures(): iterable
+    {
+        yield 'a deadlock on every attempt' => [self::DEADLOCK, '40001', 3, 3];
+        yield 'a lock wait timeout' => ['Lock wait timeout exceeded', 'HY000', 1, 1];
+    }
+
+    #[DataProvider('lockFailures')]
+    public function testALockingReadThatKeepsFailingOrTimesOutFailsTheUpsert(string $message, string $state, int $times, int $expected): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $error = new ContentionException($message, $state);
+        $failures = 0;
+        $this->failLockingRead($engine, $peer, $error, $times, $failures);
+
+        try {
+            $database->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'score' => 1]));
+            $this->fail('The upsert must fail with the error of the read');
+        } catch (ContentionException $thrown) {
+            $this->assertSame($error, $thrown);
+        }
+
+        $this->assertSame($expected, $failures);
+        $this->assertSame(1, $engine->upserts, 'Nothing is written after the read failed');
+    }
+
+    public function testALockingReadInAnOuterTransactionIsNotRepeatedOnItsOwn(): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $failures = 0;
+        $this->failLockingRead($engine, $peer, new ContentionException(self::DEADLOCK, '40001'), 1, $failures);
+        $outcomes = [];
+
+        $database->withTransaction(static function () use ($database, &$outcomes): void {
+            try {
+                $database->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active']));
+                $outcomes[] = 'written';
+            } catch (ContentionException $error) {
+                $outcomes[] = $error->getMessage();
+
+                throw $error;
+            }
+        });
+
+        $this->assertSame(1, $failures);
+        $this->assertSame([self::DEADLOCK, 'written'], $outcomes, 'The upsert fails at once, and the outer transaction runs again as a whole');
+        $this->assertStored($database, 'rookie', 1, 'active');
+    }
+
     public function testAnUpsertCreatingADocumentAnotherWriterCreatedFirstUnderTheSameSequenceMergesOntoIt(): void
     {
         [$database, $engine, $peer] = $this->database();
@@ -780,6 +854,31 @@ final class UpsertRaceTest extends TestCase
     private function ban(Database $peer, string $id): Closure
     {
         return static fn (): Document => $peer->updateDocument(self::COLLECTION, $id, new Document(['status' => 'banned']));
+    }
+
+    /**
+     * Have the peer create the document right after the upsert's existence read, and fail the reads that follow the
+     * collision with the given error, as many times as given.
+     */
+    private function failLockingRead(SQLite $engine, Database $peer, ContentionException $error, int $times, int &$failures): void
+    {
+        $created = false;
+        $engine->afterFind = static function (Document $collection) use ($engine, $peer, $error, $times, &$created, &$failures): void {
+            if ($collection->getId() !== self::COLLECTION) {
+                return;
+            }
+            if (! $created) {
+                $created = true;
+                $peer->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'status' => 'banned']));
+
+                return;
+            }
+            if ($engine->upserts > 0 && $failures < $times) {
+                $failures++;
+
+                throw $error;
+            }
+        };
     }
 
     /**

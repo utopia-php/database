@@ -25,6 +25,7 @@ use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Operator as OperatorException;
@@ -1769,11 +1770,14 @@ class SQLite extends SQL
                 stripos($message, 'duplicate') !== false
             ) {
                 $columns = $this->getViolatedColumns($message);
-                if ($columns !== null && $columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
+                if ($columns === null) {
+                    return new DuplicateException('Document already exists', $e->getCode(), $e);
+                }
+                if ($columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
                     return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
                 }
 
-                return new DuplicateException('Document already exists', $e->getCode(), $e);
+                return new IdentifierException('Document already exists', $e->getCode(), $e);
             }
         }
 

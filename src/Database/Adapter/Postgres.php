@@ -22,6 +22,7 @@ use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Character as CharacterException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\Mismatch as MismatchException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -1987,11 +1988,14 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
 
         if ($e->getCode() === '23505' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 7) {
             $columns = $this->getViolatedColumns($e->getMessage());
-            if ($columns !== null && $columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
+            if ($columns === null) {
+                return new DuplicateException('Document already exists', $e->getCode(), $e);
+            }
+            if ($columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
             }
 
-            return new DuplicateException('Document already exists', $e->getCode(), $e);
+            return new IdentifierException('Document already exists', $e->getCode(), $e);
         }
 
         if ($e->getCode() === '22001' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 7) {

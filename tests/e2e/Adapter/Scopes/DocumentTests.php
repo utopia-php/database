@@ -411,6 +411,43 @@ trait DocumentTests
         }
     }
 
+    /**
+     * MySQL's default utf8mb4 collation is NO PAD, which ignores max_sort_length: ordering by a text attribute
+     * sorts on each whole value, and a value larger than the sort buffer fails the read with "Out of sort memory".
+     */
+    public function testOrderByTextValueLargerThanTheSortBuffer(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'orderLargeText';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'body', size: 1_000_000, required: false),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            foreach (['c', 'a', 'b'] as $letter) {
+                $database->createDocument($collection, new Document(['$id' => $letter, 'body' => \str_repeat($letter, 600_000)]));
+            }
+
+            $ids = static fn (array $documents): array => \array_map(static fn (Document $document): string => $document->getId(), $documents);
+
+            $this->assertSame(['a', 'b', 'c'], $ids($database->find($collection, [Query::orderAsc('body')])));
+            $this->assertSame(['c', 'b', 'a'], $ids($database->find($collection, [Query::orderDesc('body')])));
+            $this->assertSame(['b', 'c'], $ids($database->find($collection, [Query::orderAsc('body'), Query::cursorAfter($database->getDocument($collection, 'a'))])));
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testAllDigitAttributeKeysKeepTheirValues(): void
     {
         $database = $this->getDatabase();

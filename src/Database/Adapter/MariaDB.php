@@ -1312,6 +1312,16 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return true;
     }
 
+    /**
+     * 1024 characters cover the 1024 bytes max_sort_length lets MariaDB sort a text value on by default, and bound
+     * the sort key of MySQL's NO PAD collations, which ignore max_sort_length.
+     */
+    #[\Override]
+    protected function sortKeyLength(): ?int
+    {
+        return 1024;
+    }
+
     #[\Override]
     public function schema(): MySQLSchema
     {

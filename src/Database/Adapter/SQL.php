@@ -29,6 +29,7 @@ use Utopia\Database\Builder\Scope;
 use Utopia\Database\Builder\Scoping;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
+use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\DateTime;
 use Utopia\Database\Document;
@@ -1773,7 +1774,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 );
             }
 
-            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases);
+            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases, boundedSorts: $hasAggregation ? [] : $this->boundedSorts($collectionDoc, $orderAttributes), alias: $alias);
             $locks = $forUpdate && $this->supports(Capability::UpdateLock);
             if ($locks) {
                 $builder->forUpdate();
@@ -5942,6 +5943,46 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     }
 
     /**
+     * How many leading characters a sort on a text column orders by, or null to sort on whole values. MySQL's NO PAD
+     * collations (its utf8mb4 default) ignore max_sort_length and sort on a text value's whole weight string, so one
+     * value larger than sort_buffer_size fails the read with "Out of sort memory"; PAD SPACE collations already sort
+     * on the leading max_sort_length bytes only.
+     */
+    protected function sortKeyLength(): ?int
+    {
+        return null;
+    }
+
+    /**
+     * The main attributes among the orders that the engine stores as TEXT, MEDIUMTEXT or LONGTEXT: no index serves
+     * their order, and sorting on them whole can exceed the sort buffer (sortKeyLength()).
+     *
+     * @param  array<string>  $orderAttributes
+     * @return list<string>
+     */
+    private function boundedSorts(Document $collection, array $orderAttributes): array
+    {
+        if ($this->sortKeyLength() === null || $orderAttributes === []) {
+            return [];
+        }
+
+        $text = [ColumnType::String, ColumnType::Text, ColumnType::MediumText, ColumnType::LongText];
+        $bounded = [];
+        foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+            if (
+                ! $attribute->array
+                && \in_array($attribute->type, $text, true)
+                && \in_array($attribute->key, $orderAttributes, true)
+                && \in_array($this->getAttributeSqlType($attribute), ['TEXT', 'MEDIUMTEXT', 'LONGTEXT'], true)
+            ) {
+                $bounded[] = $attribute->key;
+            }
+        }
+
+        return $bounded;
+    }
+
+    /**
      * Whether a read whose rows are its left-joined rows picks the main rows its page can reach before it joins
      * them (boundedPage()). An engine that cannot read an order over two tables from an index sorts the whole join
      * before the limit otherwise.
@@ -6179,7 +6220,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $page->filter([$this->anyOf($conditions)]);
         }
 
-        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection);
+        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection, boundedSorts: $this->boundedSorts($collection, $bound->orderAttributes), alias: $alias);
 
         $builder->fromSub($page, $alias);
     }
@@ -6310,6 +6351,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string>  $orderAttributes
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string>  $joinAliases
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      */
     private function applyFindPage(
         SQLBuilder $builder,
@@ -6320,6 +6362,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection = CursorDirection::After,
         bool $afterUnion = false,
         array $joinAliases = [],
+        array $boundedSorts = [],
+        string $alias = Query::DEFAULT_ALIAS,
     ): void {
         if ($limit === null && $offset !== null) {
             $limit = self::UNBOUNDED_LIMIT;
@@ -6376,11 +6420,19 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return;
         }
 
+        $sortKeyLength = $this->sortKeyLength();
+        // The builder emits raw orders before its own, so once one order is raw every order is, to keep their places.
+        $raw = $sortKeyLength !== null && \array_intersect($orderAttributes, $boundedSorts) !== [];
+
         foreach ($orderAttributes as $i => $originalAttribute) {
             $orderType = $orderTypes[$i] ?? OrderDirection::Asc;
 
             if ($orderType === OrderDirection::Random) {
-                $builder->sortRandom();
+                if ($raw) {
+                    $builder->orderByRaw($this->dialectBuilder()->compileOrder(BaseQuery::orderRandom()));
+                } else {
+                    $builder->sortRandom();
+                }
 
                 continue;
             }
@@ -6392,6 +6444,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $direction = ($direction === OrderDirection::Asc)
                     ? OrderDirection::Desc
                     : OrderDirection::Asc;
+            }
+
+            if ($raw) {
+                $column = \str_contains($internalAttr, '.') ? $internalAttr : $alias.'.'.$internalAttr;
+                $column = \implode('.', \array_map($this->quote(...), \explode('.', $column, 2)));
+                if (\in_array($originalAttribute, $boundedSorts, true)) {
+                    $column = 'LEFT('.$column.', '.$sortKeyLength.')';
+                }
+                $builder->orderByRaw($column.($direction === OrderDirection::Desc ? ' DESC' : ' ASC'));
+
+                continue;
             }
 
             if ($direction === OrderDirection::Desc) {

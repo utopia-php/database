@@ -583,6 +583,65 @@ trait DocumentTests
         }
     }
 
+    /**
+     * A distinct row has no `$sequence` to tell it from one its order ties, so a distinct read orders by whole values.
+     * MariaDB itself sorts a text value on its leading max_sort_length bytes only, and ties these.
+     */
+    public function testCursorPagesDistinctTextValuesSharingALongPrefix(): void
+    {
+        $database = $this->getDatabase();
+
+        $adapter = $database->getAdapter();
+
+        if (
+            ! $adapter->supports(Capability::DefinedAttributes)
+            || ! $adapter->supports(Capability::Aggregations)
+            || ($adapter instanceof MariaDB && ! $adapter instanceof MySQL)
+        ) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'cursorDistinctPrefix';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'body', size: 100_000, required: false),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            foreach (['z', 'a', 'm', 'a'] as $suffix) {
+                $database->createDocument($collection, new Document(['body' => \str_repeat('x', 300).$suffix]));
+            }
+
+            foreach ([[Query::orderAsc('body'), ['a', 'm', 'z']], [Query::orderDesc('body'), ['z', 'm', 'a']]] as [$order, $expected]) {
+                $paged = [];
+                $cursor = null;
+                while (\count($paged) <= 3) {
+                    $page = $database->find($collection, [
+                        Query::distinct(),
+                        Query::select(['body']),
+                        $order,
+                        Query::limit(1),
+                        ...($cursor === null ? [] : [Query::cursorAfter($cursor)]),
+                    ]);
+                    if ($page === []) {
+                        break;
+                    }
+                    $cursor = $page[0];
+                    $body = $cursor->getAttribute('body');
+                    $this->assertIsString($body);
+                    $paged[] = \substr($body, -1);
+                }
+                $this->assertSame($expected, $paged);
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testAllDigitAttributeKeysKeepTheirValues(): void
     {
         $database = $this->getDatabase();

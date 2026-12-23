@@ -1650,7 +1650,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             [$orderAttributes, $cursor] = $this->qualifyJoinedOrders($orderAttributes, $cursor, $collectionDoc, $joinTablePrefixes);
         }
 
-        $boundedSorts = $hasAggregation ? [] : $this->boundedSorts($collectionDoc, $orderAttributes, $joinTablePrefixes);
+        // A distinct row has no $sequence to settle a tie between values that share a prefix, so it sorts on whole values.
+        $boundedSorts = $hasAggregation || $hasDistinct ? [] : $this->boundedSorts($collectionDoc, $orderAttributes, $joinTablePrefixes);
 
         $joinAliases = \array_column($joinTablePrefixes, 'alias');
         $internalKeyCache = [];

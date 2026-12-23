@@ -6128,6 +6128,10 @@ trait DocumentTests
             new Document(['$id' => 'blank', 'label' => 'filled']),
         ]), 'The new and the changed document count, the unchanged one does not');
 
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            return;
+        }
+
         $database->createCollection(Collection::create(id: $collection . 'Required', permissions: [Permission::create(Role::any())], documentSecurity: false));
         $database->createAttribute($collection . 'Required', Attribute::string(key: 'label', size: 16, required: true));
 

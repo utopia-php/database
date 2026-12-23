@@ -13,6 +13,7 @@
 - An upsert stores a new document whose values are all empty.
 - An upsert tries again when the document it collided with was deleted meanwhile.
 - The key a duplicate entry names is read from the end of the message.
+- A MongoDB duplicate names its index also when the index has a collation.
 
 ## 10.5.6
 

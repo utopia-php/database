@@ -4329,9 +4329,13 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         return $e;
     }
 
+    /**
+     * The index a duplicate key error names, at the first `index:` of the message. The collation of an index that has
+     * one stands between its name and the value, which may hold the same words.
+     */
     protected function getViolatedIndex(string $message): ?string
     {
-        if (\preg_match('/index:\s*(\S+)\s+dup key/', $message, $matches) !== 1) {
+        if (\preg_match('/^(?:(?!index:).)*index:\s*(\S+)\s+(?:collation:|dup key)/s', $message, $matches) !== 1) {
             return null;
         }
 

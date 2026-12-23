@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
+  deletes do.
+
+## 10.5.6
+
+### Changed
+
+- A MariaDB, MySQL or PostgreSQL commit whose result is unknown is reported as `Exception\Unconfirmed` instead of
+  repeated, as on MongoDB. A commit the engine rolled back, or one that was never sent, still runs again.
+
+## 10.5.5
+
 Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwrite/appwrite/issues/12960)).
 
 ### Fixed
@@ -16,8 +30,6 @@ Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwr
 
 ### Changed
 
-- A MariaDB, MySQL or PostgreSQL commit whose result is unknown is reported as `Exception\Unconfirmed` instead of
-  repeated, as on MongoDB. A commit the engine rolled back, or one that was never sent, still runs again.
 - Each batch of `upsertDocuments()` reads and writes in one transaction and commits on its own, unless a transaction is
   already open. All documents are checked before the first batch is written. A later batch can still fail, and the
   earlier ones then stay written, on a concurrent write, an invalid relationship value, a unique value that another

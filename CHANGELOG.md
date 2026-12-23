@@ -7,6 +7,11 @@
 - `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
   deletes do.
 
+### Changed
+
+- An attribute with the `encrypt` filter cannot be grouped by, selected in a distinct read, or aggregated other than
+  with `count`: these read the stored ciphertext as if it were the value. The read throws `Exception\Query`.
+
 ## 10.5.6
 
 ### Changed

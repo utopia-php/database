@@ -143,6 +143,9 @@ trait CursorTests
 
                     foreach (['ann', 'ben'] as $author) {
                         $positions = \array_keys(\array_column($list, 0), $author, true);
+                        if ($positions === []) {
+                            $this->fail("The list holds no row of {$author}");
+                        }
 
                         $after = $database->resolveCursor($authors, $author, CursorDirection::After, $queries);
                         $this->assertSame(\array_slice($list, \max($positions) + 1), \array_map($row, $database->find($authors, [...$queries, Query::cursorAfter($after)])));

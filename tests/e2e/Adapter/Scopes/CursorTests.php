@@ -99,6 +99,65 @@ trait CursorTests
         }
     }
 
+    /**
+     * The row the cursor takes its joined value from is read on its own, so that read and the list have to sort long
+     * text on the same characters.
+     */
+    public function testResolveCursorFollowsTheListOrderOfLongJoinedText(): void
+    {
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Joins) || ! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $authors = 'cursor_authors';
+        $notes = 'cursor_notes';
+        $permissions = [Permission::create(Role::any()), Permission::read(Role::any())];
+
+        try {
+            $database->createCollection(Collection::create(id: $authors, attributes: [
+                Attribute::string(key: 'name', size: 16, required: false),
+            ], permissions: $permissions, documentSecurity: false));
+            $database->createCollection(Collection::create(id: $notes, attributes: [
+                Attribute::string(key: 'author', size: 36, required: true),
+                Attribute::string(key: 'body', size: 100_000, required: false),
+            ], permissions: $permissions, documentSecurity: false));
+
+            foreach (['ann', 'ben'] as $author) {
+                $database->createDocument($authors, new Document(['$id' => $author]));
+            }
+            foreach ([['3', 'ann', 'a'], ['1', 'ann', 'z'], ['2', 'ann', 'm'], ['4', 'ben', 'n']] as [$id, $author, $suffix]) {
+                $database->createDocument($notes, new Document(['$id' => $id, 'author' => $author, 'body' => \str_repeat('x', 1100).$suffix]));
+            }
+
+            $row = static fn (Document $document): array => [$document->getId(), $document->getAttribute('note.$id')];
+            $on = [Query::on('$id', 'author')];
+
+            foreach ([Query::leftJoin($notes, 'note', $on), Query::fullOuterJoin($notes, 'note', $on)] as $join) {
+                foreach ([Query::orderAsc('note.body'), Query::orderDesc('note.body')] as $order) {
+                    $queries = [$join, $order, Query::orderAsc('$sequence'), Query::orderAsc('note.$id')];
+                    $list = \array_map($row, $database->find($authors, $queries));
+                    $this->assertCount(4, $list);
+
+                    foreach (['ann', 'ben'] as $author) {
+                        $positions = \array_keys(\array_column($list, 0), $author, true);
+
+                        $after = $database->resolveCursor($authors, $author, CursorDirection::After, $queries);
+                        $this->assertSame(\array_slice($list, \max($positions) + 1), \array_map($row, $database->find($authors, [...$queries, Query::cursorAfter($after)])));
+
+                        $before = $database->resolveCursor($authors, $author, CursorDirection::Before, $queries);
+                        $this->assertSame(\array_slice($list, 0, \min($positions)), \array_map($row, $database->find($authors, [...$queries, Query::cursorBefore($before)])));
+                    }
+                }
+            }
+        } finally {
+            $database->deleteCollection($notes);
+            $database->deleteCollection($authors);
+        }
+    }
+
     private function seedCursorCollections(Database $database): void
     {
         $this->deleteCursorCollections($database);

@@ -6529,6 +6529,11 @@ trait Documents
     public const string JOIN_ATTRIBUTES = 'joinAttributes';
 
     /**
+     * Maps each joined collection, as its join query names it, to the definitions of its JOIN_ATTRIBUTES, by key.
+     */
+    public const string JOIN_DEFINITIONS = 'joinDefinitions';
+
+    /**
      * Relationship attributes are left out: only some sides of a relationship have a column, and a
      * join does not populate related documents.
      *
@@ -6544,6 +6549,7 @@ trait Documents
         $joinedCollections ??= $this->resolveJoinedCollections($joins);
 
         $joinAttributes = [];
+        $joinDefinitions = [];
         foreach ($joins as $join) {
             $joinCollectionId = $join->getAttribute();
             if (isset($joinAttributes[$joinCollectionId])) {
@@ -6551,18 +6557,22 @@ trait Documents
             }
 
             $keys = [];
+            $definitions = [];
             if (isset($joinedCollections[$joinCollectionId])) {
                 foreach (Collection::fromDocument($joinedCollections[$joinCollectionId])->attributes() as $attribute) {
                     if ($attribute->relationship === null) {
                         $keys[] = $attribute->key;
+                        $definitions[$attribute->key] = $attribute;
                     }
                 }
             }
             $joinAttributes[$joinCollectionId] = $keys;
+            $joinDefinitions[$joinCollectionId] = $definitions;
         }
 
         $adapterCollection = clone $collection;
         $adapterCollection->setAttribute(self::JOIN_ATTRIBUTES, $joinAttributes);
+        $adapterCollection->setAttribute(self::JOIN_DEFINITIONS, $joinDefinitions);
 
         return $adapterCollection;
     }

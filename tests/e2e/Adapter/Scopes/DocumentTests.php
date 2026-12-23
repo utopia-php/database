@@ -448,6 +448,141 @@ trait DocumentTests
         }
     }
 
+    /**
+     * A sort on a text attribute may read only its leading characters. A cursor has to compare the same characters, or
+     * the rows the sort ties are skipped or repeated.
+     */
+    public function testCursorPagesTextValuesSharingALongPrefix(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'cursorLongPrefix';
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::string(key: 'body', size: 100_000, required: false),
+        ], permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::delete(Role::any()),
+        ], documentSecurity: false));
+
+        try {
+            // Suffixes out of insertion order, behind prefixes shorter and longer than each engine's sort key.
+            foreach ([100, 300, 700, 1100] as $length) {
+                foreach (['z', 'a', 'm'] as $suffix) {
+                    $database->createDocument($collection, new Document([
+                        '$id' => $suffix.$length,
+                        'body' => \str_repeat('é', $length).$suffix,
+                    ]));
+                }
+            }
+
+            $id = static fn (Document $document): string => $document->getId();
+
+            foreach ([Query::orderAsc('body'), Query::orderDesc('body')] as $order) {
+                $expected = \array_map($id, $database->find($collection, [$order]));
+                $this->assertCount(12, $expected);
+
+                $after = [];
+                $cursor = null;
+                while (\count($after) <= 12) {
+                    $page = $database->find($collection, [$order, Query::limit(1), ...($cursor === null ? [] : [Query::cursorAfter($cursor)])]);
+                    if ($page === []) {
+                        break;
+                    }
+                    $cursor = $page[0];
+                    $after[] = $cursor->getId();
+                }
+                $this->assertSame($expected, $after);
+
+                $before = [];
+                $cursor = $database->getDocument($collection, $expected[11]);
+                while (\count($before) <= 12) {
+                    $page = $database->find($collection, [$order, Query::limit(1), Query::cursorBefore($cursor)]);
+                    if ($page === []) {
+                        break;
+                    }
+                    $cursor = $page[0];
+                    \array_unshift($before, $cursor->getId());
+                }
+                $this->assertSame(\array_slice($expected, 0, 11), $before);
+            }
+
+            $this->assertSame(12, $database->deleteDocuments($collection, [Query::orderAsc('body')], batchSize: 1));
+            $this->assertSame([], $database->find($collection));
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
+    /**
+     * The same over a join, whose read picks the main rows its page can reach before it joins them.
+     */
+    public function testCursorPagesJoinedRowsOfTextValuesSharingALongPrefix(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes) || ! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $main = 'cursorPrefixMain';
+        $joined = 'cursorPrefixJoined';
+        $permissions = [Permission::create(Role::any()), Permission::read(Role::any())];
+
+        try {
+            $database->createCollection(Collection::create(id: $main, attributes: [
+                Attribute::string(key: 'body', size: 100_000, required: false),
+            ], permissions: $permissions, documentSecurity: false));
+            $database->createCollection(Collection::create(id: $joined, attributes: [
+                Attribute::string(key: 'main', size: 36, required: true),
+            ], permissions: $permissions, documentSecurity: false));
+
+            foreach (['z', 'a', 'm'] as $suffix) {
+                $database->createDocument($main, new Document(['$id' => $suffix, 'body' => \str_repeat('é', 1100).$suffix]));
+                foreach ([1, 2] as $number) {
+                    $database->createDocument($joined, new Document(['$id' => $suffix.$number, 'main' => $suffix]));
+                }
+            }
+            $database->createDocument($main, new Document(['$id' => 'none', 'body' => null]));
+
+            $row = static fn (Document $document): string => \json_encode([$document->getId(), $document->getAttribute('j.$id')], JSON_THROW_ON_ERROR);
+
+            foreach ([Query::orderAsc('body'), Query::orderDesc('body')] as $order) {
+                $queries = [
+                    Query::leftJoin($joined, 'j', [Query::on('$id', 'main')]),
+                    $order,
+                    Query::orderAsc('$sequence'),
+                    Query::orderAsc('j.$id'),
+                ];
+                $expected = \array_map($row, $database->find($main, $queries));
+                $this->assertCount(7, $expected);
+
+                $paged = [];
+                $cursor = null;
+                while (\count($paged) <= 7) {
+                    $page = $database->find($main, [...$queries, Query::limit(1), ...($cursor === null ? [] : [Query::cursorAfter($cursor)])]);
+                    if ($page === []) {
+                        break;
+                    }
+                    $cursor = $page[0];
+                    $paged[] = $row($cursor);
+                }
+                $this->assertSame($expected, $paged);
+            }
+        } finally {
+            $database->deleteCollection($joined);
+            $database->deleteCollection($main);
+        }
+    }
+
     public function testAllDigitAttributeKeysKeepTheirValues(): void
     {
         $database = $this->getDatabase();

@@ -5577,7 +5577,7 @@ trait Documents
     }
 
     /**
-     * sum() adds up what a sum aggregate adds up: a numeric attribute that is not an array, of the
+     * sum() adds up what a sum aggregate adds up: a numeric attribute that is not an array or encrypted, of the
      * main collection or, under a join alias, of the collection that join reads.
      *
      * @param  array<Query>  $queries
@@ -5591,7 +5591,7 @@ trait Documents
 
         foreach ($attributes as $declared) {
             if ($declared->key === $attribute) {
-                if (! $declared->array && $declared->isNumeric()) {
+                if (! $declared->array && $declared->isNumeric() && ! \in_array('encrypt', $declared->filters, true)) {
                     return;
                 }
                 break;

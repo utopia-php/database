@@ -100,6 +100,36 @@ trait EncryptedReadTests
         $this->assertSame(3, $rows[0]['secrets']);
     }
 
+    public function testSumRefusesAnEncryptedNumericAttribute(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->supports(Capability::Joins)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $this->addEncryptFilter();
+        $collection = 'encSum'.\substr(\uniqid(), -6);
+        $database->createCollection(Collection::create(id: $collection, attributes: [
+            Attribute::integer(key: 'amount', width: IntegerWidth::Bits64, filters: ['encrypt']),
+            Attribute::string(key: 'owner', size: 64),
+        ], permissions: [Permission::read(Role::any()), Permission::create(Role::any())], documentSecurity: false));
+
+        foreach ([
+            'amount' => [],
+            'j.amount' => [Query::join($collection, 'j', [Query::on('owner', '$id')])],
+        ] as $attribute => $queries) {
+            try {
+                $database->sum($collection, $attribute, $queries);
+                $this->fail('sum() added up encrypted attribute '.$attribute);
+            } catch (QueryException $e) {
+                $this->assertSame('Invalid query: Cannot aggregate encrypted attribute: '.$attribute, $e->getMessage());
+            }
+        }
+    }
+
     /**
      * Creates a collection with an encrypted `code` the collection read does not declare, so a bare `code` is the
      * join's that reads it.

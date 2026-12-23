@@ -438,11 +438,11 @@ trait DocumentTests
                 $database->createDocument($collection, new Document(['$id' => $letter, 'body' => \str_repeat($letter, 600_000)]));
             }
 
-            $ids = static fn (array $documents): array => \array_map(static fn (Document $document): string => $document->getId(), $documents);
+            $id = static fn (Document $document): string => $document->getId();
 
-            $this->assertSame(['a', 'b', 'c'], $ids($database->find($collection, [Query::orderAsc('body')])));
-            $this->assertSame(['c', 'b', 'a'], $ids($database->find($collection, [Query::orderDesc('body')])));
-            $this->assertSame(['b', 'c'], $ids($database->find($collection, [Query::orderAsc('body'), Query::cursorAfter($database->getDocument($collection, 'a'))])));
+            $this->assertSame(['a', 'b', 'c'], \array_map($id, $database->find($collection, [Query::orderAsc('body')])));
+            $this->assertSame(['c', 'b', 'a'], \array_map($id, $database->find($collection, [Query::orderDesc('body')])));
+            $this->assertSame(['b', 'c'], \array_map($id, $database->find($collection, [Query::orderAsc('body'), Query::cursorAfter($database->getDocument($collection, 'a'))])));
         } finally {
             $database->deleteCollection($collection);
         }

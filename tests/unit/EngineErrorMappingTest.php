@@ -398,6 +398,7 @@ final class EngineErrorMappingTest extends TestCase
             yield "{$engine} sequence" => [$map, $entry("'orders.PRIMARY'"), DuplicateException::class];
             yield "{$engine} permission" => [$map, $entry("'orders_perms._index1'"), DuplicateException::class];
             yield "{$engine} unique index" => [$map, $entry("'orders.slug'"), UniqueException::class];
+            yield "{$engine} unique index on a value that names a key" => [$map, self::engineError('23000', 1062, "SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry 'for key '_uid'' for key 'orders.slug'"), UniqueException::class];
             yield "{$engine} key that cannot be read" => [$map, $entry('?'), DuplicateException::class];
         }
         yield 'Postgres document ID' => [self::postgres(), $detail('_uid'), IdentifierException::class];

@@ -1795,9 +1795,13 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return $e;
     }
 
+    /**
+     * The key a duplicate entry names, at the end of the message: the value before it is printed unescaped, so it may
+     * hold the same words.
+     */
     protected function getViolatedKey(string $message): ?string
     {
-        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'/", $message, $matches) !== 1) {
+        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'$/D", $message, $matches) !== 1) {
             return null;
         }
 

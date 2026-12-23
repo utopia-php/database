@@ -37,6 +37,18 @@ trait UpsertCollisionTests
         $this->assertSame($before, $this->colliding($database));
     }
 
+    public function testAUniqueValueThatNamesTheDocumentIdKeyIsStillAUniqueConflict(): void
+    {
+        [$database] = $this->collidingDatabases();
+        $slug = "for key '_uid'";
+        $database->createDocument(self::COLLIDING, $this->collidingRow('named', ['slug' => $slug, 'num' => 1]));
+        $before = $this->colliding($database);
+
+        $this->assertUpsertThrows(UniqueException::class, $database, [$this->collidingRow('a', ['slug' => $slug, 'num' => 2])]);
+
+        $this->assertSame($before, $this->colliding($database));
+    }
+
     public function testARetriedCreateNeverMergesOntoTheHolderOfItsUniqueValue(): void
     {
         [$database, $other] = $this->collidingDatabases();

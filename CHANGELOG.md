@@ -12,6 +12,7 @@
 - An upsert repeats its locking read after a deadlock.
 - An upsert stores a new document whose values are all empty.
 - An upsert tries again when the document it collided with was deleted meanwhile.
+- The key a duplicate entry names is read from the end of the message.
 
 ## 10.5.6
 

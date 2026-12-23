@@ -10,6 +10,7 @@
 ### Changed
 
 - An upsert repeats its locking read after a deadlock.
+- An upsert stores a new document whose values are all empty.
 
 ## 10.5.6
 

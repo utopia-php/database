@@ -3055,7 +3055,8 @@ trait Documents
             $keepPermissions = $stored === $given;
         }
 
-        $changed = $extracted['operators'] !== []
+        $changed = $old->isEmpty()
+            || $extracted['operators'] !== []
             || ($increase ?? '') !== ''
             || ! $keepPermissions
             || self::changesStored($old, $updates, $internalKeys, $declaredKeys);

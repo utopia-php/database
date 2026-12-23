@@ -6086,6 +6086,55 @@ trait DocumentTests
         $this->assertEquals(0, $count);
     }
 
+    public function testUpsertStoresANewDocumentWhoseValuesAreAllEmpty(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'upsertEmptyValues';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+        $database->createAttribute($collection, Attribute::integer(key: 'count'));
+        $database->createAttribute($collection, Attribute::string(key: 'label', size: 16));
+
+        foreach (['zero' => ['count' => 0], 'blank' => ['label' => ''], 'null' => ['count' => null], 'bare' => []] as $id => $values) {
+            $single = new Document(['$id' => $id, ...$values]);
+            $this->assertSame($id, $database->upsertDocument($collection, $single)->getId());
+
+            $batched = new Document(['$id' => $id . 'Batched', ...$values]);
+            $this->assertSame(1, $database->upsertDocuments($collection, [$batched]), $id);
+
+            foreach ([$single, $batched] as $document) {
+                $stored = $database->getDocument($collection, $document->getId());
+                $this->assertSame($document->getId(), $stored->getId());
+                foreach ($values as $key => $value) {
+                    $this->assertSame($value, $stored->getAttribute($key));
+                }
+                $this->assertSame(0, $database->upsertDocuments($collection, [$document]), 'The same values again change nothing');
+            }
+        }
+
+        $this->assertSame(2, $database->upsertDocuments($collection, [
+            new Document(['$id' => 'new', 'count' => 0]),
+            new Document(['$id' => 'zero', 'count' => 0]),
+            new Document(['$id' => 'blank', 'label' => 'filled']),
+        ]), 'The new and the changed document count, the unchanged one does not');
+
+        $database->createCollection(Collection::create(id: $collection . 'Required', permissions: [Permission::create(Role::any())], documentSecurity: false));
+        $database->createAttribute($collection . 'Required', Attribute::string(key: 'label', size: 16, required: true));
+
+        $this->expectException(StructureException::class);
+        $database->upsertDocument($collection . 'Required', new Document(['$id' => 'incomplete']));
+    }
+
     public function testUpsertDocumentsNoopStillRequiresPermission(): void
     {
         /** @var Database $database */

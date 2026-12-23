@@ -426,9 +426,15 @@ final class EngineErrorMappingTest extends TestCase
      */
     public static function mongoDuplicateProvider(): iterable
     {
-        yield 'document ID' => ['index: _uid dup key: { _uid: "a" }', IdentifierException::class];
+        $collation = 'collation: { locale: "en", caseLevel: false, caseFirst: "off", strength: 1, numericOrdering: false, alternate: "non-ignorable", maxVariable: "punct", normalization: false, backwards: false, version: "57.1" }';
+
+        yield 'document ID' => ["index: _uid {$collation} dup key: { _uid: \"CollationKey(0x29)\" }", IdentifierException::class];
+        yield 'document ID without a collation' => ['index: _uid dup key: { _uid: "a" }', IdentifierException::class];
         yield 'sequence' => ['index: _id_ dup key: { _id: 1 }', DuplicateException::class];
         yield 'unique index' => ['index: slug dup key: { slug: "a" }', UniqueException::class];
+        yield 'unique index with a collation' => ["index: slug {$collation} dup key: { slug: \"CollationKey(0x29)\" }", UniqueException::class];
+        yield 'unique index on a value that names an index' => ['index: slug dup key: { slug: "index: _uid dup key" }', UniqueException::class];
+        yield 'value that names an index after one that cannot be read' => ['index: ? { slug: "index: _uid dup key" }', DuplicateException::class];
         yield 'index that cannot be read' => ['', DuplicateException::class];
     }
 

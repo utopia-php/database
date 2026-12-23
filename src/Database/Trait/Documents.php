@@ -419,6 +419,13 @@ trait Documents
 
     private const int CREATE_RETRIES = 2;
 
+    private const int DEADLOCK_RETRIES = 2;
+
+    /**
+     * 40001 is a deadlock on MySQL and MariaDB and a serialization failure on PostgreSQL, whose deadlock is 40P01.
+     */
+    private const array DEADLOCK_STATES = ['40001', '40P01'];
+
     /**
      * MariaDB turns a list of 1,000 values or more into a join, which can lock rows the list does not name.
      */
@@ -2772,7 +2779,8 @@ trait Documents
 
         for ($attempt = 0; ; $attempt++) {
             // Populated from the locked rows instead
-            $stored = $this->skipRelationships(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null));
+            $find = fn (): array => $this->skipRelationships(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null));
+            $stored = $failure === null || $enclosed ? $find() : $this->repeatOnDeadlock($find);
             if ($failure !== null && \array_intersect_key($stored, $failure->created) === []) {
                 throw $failure->duplicate;
             }
@@ -2876,6 +2884,32 @@ trait Documents
                 }
 
                 throw $error;
+            }
+        }
+    }
+
+    /**
+     * Run a locking read that no transaction encloses, and run it again after a deadlock or a serialization failure,
+     * at most DEADLOCK_RETRIES times. A lock wait timeout is thrown at once, as it already waited the engine's limit.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $read
+     * @return T
+     *
+     * @throws Throwable
+     */
+    private function repeatOnDeadlock(callable $read): mixed
+    {
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return $read();
+            } catch (ContentionException $error) {
+                if ($attempt > self::DEADLOCK_RETRIES || ! \in_array($error->state, self::DEADLOCK_STATES, true)) {
+                    throw $error;
+                }
+
+                \usleep(50_000 * $attempt);
             }
         }
     }

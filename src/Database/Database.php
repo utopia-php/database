@@ -100,8 +100,8 @@ class Database
 
     /**
      * Failures that fail the same way on every attempt, so withRetries() rethrows them at once: every typed failure
-     * of this library except Transaction (and Contention), which another attempt can clear. Mismatch and Unique are
-     * Duplicates. Unconfirmed is listed because another attempt could write twice.
+     * of this library except Transaction (and Contention), which another attempt can clear. Mismatch, Unique
+     * and Identifier are Duplicates. Unconfirmed is listed because another attempt could write twice.
      *
      * @var list<class-string<Throwable>>
      */

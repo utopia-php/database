@@ -23,6 +23,8 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Character as CharacterException;
 use Utopia\Database\Exception\Contention as ContentionException;
+use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -345,30 +347,9 @@ final class EngineErrorMappingTest extends TestCase
 
     public function testMongoTypeMismatchIsAnInvalidOperation(): void
     {
-        $adapter = new class (new class () extends Client {
-            public function __construct()
-            {
-            }
-
-            #[\Override]
-            public function connect(): self
-            {
-                return $this;
-            }
-
-            #[\Override]
-            public function close(): void
-            {
-            }
-        }) extends Mongo {
-            public function map(Throwable $error): Throwable
-            {
-                return $this->processException($error);
-            }
-        };
         $error = new MongoException('Cannot apply $inc to a value of non-numeric type. {_id: ObjectId(\'66f9\')} has the field \'name\' of non-numeric type string', 14);
 
-        $mapped = $adapter->map($error);
+        $mapped = self::mongo()($error);
 
         $this->assertInstanceOf(TypeException::class, $mapped);
         $this->assertSame('Invalid operation', $mapped->getMessage());
@@ -400,6 +381,64 @@ final class EngineErrorMappingTest extends TestCase
             'DROP TABLE "utopiaTests"."engine_orders"; DROP TABLE IF EXISTS "utopiaTests"."engine_orders_perms"',
             'DROP TABLE IF EXISTS "utopiaTests"."engine_orders_perms"',
         ], $statements);
+    }
+
+    /**
+     * @return iterable<string, array{Closure(PDOException): Throwable, PDOException, class-string<Throwable>}>
+     */
+    public static function duplicateProvider(): iterable
+    {
+        $entry = static fn (string $key): PDOException => self::engineError('23000', 1062, "SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry 'a' for key {$key}");
+        $detail = static fn (string $columns): PDOException => self::engineError('23505', 7, "SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key value violates unique constraint \"key\"\nDETAIL:  Key ({$columns})=(a) already exists.");
+        $constraint = static fn (string $columns): PDOException => self::engineError('23000', 19, "SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: {$columns}");
+
+        foreach (['MariaDB' => self::mariaDB(), 'MySQL' => self::mySQL()] as $engine => $map) {
+            yield "{$engine} document ID" => [$map, $entry("'orders._uid'"), IdentifierException::class];
+            yield "{$engine} document ID without a table" => [$map, $entry("'_uid'"), IdentifierException::class];
+            yield "{$engine} sequence" => [$map, $entry("'orders.PRIMARY'"), DuplicateException::class];
+            yield "{$engine} permission" => [$map, $entry("'orders_perms._index1'"), DuplicateException::class];
+            yield "{$engine} unique index" => [$map, $entry("'orders.slug'"), UniqueException::class];
+            yield "{$engine} unique index on a value that names a key" => [$map, self::engineError('23000', 1062, "SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry 'for key '_uid'' for key 'orders.slug'"), UniqueException::class];
+            yield "{$engine} key that cannot be read" => [$map, $entry('?'), DuplicateException::class];
+        }
+        yield 'Postgres document ID' => [self::postgres(), $detail('_uid'), IdentifierException::class];
+        yield 'Postgres document ID of a tenant' => [self::postgres(), $detail('_uid, _tenant'), IdentifierException::class];
+        yield 'Postgres unique index' => [self::postgres(), $detail('slug'), UniqueException::class];
+        yield 'Postgres key that cannot be read' => [self::postgres(), self::engineError('23505', 7, 'SQLSTATE[23505]: Unique violation: 7 ERROR:  duplicate key'), DuplicateException::class];
+        yield 'SQLite document ID' => [self::sqlite(), $constraint('orders._uid'), IdentifierException::class];
+        yield 'SQLite document ID of a tenant' => [self::sqlite(), $constraint('orders._uid, orders._tenant'), IdentifierException::class];
+        yield 'SQLite unique index' => [self::sqlite(), $constraint('orders.slug'), UniqueException::class];
+        yield 'SQLite key that cannot be read' => [self::sqlite(), self::engineError('23000', 19, 'SQLSTATE[23000]: Integrity constraint violation: 19 constraint failed'), DuplicateException::class];
+    }
+
+    /**
+     * @param  Closure(PDOException): Throwable  $map
+     * @param  class-string<Throwable>  $expected
+     */
+    #[DataProvider('duplicateProvider')]
+    public function testADuplicateNamesTheDocumentIdOnlyWhenTheEngineDoes(Closure $map, PDOException $error, string $expected): void
+    {
+        $this->assertSame($expected, $map($error)::class);
+    }
+
+    /**
+     * @return iterable<string, array{string, class-string<Throwable>}>
+     */
+    public static function mongoDuplicateProvider(): iterable
+    {
+        yield 'document ID' => ['index: _uid dup key: { _uid: "a" }', IdentifierException::class];
+        yield 'sequence' => ['index: _id_ dup key: { _id: 1 }', DuplicateException::class];
+        yield 'unique index' => ['index: slug dup key: { slug: "a" }', UniqueException::class];
+        yield 'index that cannot be read' => ['', DuplicateException::class];
+    }
+
+    /**
+     * @param  class-string<Throwable>  $expected
+     */
+    #[DataProvider('mongoDuplicateProvider')]
+    public function testAMongoDuplicateNamesTheDocumentIdOnlyWhenTheServerDoes(string $index, string $expected): void
+    {
+        $this->assertSame($expected, self::mongo()(new MongoException("E11000 duplicate key error collection: orders {$index}", 11000))::class);
     }
 
     public function testPostgresUniqueIndexOverDuplicateObjectPathValuesIsUnique(): void
@@ -587,6 +626,36 @@ final class EngineErrorMappingTest extends TestCase
             }
         };
         $adapter->setNamespace(self::NAMESPACE);
+
+        return $adapter->map(...);
+    }
+
+    /**
+     * @return Closure(Throwable): Throwable
+     */
+    private static function mongo(): Closure
+    {
+        $adapter = new class (new class () extends Client {
+            public function __construct()
+            {
+            }
+
+            #[\Override]
+            public function connect(): self
+            {
+                return $this;
+            }
+
+            #[\Override]
+            public function close(): void
+            {
+            }
+        }) extends Mongo {
+            public function map(Throwable $error): Throwable
+            {
+                return $this->processException($error);
+            }
+        };
 
         return $adapter->map(...);
     }

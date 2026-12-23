@@ -23,6 +23,7 @@ use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -4289,6 +4290,9 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             $index = $this->getViolatedIndex($e->getMessage());
             if ($index !== null && $index !== Storage::UID && $index !== '_id_') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
+            }
+            if ($index === Storage::UID) {
+                return new IdentifierException('Document already exists', $e->getCode(), $e);
             }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);

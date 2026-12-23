@@ -37,6 +37,18 @@ trait UpsertCollisionTests
         $this->assertSame($before, $this->colliding($database));
     }
 
+    public function testAUniqueValueThatNamesTheDocumentIdKeyIsStillAUniqueConflict(): void
+    {
+        [$database] = $this->collidingDatabases();
+        $slug = "for key '_uid'";
+        $database->createDocument(self::COLLIDING, $this->collidingRow('named', ['slug' => $slug, 'num' => 1]));
+        $before = $this->colliding($database);
+
+        $this->assertUpsertThrows(UniqueException::class, $database, [$this->collidingRow('a', ['slug' => $slug, 'num' => 2])]);
+
+        $this->assertSame($before, $this->colliding($database));
+    }
+
     public function testARetriedCreateNeverMergesOntoTheHolderOfItsUniqueValue(): void
     {
         [$database, $other] = $this->collidingDatabases();
@@ -96,6 +108,40 @@ trait UpsertCollisionTests
         });
 
         $this->assertSame(['a' => ['a', 5, 'kept']] + $before, $this->colliding($database));
+    }
+
+    public function testACreateRunsAgainWhenTheDocumentItCollidedWithWasDeleted(): void
+    {
+        [$database, $other] = $this->collidingDatabases();
+        $before = $this->colliding($database);
+
+        $this->beforeNextUpsert($database, function () use ($other): void {
+            $other->createDocument(self::COLLIDING, $this->collidingRow('a', ['slug' => 'a', 'num' => 5, 'note' => 'gone']));
+        }, function () use ($database): void {
+            $this->assertSame(2, $database->upsertDocuments(self::COLLIDING, [
+                $this->collidingRow('a', ['num' => 1]),
+                $this->collidingRow('x', ['num' => 1]),
+            ], increase: 'num'));
+        }, $this->deleting($other, 'a'));
+
+        $this->assertSame(['a' => [null, 1, null], 'x' => ['x', 2, null]] + $before, $this->colliding($database));
+    }
+
+    public function testACreateRunAgainIsStillRefusedAnotherDocumentsUniqueValue(): void
+    {
+        [$database, $other] = $this->collidingDatabases();
+        $before = $this->colliding($database);
+
+        $this->beforeNextUpsert($database, function () use ($other): void {
+            $other->createDocument(self::COLLIDING, $this->collidingRow('a', ['slug' => 'x2', 'num' => 5]));
+        }, function () use ($database): void {
+            $this->assertUpsertThrows(UniqueException::class, $database, [
+                $this->collidingRow('a', ['num' => 2]),
+                $this->collidingRow('b', ['slug' => 'x', 'num' => 2]),
+            ]);
+        }, $this->deleting($other, 'a'));
+
+        $this->assertSame($before, $this->colliding($database));
     }
 
     public function testTwoCreatesOfTheSameDocumentKeepTheAttributesOfBothInsideATransaction(): void
@@ -244,17 +290,29 @@ trait UpsertCollisionTests
     }
 
     /**
-     * Run $write once, after the next upsert has read the stored documents and before its first statement writes.
+     * @return Closure(): void
+     */
+    private function deleting(Database $database, string $id): Closure
+    {
+        return static function () use ($database, $id): void {
+            $database->getAuthorization()->skip(static fn (): bool => $database->deleteDocument(self::COLLIDING, $id));
+        };
+    }
+
+    /**
+     * Run $write once, after the next upsert has read the stored documents and before its first statement writes, and
+     * $then, when given, before the next read after it.
      *
      * @param  Closure(): void  $write
      * @param  Closure(): void  $upsert
+     * @param  (Closure(): void)|null  $then
      */
-    private function beforeNextUpsert(Database $database, Closure $write, Closure $upsert): void
+    private function beforeNextUpsert(Database $database, Closure $write, Closure $upsert, ?Closure $then = null): void
     {
-        $transform = new class ($write) implements Transform {
+        $transform = new class ($write, $then) implements Transform {
             public bool $ran = false;
 
-            public function __construct(private readonly Closure $write)
+            public function __construct(private readonly Closure $write, public ?Closure $then)
             {
             }
 
@@ -264,6 +322,10 @@ trait UpsertCollisionTests
                 if ($event === Event::DocumentsUpsert && ! $this->ran) {
                     $this->ran = true;
                     ($this->write)();
+                } elseif ($event === Event::DocumentFind && $this->ran && $this->then !== null) {
+                    $then = $this->then;
+                    $this->then = null;
+                    $then();
                 }
 
                 return $query;
@@ -279,5 +341,6 @@ trait UpsertCollisionTests
         }
 
         $this->assertTrue($transform->ran, 'The concurrent write ran before the upsert wrote');
+        $this->assertNull($transform->then, 'The write after it ran before the next read');
     }
 }

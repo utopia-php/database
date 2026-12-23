@@ -22,6 +22,7 @@ use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Character as CharacterException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -1723,6 +1724,9 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
             if ($key !== null && $key !== Storage::UID && $key !== 'PRIMARY') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
             }
+            if ($key === Storage::UID) {
+                return new IdentifierException('Document already exists', $e->getCode(), $e);
+            }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);
         }
@@ -1791,9 +1795,13 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return $e;
     }
 
+    /**
+     * The key a duplicate entry names, at the end of the message: the value before it is printed unescaped, so it may
+     * hold the same words.
+     */
     protected function getViolatedKey(string $message): ?string
     {
-        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'/", $message, $matches) !== 1) {
+        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'$/D", $message, $matches) !== 1) {
             return null;
         }
 

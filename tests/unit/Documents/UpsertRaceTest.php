@@ -23,9 +23,11 @@ use Utopia\Database\Exception\Authorization as AuthorizationException;
 use Utopia\Database\Exception\Conflict as ConflictException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Hook\Permissions;
 use Utopia\Database\Hook\Relationships;
+use Utopia\Database\Hook\Transform;
 use Utopia\Database\Operator;
 use Utopia\Database\Permission;
 use Utopia\Database\Relationship;
@@ -497,6 +499,103 @@ final class UpsertRaceTest extends TestCase
         $this->assertStored($database, 'rookie', 1, 'active');
     }
 
+    /**
+     * @param  Closure(Database, Document, string=): void  $upsert
+     */
+    #[DataProvider('upserts')]
+    public function testAnUpsertCreatesADocumentWhoseCollidingOneWasDeletedMeanwhile(Closure $upsert): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $fired = false;
+        $deleted = false;
+        $this->collideAndDelete($engine, $peer, $fired, $deleted);
+
+        $upsert($database, new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active']));
+
+        $this->assertTrue($fired && $deleted, 'The other writer created the document after the existence read and deleted it after the collision');
+        $this->assertSame(2, $engine->upserts, 'The create collided once and then succeeded');
+        $this->assertStored($database, 'rookie', 1, 'active');
+    }
+
+    public function testAnIncreaseIsAppliedOnceWhenTheCollidingDocumentWasDeletedMeanwhile(): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        $this->seed($database, ['player']);
+        $fired = false;
+        $deleted = false;
+        $this->collideAndDelete($engine, $peer, $fired, $deleted, ['rookie']);
+
+        $database->upsertDocuments(self::COLLECTION, [
+            new Document([Document::ID => 'player', 'score' => 1]),
+            new Document([Document::ID => 'rookie', 'score' => 1, 'status' => 'active']),
+        ], increase: 'score');
+
+        $this->assertTrue($fired && $deleted);
+        $this->assertSame(2, $engine->upserts);
+        $this->assertStored($database, 'player', 2, 'active');
+        $this->assertStored($database, 'rookie', 1, 'active');
+    }
+
+    /**
+     * @return iterable<string, array{bool, int}>
+     */
+    public static function repeatedCollisions(): iterable
+    {
+        yield 'on its own, until the limit' => [false, 3];
+        yield 'in an outer transaction, at once' => [true, 1];
+    }
+
+    #[DataProvider('repeatedCollisions')]
+    public function testAnUpsertWhoseCollidingDocumentIsAlwaysGoneFailsAsADuplicate(bool $enclosed, int $expected): void
+    {
+        [$database, $engine, $peer] = $this->database();
+        // Created in the write's own transaction, so that the rollback removes it before the next read
+        $collide = static function () use ($engine, $peer, &$collide): void {
+            $peer->createDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'status' => 'banned']));
+            $engine->beforeUpsert = $collide;
+        };
+        $engine->beforeUpsert = $collide;
+        $upsert = static fn (): int => $database->upsertDocuments(self::COLLECTION, [new Document([Document::ID => 'rookie', 'score' => 1])]);
+
+        try {
+            $enclosed ? $database->withTransaction($upsert) : $upsert();
+            $this->fail('The collision reaches the caller');
+        } catch (DuplicateException $error) {
+            $this->assertSame('Document already exists', $error->getMessage());
+        }
+
+        $this->assertSame($expected, $engine->upserts);
+        $this->assertTrue($database->getDocument(self::COLLECTION, 'rookie')->isEmpty());
+    }
+
+    public function testACollisionOfARelatedDocumentIsNotRetried(): void
+    {
+        [$database, $engine] = $this->relatedDatabase();
+        $engine->addTransform('collision', new class () implements Transform {
+            #[\Override]
+            public function transform(Event $event, string $query): string
+            {
+                if ($event === Event::DocumentCreate) {
+                    throw new IdentifierException('Document already exists');
+                }
+
+                return $query;
+            }
+        });
+
+        try {
+            $database->upsertDocument(self::TEAMS, new Document([Document::ID => self::TEAM, 'name' => 'team', self::MEMBERS => [
+                new Document([Document::ID => 'member', 'name' => 'member']),
+            ]]));
+            $this->fail('The collision of the related document reaches the caller');
+        } catch (IdentifierException) {
+        }
+
+        $attempts = \array_filter($engine->reads, static fn (Read $read): bool => $read->collection === self::TEAMS && $read->ids === [self::TEAM]);
+        $this->assertCount(1, $attempts, 'The upsert looks for its document once, so it made one attempt');
+        $this->assertSame(0, $engine->upserts, 'It fails before it writes its own document');
+    }
+
     public function testAnUpsertCreatingADocumentAnotherWriterCreatedFirstUnderTheSameSequenceMergesOntoIt(): void
     {
         [$database, $engine, $peer] = $this->database();
@@ -857,6 +956,22 @@ final class UpsertRaceTest extends TestCase
     }
 
     /**
+     * Have the peer create the document right after the upsert's existence read, and delete it once the collision
+     * rolled the upsert back.
+     *
+     * @param  list<string>|null  $ids  The ids the existence read's last find asks for, any when null
+     */
+    private function collideAndDelete(SQLite $engine, Database $peer, bool &$fired, bool &$deleted, ?array $ids = null): void
+    {
+        $this->afterExistenceRead($engine, static function () use ($engine, $peer, &$deleted): void {
+            $peer->upsertDocument(self::COLLECTION, new Document([Document::ID => 'rookie', 'status' => 'banned']));
+            $engine->afterRollback = static function () use ($peer, &$deleted): void {
+                $deleted = $peer->getAuthorization()->skip(static fn (): bool => $peer->deleteDocument(self::COLLECTION, 'rookie'));
+            };
+        }, $fired, $ids);
+    }
+
+    /**
      * Have the peer create the document right after the upsert's existence read, and fail the reads that follow the
      * collision with the given error, as many times as given.
      */
@@ -885,12 +1000,13 @@ final class UpsertRaceTest extends TestCase
      * Run a write once, right after the first read of the collection that locks nothing: the upsert's existence read.
      *
      * @param  Closure(): mixed  $write
+     * @param  list<string>|null  $ids  The ids the read asks for, any when null
      */
-    private function afterExistenceRead(SQLite $engine, Closure $write, bool &$fired): void
+    private function afterExistenceRead(SQLite $engine, Closure $write, bool &$fired, ?array $ids = null): void
     {
-        $engine->afterFind = static function (Document $collection) use ($engine, $write, &$fired): void {
+        $engine->afterFind = static function (Document $collection) use ($engine, $write, &$fired, $ids): void {
             $read = $engine->reads[\array_key_last($engine->reads) ?? 0] ?? null;
-            if ($fired || $collection->getId() !== self::COLLECTION || $read === null || $read->locked) {
+            if ($fired || $collection->getId() !== self::COLLECTION || $read === null || $read->locked || ($ids !== null && $read->ids !== $ids)) {
                 return;
             }
             $fired = true;

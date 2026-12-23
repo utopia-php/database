@@ -29,6 +29,7 @@ use Utopia\Database\Exception\Collision as CollisionException;
 use Utopia\Database\Exception\Conflict as ConflictException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Order as OrderException;
@@ -2738,7 +2739,8 @@ trait Documents
      * Write one batch of an upsert in a transaction of its own, merging each document onto its stored document as
      * locked there. A document with no stored document is created, and a concurrent write that created it first
      * fails the batch: when the failed write ran in a transaction, which rolls the whole batch back, the batch then
-     * runs again, finding it stored, at most CREATE_RETRIES times. Without a transaction, as on a standalone MongoDB
+     * runs again, at most CREATE_RETRIES times. It then finds the document stored, or, when it was deleted meanwhile and
+     * no transaction encloses the upsert, creates it. Without a transaction, as on a standalone MongoDB
      * server, the writes before it stay applied, so running them again could apply an increase twice: the failure
      * is thrown instead. Returns the changes written and whether any has an operator, the written documents, the
      * identities the batch resolved, the stored documents left unchanged, and each document as prepared, or the
@@ -2781,7 +2783,7 @@ trait Documents
             // Populated from the locked rows instead
             $find = fn (): array => $this->skipRelationships(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: $failure !== null));
             $stored = $failure === null || $enclosed ? $find() : $this->repeatOnDeadlock($find);
-            if ($failure !== null && \array_intersect_key($stored, $failure->created) === []) {
+            if ($failure !== null && \array_intersect_key($stored, $failure->created) === [] && ($enclosed || ! self::mayCreateAgain($failure))) {
                 throw $failure->duplicate;
             }
 
@@ -2886,6 +2888,17 @@ trait Documents
                 throw $error;
             }
         }
+    }
+
+    /**
+     * Whether a create of which no document is found stored any more collided with one deleted since, so that it can run
+     * again: only when the engine named the document ID as the colliding key, and no two of the created ids differ only
+     * in case, as those collide with each other.
+     */
+    private static function mayCreateAgain(CollisionException $collision): bool
+    {
+        return $collision->duplicate instanceof IdentifierException
+            && \count(\array_change_key_case($collision->created)) === \count($collision->created);
     }
 
     /**

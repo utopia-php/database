@@ -118,9 +118,6 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
         }
 
         $schema = $this->schema();
-        $sql = $schema->createDatabase($name)->query;
-
-        $dbCreation = $this->executeStatement($sql, Event::DatabaseCreate);
 
         foreach (['postgis', 'vector', 'pg_trgm'] as $ext) {
             try {
@@ -140,7 +137,16 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             // Collation may already exist due to concurrent worker
         }
 
-        return $dbCreation;
+        // Last: a schema that exists tells concurrent workers that its extensions and collation do too.
+        try {
+            return $this->executeStatement($schema->createDatabase($name)->query, Event::DatabaseCreate);
+        } catch (PDOException $error) {
+            if (! $this->exists($name)) {
+                throw $error;
+            }
+
+            return true;
+        }
     }
 
     /**

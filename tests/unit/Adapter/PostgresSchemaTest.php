@@ -46,6 +46,17 @@ final class PostgresSchemaTest extends TestCase
         }
     }
 
+    public function testCreateMakesTheSchemaAfterItsExtensionsAndCollation(): void
+    {
+        $this->assertTrue($this->adapter()->create('database'));
+
+        $created = \array_map(
+            static fn (string $statement): string => \implode(' ', \array_slice(\explode(' ', $statement), 0, 2)),
+            \array_slice($this->statements, 1),
+        );
+        $this->assertSame(['CREATE EXTENSION', 'CREATE EXTENSION', 'CREATE EXTENSION', 'CREATE COLLATION', 'CREATE SCHEMA'], $created);
+    }
+
     /**
      * @return iterable<string, array{IndexType}>
      */

@@ -1313,6 +1313,17 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return true;
     }
 
+    /**
+     * MariaDB, and MySQL's PAD SPACE collations, sort a text value on the leading max_sort_length bytes of its weights,
+     * 1024 by default. 256 characters of up to four bytes of weight fit in them, so the sort tells apart every value a
+     * cursor comparison on the same characters does.
+     */
+    #[\Override]
+    protected function sortKeyLength(): ?int
+    {
+        return 256;
+    }
+
     #[\Override]
     public function schema(): MySQLSchema
     {

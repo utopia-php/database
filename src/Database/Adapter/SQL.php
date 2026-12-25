@@ -1650,6 +1650,9 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             [$orderAttributes, $cursor] = $this->qualifyJoinedOrders($orderAttributes, $cursor, $collectionDoc, $joinTablePrefixes);
         }
 
+        // A distinct row has no $sequence to settle a tie between values that share a prefix, so it sorts on whole values.
+        $boundedSorts = $hasAggregation || $hasDistinct ? [] : $this->boundedSorts($collectionDoc, $orderAttributes, $joinTablePrefixes);
+
         $joinAliases = \array_column($joinTablePrefixes, 'alias');
         $internalKeyCache = [];
         $resolveInternalKey = function (string $attribute) use (&$internalKeyCache, $joinAliases): string {
@@ -1679,7 +1682,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $results = $this->fullOuterJoinResultNames($this->executeSelect($aggregation, Event::DocumentFind, $name), $columns, $qualifiedGroups);
         } elseif ($plan->emulatesFullOuterJoin) {
             $results = $this->executeSelect(
-                $this->fullOuterJoinUnion($collectionDoc, $plan, $name, $alias, $roles, $forPermission, $orderAttributes, $orderTypes, $limit, $offset, $cursor, $cursorDirection, $resolveInternalKey),
+                $this->fullOuterJoinUnion($collectionDoc, $plan, $name, $alias, $roles, $forPermission, $orderAttributes, $orderTypes, $limit, $offset, $cursor, $cursorDirection, $resolveInternalKey, $boundedSorts),
                 Event::DocumentFind,
                 $name,
             );
@@ -1738,6 +1741,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                     $cursorDirection,
                     $resolveInternalKey,
                     nullable: $hasJoins,
+                    boundedSorts: $boundedSorts,
+                    alias: $alias,
                 );
             }
 
@@ -1773,7 +1778,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 );
             }
 
-            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases);
+            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases, boundedSorts: $boundedSorts, alias: $alias);
             $locks = $forUpdate && $this->supports(Capability::UpdateLock);
             if ($locks) {
                 $builder->forUpdate();
@@ -5318,6 +5323,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string>  $orderAttributes
      * @param  array<OrderDirection>  $orderTypes
      * @param  list<JoinAlias>  $joinTablePrefixes
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      */
     private function applyFullOuterJoinOrderProjection(
         SQLBuilder $builder,
@@ -5326,7 +5332,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         array $orderAttributes,
         array $orderTypes,
         bool $hasSelectionProjection,
-        array $joinTablePrefixes = [],
+        array $joinTablePrefixes,
+        array $boundedSorts,
     ): void {
         $hasOrderColumns = false;
         foreach (\array_keys($orderAttributes) as $i) {
@@ -5356,7 +5363,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 continue;
             }
 
-            $expression = $this->quoteOrderColumn($this->qualifyOrderAttribute($attribute, $joinAliases), $alias);
+            $key = $this->qualifyOrderAttribute($attribute, $joinAliases);
+            $expression = \in_array($attribute, $boundedSorts, true)
+                ? $this->boundedSortColumn($key, $alias)
+                : $this->quoteOrderColumn($key, $alias);
             $builder->selectRaw($expression.' AS '.$this->quote(self::FOJ_ORDER_ALIAS_PREFIX.$i));
         }
     }
@@ -5384,6 +5394,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      *
      * @throws DatabaseException
      */
@@ -5401,6 +5412,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         array $cursor,
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
+        array $boundedSorts = [],
     ): SQLBuilder {
         if ($plan->hasDistinct) {
             $this->assertDistinctOrderIsSelected($plan->queries, $orderAttributes, $orderTypes, \array_column($plan->joinTablePrefixes, 'alias'));
@@ -5432,6 +5444,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $orderTypes,
             $leftProjected,
             $plan->joinTablePrefixes,
+            $boundedSorts,
         );
         $this->applyFindCursor(
             $left,
@@ -5441,6 +5454,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $cursorDirection,
             $resolveInternalKey,
             nullable: true,
+            boundedSorts: $boundedSorts,
+            alias: $alias,
         );
 
         $right = $this->newBuilder($name, $alias, true, unindexed: $plan->unindexed);
@@ -5466,6 +5481,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $orderTypes,
             $rightProjected,
             $plan->joinTablePrefixes,
+            $boundedSorts,
         );
         $this->applyFindCursor(
             $right,
@@ -5475,6 +5491,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $cursorDirection,
             $resolveInternalKey,
             nullable: true,
+            boundedSorts: $boundedSorts,
+            alias: $alias,
         );
 
         if ($plan->hasDistinct) {
@@ -5824,6 +5842,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      */
     private function applyFindCursor(
         SQLBuilder $builder,
@@ -5833,12 +5852,14 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
         bool $nullable = false,
+        array $boundedSorts = [],
+        string $alias = Query::DEFAULT_ALIAS,
     ): void {
         if ($cursor === []) {
             return;
         }
 
-        $cursorConditions = $this->cursorConditions($orderAttributes, $orderTypes, $cursor, $cursorDirection, $resolveInternalKey, $nullable);
+        $cursorConditions = $this->cursorConditions($orderAttributes, $orderTypes, $cursor, $cursorDirection, $resolveInternalKey, $nullable, $boundedSorts, $alias);
 
         if ($cursorConditions === []) {
             return;
@@ -5855,6 +5876,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      * @return list<BaseQuery>
      */
     private function cursorConditions(
@@ -5864,6 +5886,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
         bool $nullable,
+        array $boundedSorts,
+        string $alias,
     ): array {
         $cursorConditions = [];
 
@@ -5897,13 +5921,15 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $andConditions = [];
 
             for ($j = 0; $j < $i; $j++) {
-                $andConditions[] = $this->cursorEquality($orderAttributes[$j], $cursor, $resolveInternalKey, $nullable);
+                $andConditions[] = $this->cursorEquality($orderAttributes[$j], $cursor, $resolveInternalKey, $nullable, $boundedSorts, $alias);
             }
+
+            $bounded = \in_array($originalAttribute, $boundedSorts, true) ? $this->boundedSortColumn($internalAttr, $alias) : null;
 
             if ($nullable) {
                 /** @var bool|float|int|string|null $nullableValue */
                 $nullableValue = $cursor[$originalAttribute];
-                $comparison = $this->nullableCursorComparison($internalAttr, $nullableValue, $direction);
+                $comparison = $this->nullableCursorComparison($internalAttr, $nullableValue, $direction, $bounded);
                 if ($comparison === null) {
                     continue;
                 }
@@ -5911,11 +5937,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             } else {
                 /** @var bool|float|int|string $cursorAttrVal */
                 $cursorAttrVal = $cursor[$originalAttribute];
-                if ($direction === OrderDirection::Desc) {
-                    $andConditions[] = BaseQuery::lessThan($internalAttr, $cursorAttrVal);
-                } else {
-                    $andConditions[] = BaseQuery::greaterThan($internalAttr, $cursorAttrVal);
-                }
+                $andConditions[] = $this->cursorComparison($internalAttr, $cursorAttrVal, $direction, $bounded);
             }
 
             $cursorConditions[] = $this->allOf($andConditions);
@@ -5927,18 +5949,109 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     /**
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      */
-    private function cursorEquality(string $attribute, array $cursor, callable $resolveInternalKey, bool $nullable): BaseQuery
+    private function cursorEquality(string $attribute, array $cursor, callable $resolveInternalKey, bool $nullable, array $boundedSorts, string $alias): BaseQuery
     {
         $column = $resolveInternalKey($attribute);
         if ($nullable && $cursor[$attribute] === null) {
             return BaseQuery::isNull($column);
         }
 
+        if (\in_array($attribute, $boundedSorts, true)) {
+            return BaseQuery::raw($this->boundedSortColumn($column, $alias).' = ?', [$this->boundedSortValue($cursor[$attribute])]);
+        }
+
         /** @var array<array<mixed>|bool|float|int|string|null> $values */
         $values = [$cursor[$attribute]];
 
         return BaseQuery::equal($column, $values);
+    }
+
+    /**
+     * The rows after a cursor value in one order position. With $bounded, the expression the read sorts the attribute
+     * on, the value is cut to the same length: compared whole, it would skip or repeat rows the sort ties.
+     */
+    private function cursorComparison(string $attribute, bool|float|int|string $value, OrderDirection $direction, ?string $bounded): BaseQuery
+    {
+        if ($bounded !== null) {
+            return BaseQuery::raw($bounded.($direction === OrderDirection::Desc ? ' < ?' : ' > ?'), [$this->boundedSortValue($value)]);
+        }
+
+        return $direction === OrderDirection::Desc
+            ? BaseQuery::lessThan($attribute, $value)
+            : BaseQuery::greaterThan($attribute, $value);
+    }
+
+    /**
+     * What a read sorts and pages a boundedSorts() attribute on.
+     */
+    private function boundedSortColumn(string $key, string $alias): string
+    {
+        return 'LEFT('.$this->quoteOrderColumn($key, $alias).', '.$this->sortKeyLength().')';
+    }
+
+    private function boundedSortValue(mixed $value): mixed
+    {
+        return \is_string($value) ? \mb_substr($value, 0, $this->sortKeyLength(), 'UTF-8') : $value;
+    }
+
+    /**
+     * How many leading characters a read sorts and pages a text column on, or null for whole values. MySQL's NO PAD
+     * collations (its utf8mb4 default) ignore max_sort_length and sort on a text value's whole weight string, so one
+     * value larger than sort_buffer_size fails the read with "Out of sort memory". PAD SPACE collations sort on the
+     * leading max_sort_length bytes only: a longer key than those bytes cover ties rows a cursor tells apart, and a
+     * page then skips or repeats them.
+     */
+    protected function sortKeyLength(): ?int
+    {
+        return null;
+    }
+
+    /**
+     * The orders on attributes, the main collection's or a joined one's, that the engine stores as TEXT, MEDIUMTEXT or
+     * LONGTEXT: no index serves their order, and sorting on them whole can exceed the sort buffer (sortKeyLength()).
+     *
+     * @param  array<string>  $orderAttributes
+     * @param  list<JoinAlias>  $joinTablePrefixes
+     * @return list<string>
+     */
+    private function boundedSorts(Document $collection, array $orderAttributes, array $joinTablePrefixes): array
+    {
+        if ($this->sortKeyLength() === null || $orderAttributes === []) {
+            return [];
+        }
+
+        $attributes = [];
+        foreach (self::collectionAttributes($collection) as $attribute) {
+            $attributes[$attribute->key] = $attribute;
+        }
+
+        $definitions = $collection->getAttribute(Database::JOIN_DEFINITIONS, []);
+        foreach ($joinTablePrefixes as $join) {
+            $joined = \is_array($definitions) ? ($definitions[$join->table] ?? []) : [];
+            foreach (\is_array($joined) ? $joined : [] as $attribute) {
+                if ($attribute instanceof Attribute) {
+                    $attributes[$join->alias.'.'.$attribute->key] = $attribute;
+                }
+            }
+        }
+
+        $text = [ColumnType::String, ColumnType::Text, ColumnType::MediumText, ColumnType::LongText];
+        $bounded = [];
+        foreach ($orderAttributes as $order) {
+            $attribute = $attributes[$order] ?? null;
+            if (
+                $attribute !== null
+                && ! $attribute->array
+                && \in_array($attribute->type, $text, true)
+                && \in_array($this->getAttributeSqlType($attribute), ['TEXT', 'MEDIUMTEXT', 'LONGTEXT'], true)
+            ) {
+                $bounded[] = $order;
+            }
+        }
+
+        return $bounded;
     }
 
     /**
@@ -6169,17 +6282,19 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $page->addHook($this->newPermissionHook($name, $roles, $forPermission->value, $alias.'.'.Storage::UID));
         }
 
+        $boundedSorts = $this->boundedSorts($collection, $bound->orderAttributes, []);
+
         if ($cursor !== []) {
-            $conditions = $this->cursorConditions($bound->orderAttributes, $bound->orderTypes, $cursor, $cursorDirection, $resolveInternalKey, nullable: true);
+            $conditions = $this->cursorConditions($bound->orderAttributes, $bound->orderTypes, $cursor, $cursorDirection, $resolveInternalKey, true, $boundedSorts, $alias);
             $equalities = [];
             foreach ($bound->orderAttributes as $attribute) {
-                $equalities[] = $this->cursorEquality($attribute, $cursor, $resolveInternalKey, nullable: true);
+                $equalities[] = $this->cursorEquality($attribute, $cursor, $resolveInternalKey, true, $boundedSorts, $alias);
             }
             $conditions[] = $this->allOf($equalities);
             $page->filter([$this->anyOf($conditions)]);
         }
 
-        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection);
+        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection, boundedSorts: $boundedSorts, alias: $alias);
 
         $builder->fromSub($page, $alias);
     }
@@ -6291,7 +6406,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      *
      * @param  bool|float|int|string|null  $value
      */
-    private function nullableCursorComparison(string $attribute, mixed $value, OrderDirection $direction): ?BaseQuery
+    private function nullableCursorComparison(string $attribute, mixed $value, OrderDirection $direction, ?string $bounded): ?BaseQuery
     {
         $nullsFirst = $direction === $this->getNullOrder();
 
@@ -6299,9 +6414,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return $nullsFirst ? BaseQuery::isNotNull($attribute) : null;
         }
 
-        $comparison = $direction === OrderDirection::Desc
-            ? BaseQuery::lessThan($attribute, $value)
-            : BaseQuery::greaterThan($attribute, $value);
+        $comparison = $this->cursorComparison($attribute, $value, $direction, $bounded);
 
         return $nullsFirst ? $comparison : BaseQuery::or([$comparison, BaseQuery::isNull($attribute)]);
     }
@@ -6310,6 +6423,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string>  $orderAttributes
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string>  $joinAliases
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      */
     private function applyFindPage(
         SQLBuilder $builder,
@@ -6320,6 +6434,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection = CursorDirection::After,
         bool $afterUnion = false,
         array $joinAliases = [],
+        array $boundedSorts = [],
+        string $alias = Query::DEFAULT_ALIAS,
     ): void {
         if ($limit === null && $offset !== null) {
             $limit = self::UNBOUNDED_LIMIT;
@@ -6376,11 +6492,18 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return;
         }
 
+        // The builder emits raw orders before its own, so once one order is raw every order is, to keep their places.
+        $raw = \array_intersect($orderAttributes, $boundedSorts) !== [];
+
         foreach ($orderAttributes as $i => $originalAttribute) {
             $orderType = $orderTypes[$i] ?? OrderDirection::Asc;
 
             if ($orderType === OrderDirection::Random) {
-                $builder->sortRandom();
+                if ($raw) {
+                    $builder->orderByRaw($this->dialectBuilder()->compileOrder(BaseQuery::orderRandom()));
+                } else {
+                    $builder->sortRandom();
+                }
 
                 continue;
             }
@@ -6392,6 +6515,15 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $direction = ($direction === OrderDirection::Asc)
                     ? OrderDirection::Desc
                     : OrderDirection::Asc;
+            }
+
+            if ($raw) {
+                $column = \in_array($originalAttribute, $boundedSorts, true)
+                    ? $this->boundedSortColumn($internalAttr, $alias)
+                    : $this->quoteOrderColumn($internalAttr, $alias);
+                $builder->orderByRaw($column.($direction === OrderDirection::Desc ? ' DESC' : ' ASC'));
+
+                continue;
             }
 
             if ($direction === OrderDirection::Desc) {

@@ -2084,6 +2084,7 @@ class Database
 
         $filtering = null;
         $disabledFilters = null;
+        $undecoded = [];
 
         $hasRelationshipSelections = false;
         if ($selectionsMap !== null && $relationshipKeys !== []) {
@@ -2139,13 +2140,20 @@ class Database
                 $disabledFilters ??= $this->filterExclusions()->get() ?? [];
 
                 if ($filtering) {
+                    $stored = $value;
+                    $failed = false;
                     foreach ($value as $index => $node) {
                         for ($i = $filterCount - 1; $i >= 0; $i--) {
                             if (! isset($disabledFilters[$filters[$i]])) {
+                                $encoded = $node;
                                 $node = $this->decodeAttribute($filters[$i], $node, $document, $key);
+                                $failed = $failed || ($node === false && $encoded !== false && $encoded !== null);
                             }
                         }
                         $value[$index] = $node;
+                    }
+                    if ($failed) {
+                        $undecoded[$key] = $array ? $stored : $stored[0];
                     }
                 }
             }
@@ -2172,7 +2180,7 @@ class Database
             }
         }
 
-        return $document;
+        return $document->setUndecoded($undecoded);
     }
 
     /**

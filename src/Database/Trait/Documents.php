@@ -402,6 +402,33 @@ trait Documents
     }
 
     /**
+     * The stored values of the attributes $stored could not decode and $document leaves as they were read. Encoding
+     * what was read in their place would lose them.
+     *
+     * @return array<string, mixed>
+     */
+    private static function undecoded(Document $document, Document $stored): array
+    {
+        return \array_filter(
+            $stored->getUndecoded(),
+            static fn (string $key): bool => self::isAsRead($document, $stored, $key),
+            ARRAY_FILTER_USE_KEY,
+        );
+    }
+
+    /**
+     * Whether $document has the value of $key that $stored was read with. A document changes the items with an ID it is
+     * constructed with, so both are constructed again before they are compared.
+     */
+    private static function isAsRead(Document $document, Document $stored, string $key): bool
+    {
+        return self::valuesEqual(
+            (new Document($document->only([$key])))->getArrayCopy(),
+            (new Document($stored->only([$key])))->getArrayCopy(),
+        );
+    }
+
+    /**
      * Cached validator instances keyed by context and a
      * stable schema/authorization fingerprint.
      *
@@ -2053,7 +2080,8 @@ trait Documents
                 }
             }
 
-            $document = $this->encode($collection, $document);
+            $undecoded = self::undecoded($document, $old);
+            $document = $this->encode($collection, $document)->setAttributes($undecoded);
 
             if ($this->validation()->get()) {
                 $structureValidator = new Structure(
@@ -2336,9 +2364,10 @@ trait Documents
                         throw new ConflictException('Document was updated after the request timestamp');
                     }
 
+                    $undecoded = self::undecoded($new, $document);
                     $document = $new;
 
-                    $encoded = $this->encode($collection, $document);
+                    $encoded = $this->encode($collection, $document)->setAttributes($undecoded);
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
 
@@ -3145,7 +3174,8 @@ trait Documents
             }
         }
 
-        $document = $this->encode($collection, $document);
+        $undecoded = self::undecoded($document, $row);
+        $document = $this->encode($collection, $document)->setAttributes($undecoded);
 
         if ($this->validation()->get()) {
             $validator = new Structure(
@@ -3207,7 +3237,8 @@ trait Documents
 
     /**
      * Whether an upsert's attributes differ from the stored document's. Omitted declared attributes keep their
-     * stored values, so only omitted undeclared ones are removals.
+     * stored values, so only omitted undeclared ones are removals. What was read of a value that does not decode only
+     * equals itself: an empty value given for it replaces it.
      *
      * @param  array<string, mixed>  $updates
      * @param  array<string, int>  $internalKeys
@@ -3216,8 +3247,12 @@ trait Documents
     private static function changesStored(Document $old, array $updates, array $internalKeys, array $declaredKeys): bool
     {
         $stored = $old->getAttributes();
+        $undecoded = $old->getUndecoded();
         foreach ($updates as $key => $value) {
-            if (($stored[$key] ?? null) != $value) {
+            $changed = isset($undecoded[$key])
+                ? ! self::isAsRead(new Document([$key => $value]), $old, $key)
+                : ($stored[$key] ?? null) != $value;
+            if ($changed) {
                 return true;
             }
         }
@@ -5133,7 +5168,7 @@ trait Documents
             }
 
             if ($hasCustomType) {
-                $node = $this->newDocument($collectionId, $node->getArrayCopy());
+                $node = $this->newDocument($collectionId, $node->getArrayCopy())->setUndecoded($node->getUndecoded());
             }
 
             if (! $node->isEmpty()) {

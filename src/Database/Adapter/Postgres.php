@@ -123,17 +123,19 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
                 $schema = $this->schema();
                 $created = $this->executeStatement($schema->createDatabase($name)->query, Event::DatabaseCreate);
 
-                $prerequisites = \array_map($schema->createExtension(...), ['postgis', 'vector', 'pg_trgm']);
-                $prerequisites[] = $schema->createCollation('utf8_ci_ai', [
+                $collation = $schema->createCollation('utf8_ci_ai', [
                     'provider' => 'icu',
                     'locale' => 'und-u-ks-level1',
                 ], deterministic: false);
 
-                foreach ($prerequisites as $prerequisite) {
+                foreach ([...\array_map($schema->createExtension(...), ['postgis', 'vector', 'pg_trgm']), $collation] as $prerequisite) {
                     try {
                         $this->withTransaction(fn (): bool => $this->executeStatement($prerequisite->query, Event::DatabaseCreate));
-                    } catch (PDOException) {
-                        // May already exist due to concurrent worker
+                    } catch (PDOException $error) {
+                        // May already exist due to concurrent worker, unless the wait for that worker was cut short
+                        if ($prerequisite === $collation && self::isInterruptedWait($error)) {
+                            throw $error;
+                        }
                     }
                 }
 
@@ -146,6 +148,17 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
 
             return true;
         }
+    }
+
+    /**
+     * Whether a statement ended while it may still have been waiting for another transaction: a statement or lock
+     * timeout, or SQLSTATE class 40, such as a deadlock.
+     */
+    private static function isInterruptedWait(PDOException $error): bool
+    {
+        $state = $error->errorInfo[0] ?? $error->getCode();
+
+        return \in_array($state, ['57014', '55P03'], true) || (\is_string($state) && \str_starts_with($state, '40'));
     }
 
     /**

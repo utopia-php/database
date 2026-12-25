@@ -3,6 +3,7 @@
 namespace Tests\Unit\Adapter;
 
 use PDO;
+use PDOException;
 use PDOStatement;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -19,6 +20,9 @@ final class PostgresSchemaTest extends TestCase
 {
     /** @var list<string> */
     private array $statements = [];
+
+    /** @var array<string, PDOException> */
+    private array $failures = [];
 
     public function testCreateCollectionAddsColumnsOnlyForRelationshipSidesThatStoreAKey(): void
     {
@@ -63,6 +67,38 @@ final class PostgresSchemaTest extends TestCase
             'CREATE COLLATION',
             'COMMIT',
         ], \array_slice($steps, (int) \array_search('BEGIN', $steps, true)));
+    }
+
+    /**
+     * @return iterable<string, array{string, string, bool}>
+     */
+    public static function prerequisiteFailures(): iterable
+    {
+        yield 'collation exists' => ['CREATE COLLATION', '42710', false];
+        yield 'collation raced' => ['CREATE COLLATION', '23505', false];
+        yield 'collation statement timeout' => ['CREATE COLLATION', '57014', true];
+        yield 'collation lock timeout' => ['CREATE COLLATION', '55P03', true];
+        yield 'collation deadlock' => ['CREATE COLLATION', '40P01', true];
+        yield 'extension statement timeout' => ['CREATE EXTENSION', '57014', false];
+        yield 'extension not permitted' => ['CREATE EXTENSION', '42501', false];
+    }
+
+    #[DataProvider('prerequisiteFailures')]
+    public function testCreateFailsOnlyWhenTheWaitForItsCollationIsCutShort(string $statement, string $state, bool $fails): void
+    {
+        $failure = new PDOException('SQLSTATE[' . $state . ']');
+        $failure->errorInfo = [$state, 7, 'failure'];
+        $this->failures[$statement] = $failure;
+
+        $thrown = null;
+        try {
+            $this->adapter()->create('database');
+        } catch (PDOException $error) {
+            $thrown = $error;
+        }
+
+        $this->assertSame($fails ? $failure : null, $thrown);
+        $this->assertSame(!$fails, \in_array('COMMIT', $this->statements, true), 'a schema is committed only when its collation is settled');
     }
 
     /**
@@ -147,7 +183,12 @@ final class PostgresSchemaTest extends TestCase
         $pdo->method('prepare')->willReturnCallback(function (string $query): PDOStatement {
             $this->statements[] = $query;
             $statement = $this->createStub(PDOStatement::class);
-            $statement->method('execute')->willReturn(true);
+            $failure = \array_find($this->failures, static fn (PDOException $error, string $prefix): bool => \str_starts_with($query, $prefix));
+            if ($failure === null) {
+                $statement->method('execute')->willReturn(true);
+            } else {
+                $statement->method('execute')->willThrowException($failure);
+            }
 
             return $statement;
         });
@@ -160,6 +201,11 @@ final class PostgresSchemaTest extends TestCase
         });
         $pdo->method('inTransaction')->willReturnCallback(static function () use (&$open): bool {
             return $open;
+        });
+        $pdo->method('rollBack')->willReturnCallback(static function () use (&$open): bool {
+            $open = false;
+
+            return true;
         });
         $pdo->method('commit')->willReturnCallback(function () use (&$open): bool {
             $this->statements[] = 'COMMIT';

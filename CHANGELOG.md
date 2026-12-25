@@ -1,5 +1,12 @@
 # Changelog
 
+## 10.6.5
+
+### Fixed
+
+- The PostgreSQL adapter creates the schema after its extensions and collation, so a first request that sees the schema
+  can use them.
+
 ## 10.6.4
 
 ### Fixed

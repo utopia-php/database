@@ -411,8 +411,20 @@ trait Documents
     {
         return \array_filter(
             $stored->getUndecoded(),
-            static fn (string $key): bool => $document->getAttribute($key) === $stored->getAttribute($key),
+            static fn (string $key): bool => self::isAsRead($document, $stored, $key),
             ARRAY_FILTER_USE_KEY,
+        );
+    }
+
+    /**
+     * Whether $document has the value of $key that $stored was read with. A document changes the items with an ID it is
+     * constructed with, so both are constructed again before they are compared.
+     */
+    private static function isAsRead(Document $document, Document $stored, string $key): bool
+    {
+        return self::valuesEqual(
+            (new Document($document->only([$key])))->getArrayCopy(),
+            (new Document($stored->only([$key])))->getArrayCopy(),
         );
     }
 
@@ -3237,8 +3249,10 @@ trait Documents
         $stored = $old->getAttributes();
         $undecoded = $old->getUndecoded();
         foreach ($updates as $key => $value) {
-            $current = $stored[$key] ?? null;
-            if (isset($undecoded[$key]) ? $current !== $value : $current != $value) {
+            $changed = isset($undecoded[$key])
+                ? ! self::isAsRead(new Document([$key => $value]), $old, $key)
+                : ($stored[$key] ?? null) != $value;
+            if ($changed) {
                 return true;
             }
         }

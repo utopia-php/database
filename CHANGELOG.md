@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `updateDocument()`, `upsertDocument()` and `upsertDocuments()` keep the stored value of an attribute whose filter cannot
+  decode it, unless another value is sent for it.
+
 ## 10.6.3
 
 ### Changed

@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- The PostgreSQL adapter creates the schema after its extensions and collation, so a first request that sees the schema
-  can use them.
+- The PostgreSQL adapter creates the schema, its extensions and its collation in one transaction, so a first request that
+  sees the schema can use them.
 
 ## 10.6.4
 

@@ -179,6 +179,7 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
         }
     }
 
+    /** @phpstan-impure */
     #[\Override]
     public function exists(string $database): bool
     {

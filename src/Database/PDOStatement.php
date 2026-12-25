@@ -108,12 +108,16 @@ class PDOStatement implements \IteratorAggregate
      */
     public function __call(string $method, array $args): mixed
     {
+        // Read the transaction state before the call: once the connection is lost, pdo_pgsql
+        // reports inTransaction() as true (PQTRANS_UNKNOWN), which would block every retry.
+        $inTransaction = \strcasecmp($method, 'execute') === 0 && $this->pdo->inTransaction();
+
         try {
             return $this->statement->{$method}(...$args);
         } catch (\Throwable $e) {
             if (
                 \strcasecmp($method, 'execute') !== 0
-                || $this->pdo->inTransaction()
+                || $inTransaction
                 || !Connection::hasError($e)
             ) {
                 throw $e;

@@ -117,29 +117,28 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             return true;
         }
 
-        $schema = $this->schema();
-
-        foreach (['postgis', 'vector', 'pg_trgm'] as $ext) {
-            try {
-                $this->executeStatement($schema->createExtension($ext)->query, Event::DatabaseCreate);
-            } catch (PDOException) {
-                // Extension may already exist due to concurrent worker
-            }
-        }
-
         try {
-            $collation = $schema->createCollation('utf8_ci_ai', [
-                'provider' => 'icu',
-                'locale' => 'und-u-ks-level1',
-            ], deterministic: false);
-            $this->executeStatement($collation->query, Event::DatabaseCreate);
-        } catch (PDOException) {
-            // Collation may already exist due to concurrent worker
-        }
+            // One transaction: concurrent workers see the schema only once its extensions and collation are there too.
+            return $this->withTransaction(function () use ($name): bool {
+                $schema = $this->schema();
+                $created = $this->executeStatement($schema->createDatabase($name)->query, Event::DatabaseCreate);
 
-        // Last: a schema that exists tells concurrent workers that its extensions and collation do too.
-        try {
-            return $this->executeStatement($schema->createDatabase($name)->query, Event::DatabaseCreate);
+                $prerequisites = \array_map($schema->createExtension(...), ['postgis', 'vector', 'pg_trgm']);
+                $prerequisites[] = $schema->createCollation('utf8_ci_ai', [
+                    'provider' => 'icu',
+                    'locale' => 'und-u-ks-level1',
+                ], deterministic: false);
+
+                foreach ($prerequisites as $prerequisite) {
+                    try {
+                        $this->withTransaction(fn (): bool => $this->executeStatement($prerequisite->query, Event::DatabaseCreate));
+                    } catch (PDOException) {
+                        // May already exist due to concurrent worker
+                    }
+                }
+
+                return $created;
+            });
         } catch (PDOException $error) {
             if (! $this->exists($name)) {
                 throw $error;

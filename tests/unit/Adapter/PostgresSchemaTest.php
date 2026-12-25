@@ -46,15 +46,23 @@ final class PostgresSchemaTest extends TestCase
         }
     }
 
-    public function testCreateMakesTheSchemaAfterItsExtensionsAndCollation(): void
+    public function testCreateCommitsTheSchemaTogetherWithItsExtensionsAndCollation(): void
     {
         $this->assertTrue($this->adapter()->create('database'));
 
-        $created = \array_map(
+        $steps = \array_map(
             static fn (string $statement): string => \implode(' ', \array_slice(\explode(' ', $statement), 0, 2)),
-            \array_slice($this->statements, 1),
+            $this->statements,
         );
-        $this->assertSame(['CREATE EXTENSION', 'CREATE EXTENSION', 'CREATE EXTENSION', 'CREATE COLLATION', 'CREATE SCHEMA'], $created);
+        $this->assertSame([
+            'BEGIN',
+            'CREATE SCHEMA',
+            'CREATE EXTENSION',
+            'CREATE EXTENSION',
+            'CREATE EXTENSION',
+            'CREATE COLLATION',
+            'COMMIT',
+        ], \array_slice($steps, (int) \array_search('BEGIN', $steps, true)));
     }
 
     /**
@@ -142,6 +150,22 @@ final class PostgresSchemaTest extends TestCase
             $statement->method('execute')->willReturn(true);
 
             return $statement;
+        });
+
+        $open = false;
+        $pdo->method('beginTransaction')->willReturnCallback(function () use (&$open): bool {
+            $this->statements[] = 'BEGIN';
+
+            return $open = true;
+        });
+        $pdo->method('inTransaction')->willReturnCallback(static function () use (&$open): bool {
+            return $open;
+        });
+        $pdo->method('commit')->willReturnCallback(function () use (&$open): bool {
+            $this->statements[] = 'COMMIT';
+            $open = false;
+
+            return true;
         });
 
         $adapter = new Postgres($pdo);

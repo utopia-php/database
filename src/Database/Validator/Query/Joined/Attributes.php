@@ -161,6 +161,17 @@ trait Attributes
     }
 
     /**
+     * Whether the known join an attribute this collection does not declare resolves to stores it encrypted.
+     */
+    protected function isEncryptedJoinedAttribute(string $attribute): bool
+    {
+        $dot = \strpos($attribute, '.');
+        $column = $dot === false ? $attribute : \substr($attribute, $dot + 1);
+
+        return isset($this->joinOf($attribute)?->encrypted[$column]);
+    }
+
+    /**
      * Internal attributes are the same on every collection, except `$collection`: a read derives
      * it from the collection it reads, and a joined row has no column for it.
      */

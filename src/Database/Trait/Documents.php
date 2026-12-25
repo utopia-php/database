@@ -5399,16 +5399,20 @@ trait Documents
     }
 
     /**
-     * The queries the adapter reads for aggregate() and find(), and for count() over the same rows.
+     * The queries the adapter reads for aggregate() and find(), and for count() and sum() over the same rows.
      *
      * @param  array<string, Document>  $joinedByAlias  The collection each join alias reads
      * @param  list<string>  $outerJoinIds  The joined ids selected to tell an unmatched outer row (see outerJoinIdSelections())
      * @return array<Query>
      *
-     * @throws QueryException
+     * @throws QueryException When a distinct read selects an encrypted attribute
      */
     private function readQueries(Collection $collection, ParsedQuery $parsed, array $joinedByAlias, array $outerJoinIds): array
     {
+        if ($parsed->distinct) {
+            self::assertNoEncryptedSelection($collection, $parsed->selections, $joinedByAlias);
+        }
+
         $queries = \array_merge(
             $parsed->selections,
             $outerJoinIds === [] ? [] : [Query::select($outerJoinIds)],
@@ -5424,6 +5428,36 @@ trait Documents
         }
 
         return $queries;
+    }
+
+    /**
+     * A distinct read compares stored values, and equal values of an encrypted attribute are stored apart, so it
+     * cannot select one, of the collection read or of a join. `*` selects the `$id` too, which tells every row apart, so
+     * it is accepted.
+     *
+     * @param  array<Query>  $selects
+     * @param  array<string, Document>  $joinedByAlias  The collection each join alias reads
+     *
+     * @throws QueryException
+     */
+    private static function assertNoEncryptedSelection(Collection $collection, array $selects, array $joinedByAlias): void
+    {
+        $encrypted = [];
+        foreach (['' => $collection] + $joinedByAlias as $alias => $definition) {
+            foreach (Collection::fromDocument($definition)->attributes() as $attribute) {
+                if (\in_array('encrypt', $attribute->filters, true)) {
+                    $encrypted[$alias === '' ? $attribute->key : $alias.'.'.$attribute->key] = true;
+                }
+            }
+        }
+
+        foreach ($selects as $select) {
+            foreach ($select->getValues() as $attribute) {
+                if (\is_string($attribute) && isset($encrypted[$attribute])) {
+                    throw new QueryException('Cannot select distinct encrypted attribute: '.$attribute);
+                }
+            }
+        }
     }
 
     /**
@@ -5626,7 +5660,7 @@ trait Documents
     }
 
     /**
-     * sum() adds up what a sum aggregate adds up: a numeric attribute that is not an array, of the
+     * sum() adds up what a sum aggregate adds up: a numeric attribute that is not an array or encrypted, of the
      * main collection or, under a join alias, of the collection that join reads.
      *
      * @param  array<Query>  $queries
@@ -5640,7 +5674,7 @@ trait Documents
 
         foreach ($attributes as $declared) {
             if ($declared->key === $attribute) {
-                if (! $declared->array && $declared->isNumeric()) {
+                if (! $declared->array && $declared->isNumeric() && ! \in_array('encrypt', $declared->filters, true)) {
                     return;
                 }
                 break;

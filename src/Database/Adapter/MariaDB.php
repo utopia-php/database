@@ -22,6 +22,7 @@ use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Character as CharacterException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -39,6 +40,7 @@ use Utopia\Database\Schema\Column as SchemaColumn;
 use Utopia\Database\Schema\Index as SchemaIndex;
 use Utopia\Database\Storage;
 use Utopia\Query\Builder\SQL as SQLBuilder;
+use Utopia\Query\Method;
 use Utopia\Query\Query as BaseQuery;
 use Utopia\Query\Schema\ColumnType;
 use Utopia\Query\Schema\IndexType;
@@ -1201,6 +1203,72 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return $driver instanceof PDOProxy ? $driver->getRound() : 0;
     }
 
+    /**
+     * For many ids the optimizer prefers an index on the tenant or a scan of the table, and InnoDB then locks rows no
+     * id asked for, in shared tables also those of other tenants.
+     */
+    #[\Override]
+    protected function lockingIndex(array $queries): ?string
+    {
+        $index = null;
+        foreach ($queries as $query) {
+            if ($query->getMethod() !== Method::Equal) {
+                continue;
+            }
+
+            $attribute = $query->getAttribute();
+            if ($attribute === Document::SEQUENCE || $attribute === Storage::SEQUENCE) {
+                return 'PRIMARY';
+            }
+            if ($attribute === Document::ID || $attribute === Storage::UID) {
+                $index = Storage::UID;
+            }
+        }
+
+        return $index;
+    }
+
+    /**
+     * ON DUPLICATE KEY UPDATE matches a row by any unique key, not only by its
+     * ID. A subquery of two rows is an error in every SQL mode, and is only
+     * evaluated for a row that is not the upserted document.
+     */
+    #[\Override]
+    protected function getConflictGuardExpression(): string
+    {
+        $uid = $this->quote(Storage::UID);
+        $same = "{$uid} = VALUES({$uid})";
+        if ($this->sharedTables) {
+            $tenant = $this->quote(Storage::TENANT);
+            $same .= " AND {$tenant} <=> VALUES({$tenant})";
+        }
+
+        return "IF({$same}, {$uid}, (SELECT 1 UNION ALL SELECT 2))";
+    }
+
+    #[\Override]
+    protected function executeUpsertBatch(
+        string $name,
+        array $changes,
+        array $spatialAttributes,
+        string $attribute,
+        array $operators,
+        array $attributeDefaults,
+        bool $hasOperators,
+        bool $insert = false,
+    ): void {
+        try {
+            parent::executeUpsertBatch($name, $changes, $spatialAttributes, $attribute, $operators, $attributeDefaults, $hasOperators, $insert);
+        } catch (PDOException $e) {
+            // Raised by getConflictGuardExpression(). Any other statement keeps this error.
+            if ($e->getCode() === '21000' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 1242) {
+                throw new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
+            }
+
+            throw $e;
+        }
+    }
+
     #[\Override]
     protected function getConflictTenantExpression(string $column): string
     {
@@ -1656,6 +1724,9 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
             if ($key !== null && $key !== Storage::UID && $key !== 'PRIMARY') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
             }
+            if ($key === Storage::UID) {
+                return new IdentifierException('Document already exists', $e->getCode(), $e);
+            }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);
         }
@@ -1724,9 +1795,13 @@ class MariaDB extends SQL implements Feature\Spatial, Feature\Timeouts
         return $e;
     }
 
+    /**
+     * The key a duplicate entry names, at the end of the message: the value before it is printed unescaped, so it may
+     * hold the same words.
+     */
     protected function getViolatedKey(string $message): ?string
     {
-        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'/", $message, $matches) !== 1) {
+        if (\preg_match("/for key '(?:[^'.]*\.)?([^']+)'$/D", $message, $matches) !== 1) {
             return null;
         }
 

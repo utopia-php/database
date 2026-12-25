@@ -41,6 +41,7 @@ use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Transaction as TransactionException;
+use Utopia\Database\Exception\Unconfirmed as UnconfirmedException;
 use Utopia\Database\Hook\Tenancy;
 use Utopia\Database\Operator;
 use Utopia\Database\OperatorType;
@@ -80,6 +81,8 @@ use Utopia\Query\Schema\Table\PostgreSQL as PostgresTable;
 
 abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQuery, Feature\QueryBuilder, Feature\Relationships, Feature\Upserts
 {
+    private const string UNCONFIRMED_COMMIT = 'Failed to commit transaction: the commit could not be confirmed';
+
     /**
      * remapRow() drops every column with this prefix from every row it reads. filter() strips `$` from
      * every column name and a join alias cannot hold one, so only the columns an emulated full outer
@@ -366,6 +369,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         return true;
     }
 
+    /**
+     * @throws TransactionException If nothing was committed.
+     * @throws UnconfirmedException If the commit was sent but its result could not be confirmed.
+     */
     #[\Override]
     public function commitTransaction(): bool
     {
@@ -385,18 +392,38 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return true;
         }
 
+        $driver = $this->getDriver();
+        // The driver refuses this COMMIT before it is sent
+        $unsent = $driver instanceof DatabasePDO && $driver->hasLostTransaction();
+
         try {
-            $result = $this->getDriver()->commit();
-            $this->inTransaction = 0;
-        } catch (PDOException $e) {
-            throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            $committed = $driver->commit();
+        } catch (Throwable $e) {
+            if ($e instanceof PDOException && ($unsent || self::isRolledBack($e))) {
+                throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            }
+
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT, previous: $e);
         }
 
-        if (! $result) {
-            throw new TransactionException('Failed to commit transaction');
+        if (! $committed) {
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT);
         }
 
-        return $result;
+        $this->inTransaction = 0;
+
+        return true;
+    }
+
+    /**
+     * Whether the engine answered that it rolled the transaction back: SQLSTATE class 40, such as a deadlock or a
+     * serialization failure, except 40003, which leaves the result open.
+     */
+    private static function isRolledBack(PDOException $error): bool
+    {
+        $state = $error->errorInfo[0] ?? $error->getCode();
+
+        return \is_string($state) && \str_starts_with($state, '40') && $state !== '40003';
     }
 
     #[\Override]
@@ -1259,62 +1286,19 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $attributeDefaults[$declared->key] = $declared->default;
             }
 
-            $collection = $collection->getId();
-            $name = $this->filter($collection);
+            $name = $this->filter($collection->getId());
 
-            $hasOperators = false;
-            $firstChange = $changes[0];
-            $firstDoc = $firstChange->new;
-            $firstExtracted = Operator::extractOperators($firstDoc->getAttributes());
-
-            if (! empty($firstExtracted['operators'])) {
-                $hasOperators = true;
-            } else {
-                foreach ($changes as $change) {
-                    $doc = $change->new;
-                    $extracted = Operator::extractOperators($doc->getAttributes());
-                    if (! empty($extracted['operators'])) {
-                        $hasOperators = true;
-                        break;
-                    }
+            $run = [];
+            $insert = $changes[0]->old->isEmpty();
+            foreach ($changes as $change) {
+                if ($change->old->isEmpty() !== $insert) {
+                    $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
+                    $run = [];
+                    $insert = ! $insert;
                 }
+                $run[] = $change;
             }
-
-            if (! $hasOperators) {
-                $this->executeUpsertBatch($name, $changes, $spatialAttributes, $increase ?? '', [], $attributeDefaults, false);
-            } else {
-                $groups = [];
-
-                foreach ($changes as $change) {
-                    $document = $change->new;
-                    $extracted = Operator::extractOperators($document->getAttributes());
-                    $operators = $extracted['operators'];
-
-                    if (empty($operators)) {
-                        $signature = 'no_ops';
-                    } else {
-                        $parts = [];
-                        foreach ($operators as $attribute => $operation) {
-                            $parts[] = $attribute.':'.$operation->getMethod()->value.':'.json_encode($operation->getValues());
-                        }
-                        sort($parts);
-                        $signature = implode('|', $parts);
-                    }
-
-                    if (! isset($groups[$signature])) {
-                        $groups[$signature] = [
-                            'documents' => [],
-                            'operators' => $operators,
-                        ];
-                    }
-
-                    $groups[$signature]['documents'][] = $change;
-                }
-
-                foreach ($groups as $group) {
-                    $this->executeUpsertBatch($name, $group['documents'], $spatialAttributes, '', $group['operators'], $attributeDefaults, true);
-                }
-            }
+            $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentUpsert($name, $changes, $context));
@@ -1369,7 +1353,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, \array_values($permissionIds), $context));
         } catch (Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+            throw $this->processWriteException($e);
         }
 
         return $deleted;
@@ -1544,11 +1528,28 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, [$id], $context));
-        } catch (\Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+        } catch (Throwable $e) {
+            throw $this->processWriteException($e);
         }
 
         return $deleted > 0;
+    }
+
+    /**
+     * The failure of a document write as this library's exception: a driver error mapped by processException(),
+     * so that a lock conflict stays a retryable `Exception\Contention`, and an exception of this library unchanged.
+     */
+    protected function processWriteException(Throwable $e): DatabaseException
+    {
+        if ($e instanceof PDOException) {
+            $e = $this->processException($e);
+        }
+
+        if ($e instanceof DatabaseException) {
+            return $e;
+        }
+
+        return new DatabaseException($e->getMessage(), $e->getCode(), $e);
     }
 
     /**
@@ -1563,7 +1564,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @throws Exception
      */
     #[\Override]
-    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read): array
+    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read, bool $forUpdate = false): array
     {
         $collectionDoc = $collection;
         $collection = $collection->getId();
@@ -1585,6 +1586,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             && ($orderAttributes[0] === Document::SEQUENCE)
             && (empty($orderTypes) || ($orderTypes[0] ?? OrderDirection::Asc) === OrderDirection::Asc)
             && $cursorDirection === CursorDirection::After
+            && ! $forUpdate
         ) {
             $internalOrder = $this->quote($this->getInternalKeyForAttribute(Document::SEQUENCE));
             $tableExpr = $this->getTable($name);
@@ -1639,6 +1641,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         $hasJoins = $plan->hasJoins;
         $hasDistinct = $plan->hasDistinct;
         $hasPreservingOuterJoin = $plan->hasPreservingOuterJoin;
+
+        if ($forUpdate && ($hasJoins || $hasAggregation || $hasDistinct)) {
+            throw new QueryException('Cannot lock documents for update when join, aggregate or distinct queries are present');
+        }
 
         if ($joinTablePrefixes !== []) {
             [$orderAttributes, $cursor] = $this->qualifyJoinedOrders($orderAttributes, $cursor, $collectionDoc, $joinTablePrefixes);
@@ -1768,7 +1774,11 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
 
             $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases);
-            $results = $this->executeSelect($builder, Event::DocumentFind, $name);
+            $locks = $forUpdate && $this->supports(Capability::UpdateLock);
+            if ($locks) {
+                $builder->forUpdate();
+            }
+            $results = $this->executeSelect($builder, Event::DocumentFind, $name, $locks ? $this->lockingIndex($queries) : null);
         }
 
         $documents = [];
@@ -3906,6 +3916,44 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     }
 
     /**
+     * Write upserted changes, grouping those with operators by the operators they apply.
+     *
+     * @param  array<Change>  $changes
+     * @param  list<string>  $spatialAttributes
+     * @param  array<string, mixed>  $attributeDefaults
+     * @param  bool  $insert  Whether the changes are created, inserted without updating a stored document
+     *
+     * @throws DatabaseException
+     */
+    private function writeUpsertBatch(string $name, array $changes, array $spatialAttributes, string $increase, array $attributeDefaults, bool $insert): void
+    {
+        $groups = [];
+        foreach ($changes as $change) {
+            $operators = Operator::extractOperators($change->new->getAttributes())['operators'];
+
+            $parts = [];
+            foreach ($operators as $attribute => $operation) {
+                $parts[] = $attribute.':'.$operation->getMethod()->value.':'.\json_encode($operation->getValues());
+            }
+            \sort($parts);
+            $signature = \implode('|', $parts);
+
+            $groups[$signature] ??= ['changes' => [], 'operators' => $operators];
+            $groups[$signature]['changes'][] = $change;
+        }
+
+        if (\array_keys($groups) === ['']) {
+            $this->executeUpsertBatch($name, $changes, $spatialAttributes, $increase, [], $attributeDefaults, false, $insert);
+
+            return;
+        }
+
+        foreach ($groups as $group) {
+            $this->executeUpsertBatch($name, $group['changes'], $spatialAttributes, '', $group['operators'], $attributeDefaults, true, $insert);
+        }
+    }
+
+    /**
      * Builds an INSERT ... ON CONFLICT/DUPLICATE KEY UPDATE statement via the
      * query builder, handling spatial columns, shared-table tenant guards,
      * increment attributes, and operator expressions.
@@ -3916,8 +3964,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  string  $attribute  Increment attribute name (empty if none)
      * @param  array<string, Operator>  $operators  Operator map keyed by attribute name
      * @param  array<string, mixed>  $attributeDefaults  Attribute default values
+     * @param  bool  $insert  Whether the changes are created: inserted with no conflict clause, so that a stored
+     *                        document with the same id fails the statement instead of being overwritten
      *
-     * @throws DatabaseException
+     * @throws DatabaseException|PDOException
      */
     protected function executeUpsertBatch(
         string $name,
@@ -3926,7 +3976,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         string $attribute,
         array $operators,
         array $attributeDefaults,
-        bool $hasOperators
+        bool $hasOperators,
+        bool $insert = false,
     ): void {
         $builder = $this->dialectBuilder()->into($this->getTableRaw($name));
 
@@ -4014,6 +4065,14 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $builder->set($row);
         }
 
+        if ($insert) {
+            $statement = $this->executeResult($builder->insert(), Event::DocumentsUpsert);
+            $this->execute($statement);
+            $statement->closeCursor();
+
+            return;
+        }
+
         $conflictKeys = $this->sharedTables ? [Storage::UID, Storage::TENANT] : [Storage::UID];
 
         $skipColumns = [Storage::UID, Storage::SEQUENCE, Storage::CREATED_AT, Storage::TENANT];
@@ -4027,7 +4086,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             ));
         }
 
+        $guard = $this->getConflictGuardExpression();
+        if ($guard !== null) {
+            // Assigned first, so the row is checked before any column changes.
+            $updateColumns = [Storage::UID, ...$updateColumns];
+        }
+
         $builder->onConflict($conflictKeys, $updateColumns);
+
+        if ($guard !== null) {
+            $builder->conflictSetRaw(Storage::UID, $guard);
+        }
 
         // conflictSetRaw() takes the column names given to onConflict(); the expression methods quote their own.
         if (! empty($attribute)) {
@@ -4053,6 +4122,9 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
         } elseif ($this->sharedTables) {
             foreach ($updateColumns as $column) {
+                if ($column === Storage::UID) {
+                    continue;
+                }
                 $builder->conflictSetRaw($column, $this->getConflictTenantExpression($column));
             }
         }
@@ -6340,12 +6412,21 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     /**
      * @return array<int, array<string, mixed>>
      */
-    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = ''): array
+    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = '', ?string $index = null): array
     {
         try {
             $result = $builder->build();
         } catch (ValidationException|UnsupportedException $e) {
             throw new QueryException($e->getMessage(), $e->getCode(), $e);
+        }
+
+        if ($index !== null) {
+            $table = ' AS '.$this->quote(Query::DEFAULT_ALIAS);
+            $from = \strpos($result->query, $table);
+            if ($from !== false) {
+                $query = \substr_replace($result->query, $table.' FORCE INDEX ('.$this->quote($index).')', $from, \strlen($table));
+                $result = new Statement($query, $result->bindings, $result->readOnly);
+            }
         }
 
         return $this->runSelect($result, $event, $collection);
@@ -7071,6 +7152,27 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     protected function insertRequiresAlias(): bool
     {
         return false;
+    }
+
+    /**
+     * The index a locking read must use, on engines that lock every row they examine and not only the rows returned.
+     * Null leaves the choice to the engine.
+     *
+     * @param  array<BaseQuery>  $queries
+     */
+    protected function lockingIndex(array $queries): ?string
+    {
+        return null;
+    }
+
+    /**
+     * The value an upsert's conflict clause assigns to the document ID: the ID
+     * itself when the matched row is the upserted document, an error otherwise.
+     * Null where the clause names its conflict columns and matches no other row.
+     */
+    protected function getConflictGuardExpression(): ?string
+    {
+        return null;
     }
 
     /**

@@ -1,5 +1,71 @@
 # Changelog
 
+## 10.6.3
+
+### Changed
+
+- A MongoDB duplicate names its index also when the index has a collation.
+
+## 10.6.2
+
+### Changed
+
+- An upsert stores a new document whose values are all empty.
+- An upsert tries again when the document it collided with was deleted meanwhile.
+- The key a duplicate entry names is read from the end of the message.
+
+## 10.6.1
+
+### Changed
+
+- An upsert repeats its locking read after a deadlock.
+
+## 10.6.0
+
+### Added
+
+- `upsertDocument()` and `upsertDocuments()` give a `Hook\Preimages` hook the stored rows they replace, as updates and
+  deletes do.
+
+## 10.5.6
+
+### Changed
+
+- A MariaDB, MySQL or PostgreSQL commit whose result is unknown is reported as `Exception\Unconfirmed` instead of
+  repeated, as on MongoDB. A commit the engine rolled back, or one that was never sent, still runs again.
+
+## 10.5.5
+
+Fixes upserts that undid other writes ([appwrite#12960](https://github.com/appwrite/appwrite/issues/12960)).
+
+### Fixed
+
+- `upsertDocument()` and `upsertDocuments()` merge onto the stored rows as locked in the transaction that writes them,
+  so a write to an attribute the upsert leaves out is kept. The rows are locked by primary key, so no other row, in
+  shared tables no other tenant's, is locked.
+- An upsert's create is a plain insert. When another writer created the document first, the batch runs again and merges
+  onto it, at most twice. An upsert whose unique value belongs to another document now fails with the unique-value
+  error (409).
+- A mirrored upsert hands the destination only the attributes it was given, under the stored id.
+
+### Changed
+
+- Each batch of `upsertDocuments()` reads and writes in one transaction and commits on its own, unless a transaction is
+  already open. All documents are checked before the first batch is written. A later batch can still fail, and the
+  earlier ones then stay written, on a concurrent write, an invalid relationship value, a unique value that another
+  stored document holds, or two new ids in different batches that differ only in case.
+- An upsert that names a stored document twice is refused before anything is written, also when a copy changes nothing
+  or the ids differ only in case.
+- An upsert that changes nothing still opens a transaction and locks the rows it found. Overlapping bulk upserts wait
+  for each other, so they take longer than when they overwrote each other.
+- `Adapter::find()` takes `bool $forUpdate = false` as its last parameter. An adapter that overrides `find()` must
+  accept it.
+
+### Known limits
+
+- Redis has no row locks: an upsert there can still overwrite an update that lands between its read and its write.
+- A standalone MongoDB server has no transactions, so an upsert there can do the same.
+
 ## 10.5.1
 
 10.5.1 fixes how indexes follow a renamed or deleted attribute or relationship and how a failed relationship update

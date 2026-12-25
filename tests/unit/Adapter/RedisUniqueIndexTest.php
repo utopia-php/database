@@ -2,6 +2,7 @@
 
 namespace Tests\Unit\Adapter;
 
+use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
@@ -10,9 +11,11 @@ use Utopia\Cache\Adapter\None;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Redis as RedisAdapter;
 use Utopia\Database\Attribute;
+use Utopia\Database\Change;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception\Duplicate as DuplicateException;
 use Utopia\Database\Exception\Unique as UniqueException;
 use Utopia\Database\Index;
 use Utopia\Database\Permission;
@@ -55,6 +58,13 @@ final class RedisUniqueIndexTest extends TestCase
     private array $hashes = [];
 
     private bool $pipelining = false;
+
+    /**
+     * Runs once, before the next write of a string, given its key.
+     *
+     * @var (Closure(string): void)|null
+     */
+    private ?Closure $beforeSet = null;
 
     private int $memberReads = 0;
 
@@ -100,6 +110,30 @@ final class RedisUniqueIndexTest extends TestCase
         $this->assertSame(['first@example.test', 'second@example.test', 'third@example.test'], $this->emails($database));
         $this->assertSame(1, $database->upsertDocuments(self::USERS, [new Document(['$id' => 'second', 'email' => 'renamed@example.test'])]));
         $this->assertSame(['first@example.test', 'renamed@example.test', 'third@example.test'], $this->emails($database));
+    }
+
+    public function testACreateFailsWhenAnotherWriterStoredTheDocumentAfterItWasReadAsMissing(): void
+    {
+        $database = $this->usersDatabase();
+        $planted = '';
+        $this->beforeSet = function (string $key) use (&$planted): void {
+            $planted = $key;
+            $this->strings[$key] = 'stored by another writer';
+        };
+
+        $adapter = $database->getAdapter();
+        $this->assertInstanceOf(RedisAdapter::class, $adapter);
+
+        try {
+            $adapter->upsertDocuments($database->getCollection(self::USERS), [
+                new Change(new Document(), $this->user('fourth', 'fourth@example.test')->setAttribute('$permissions', [])),
+            ]);
+            $this->fail('A create must fail when its document was stored after the create read it as missing');
+        } catch (DuplicateException) {
+        }
+
+        $this->assertStringContainsString('fourth', $planted, 'The other writer stored the document the create was about to write');
+        $this->assertSame('stored by another writer', $this->strings[$planted], 'The document another writer stored is not overwritten');
     }
 
     public function testABatchCannotCollideWithItself(): void
@@ -494,7 +528,15 @@ final class RedisUniqueIndexTest extends TestCase
             fn (mixed $key): string|false => $this->strings[$this->text($key)] ?? false,
             \is_array($keys) ? \array_values($keys) : [],
         )));
-        $client->method('set')->willReturnCallback(function (string $key, mixed $value) use ($client): mixed {
+        $client->method('set')->willReturnCallback(function (string $key, mixed $value, mixed $options = null) use ($client): mixed {
+            $beforeSet = $this->beforeSet;
+            $this->beforeSet = null;
+            if ($beforeSet !== null) {
+                $beforeSet($key);
+            }
+            if (\is_array($options) && \in_array('nx', $options, true) && isset($this->strings[$key])) {
+                return $this->reply($client, false);
+            }
             $this->forget($key);
             $this->strings[$key] = $this->text($value);
 

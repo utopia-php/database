@@ -358,7 +358,7 @@ final class PublicNames implements Queries
 $database->addHook(new PublicNames());
 ```
 
-A `Utopia\Database\Hook\Preimages` is given the rows a transaction's writes started from, once the outermost transaction has committed and in the order the writes locked them: each row as the adapter stored it, before casting and decode filters, or the fact that none was stored. A rolled-back transaction, retried attempt or savepoint gives nothing. `updateDocument()`, `deleteDocument()`, `increaseDocumentAttribute()` and `decreaseDocumentAttribute()` give the row they already load; `updateDocuments()` and `deleteDocuments()` read each row of a batch again inside their transaction, only while a hook is registered; creates give "not stored" with the new sequence; upserts give nothing. A pre-image means the row was locked for a write that committed, not that it changed:
+A `Utopia\Database\Hook\Preimages` is given the rows a transaction's writes started from, once the outermost transaction has committed and in the order the writes locked them: each row as the adapter stored it, before casting and decode filters, or the fact that none was stored. A rolled-back transaction, retried attempt or savepoint gives nothing. `updateDocument()`, `deleteDocument()`, `increaseDocumentAttribute()` and `decreaseDocumentAttribute()` give the row they already load; `updateDocuments()`, `deleteDocuments()`, `upsertDocument()` and `upsertDocuments()` read each stored row of a batch again inside their transaction, only while a hook is registered; creates give "not stored" with the new sequence; an upsert gives nothing for a document it creates. A pre-image means the row was locked for a write that committed, not that it changed:
 
 ```php
 use Utopia\Database\Hook\Preimages;

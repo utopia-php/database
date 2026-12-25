@@ -9,6 +9,7 @@ use Throwable;
 use Utopia\Cache\Adapter\None as NoneCacheAdapter;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\Feature;
+use Utopia\Database\Adapter\MariaDB;
 use Utopia\Database\Adapter\Memory;
 use Utopia\Database\Adapter\Mongo;
 use Utopia\Database\Adapter\MySQL;
@@ -6215,6 +6216,59 @@ trait DocumentTests
         $this->assertEquals(0, $count);
     }
 
+    public function testUpsertStoresANewDocumentWhoseValuesAreAllEmpty(): void
+    {
+        $database = $this->getDatabase();
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'upsertEmptyValues';
+        $database->createCollection(Collection::create(id: $collection, permissions: [
+            Permission::create(Role::any()),
+            Permission::read(Role::any()),
+            Permission::update(Role::any()),
+        ], documentSecurity: false));
+        $database->createAttribute($collection, Attribute::integer(key: 'count'));
+        $database->createAttribute($collection, Attribute::string(key: 'label', size: 16));
+
+        foreach (['zero' => ['count' => 0], 'blank' => ['label' => ''], 'null' => ['count' => null], 'bare' => []] as $id => $values) {
+            $single = new Document(['$id' => $id, ...$values]);
+            $this->assertSame($id, $database->upsertDocument($collection, $single)->getId());
+
+            $batched = new Document(['$id' => $id . 'Batched', ...$values]);
+            $this->assertSame(1, $database->upsertDocuments($collection, [$batched]), $id);
+
+            foreach ([$single, $batched] as $document) {
+                $stored = $database->getDocument($collection, $document->getId());
+                $this->assertSame($document->getId(), $stored->getId());
+                foreach ($values as $key => $value) {
+                    $this->assertSame($value, $stored->getAttribute($key));
+                }
+                $this->assertSame(0, $database->upsertDocuments($collection, [$document]), 'The same values again change nothing');
+            }
+        }
+
+        $this->assertSame(2, $database->upsertDocuments($collection, [
+            new Document(['$id' => 'new', 'count' => 0]),
+            new Document(['$id' => 'zero', 'count' => 0]),
+            new Document(['$id' => 'blank', 'label' => 'filled']),
+        ]), 'The new and the changed document count, the unchanged one does not');
+
+        if (! $database->getAdapter()->supports(Capability::DefinedAttributes)) {
+            return;
+        }
+
+        $database->createCollection(Collection::create(id: $collection . 'Required', permissions: [Permission::create(Role::any())], documentSecurity: false));
+        $database->createAttribute($collection . 'Required', Attribute::string(key: 'label', size: 16, required: true));
+
+        $this->expectException(StructureException::class);
+        $database->upsertDocument($collection . 'Required', new Document(['$id' => 'incomplete']));
+    }
+
     public function testUpsertDocumentsNoopStillRequiresPermission(): void
     {
         /** @var Database $database */
@@ -6358,6 +6412,76 @@ trait DocumentTests
 
         foreach ($documents as $index => $document) {
             $this->assertEquals($index + 100, $database->getDocument($collection, $document->getId())->getAttribute('value'));
+        }
+    }
+
+    public function testUpsertRefusesAnotherDocumentsUniqueValue(): void
+    {
+        $db = $this->getDatabase();
+        if (! $db->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = 'upsertUnique';
+        $db->createCollection(Collection::create(
+            id: $collection,
+            attributes: [Attribute::string(key: 'slug', size: 64), Attribute::integer(key: 'num')],
+            indexes: [Index::unique(key: 'slugUnique', attributes: ['slug'], lengths: [64])],
+            permissions: [Permission::create(Role::any()), Permission::read(Role::any()), Permission::update(Role::any())],
+            documentSecurity: true,
+        ));
+        $row = fn (string $id, string $slug, int $num): Document => new Document([
+            '$id' => $id,
+            '$permissions' => [Permission::read(Role::user($id))],
+            'slug' => $slug,
+            'num' => $num,
+        ]);
+        $db->createDocuments($collection, [$row('first', 'a', 1), $row('third', 'c', 3)]);
+        $rows = fn (): array => \array_map(
+            static fn (Document $document): array => [$document->getId(), $document->getPermissions(), $document->getAttribute('slug'), $document->getAttribute('num')],
+            $db->find($collection, [Query::orderAsc('slug')]),
+        );
+        $before = $rows();
+
+        $attempts = [
+            'a new document' => fn (): mixed => $db->upsertDocument($collection, $row('second', 'a', 2)),
+            'a stored document' => fn (): mixed => $db->upsertDocument($collection, $row('third', 'a', 2)),
+            'a batch' => fn (): mixed => $db->upsertDocuments($collection, [$row('fourth', 'd', 4), $row('second', 'a', 2)]),
+            'an increase' => fn (): mixed => $db->upsertDocuments($collection, [$row('second', 'a', 2)], increase: 'num'),
+            'an operator' => fn (): mixed => $db->upsertDocument($collection, $row('second', 'a', 2)->setAttribute('num', Operator::increment(2))),
+        ];
+        foreach ($attempts as $attempt => $upsert) {
+            try {
+                $upsert();
+                $this->fail("{$attempt} took another document's unique value");
+            } catch (DatabaseException $e) {
+                $this->assertInstanceOf(UniqueException::class, $e, $attempt);
+            }
+            $this->assertSame($before, $rows(), $attempt);
+        }
+
+        $this->assertSame(2, $db->upsertDocuments($collection, [$row('third', 'c', 30), $row('fourth', 'd', 4)]));
+        $this->assertSame(30, $db->getDocument($collection, 'third')->getAttribute('num'));
+        $this->assertSame('a', $db->getDocument($collection, 'first')->getAttribute('slug'));
+    }
+
+    public function testRawQueryKeepsItsOwnSubqueryError(): void
+    {
+        $adapter = $this->getDatabase()->getAdapter();
+        if (! $adapter instanceof MariaDB) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        try {
+            $adapter->rawQuery('SELECT (SELECT 1 UNION ALL SELECT 2)');
+            $this->fail('A subquery of two rows was accepted');
+        } catch (Throwable $e) {
+            $this->assertInstanceOf(PDOException::class, $e);
+            $this->assertSame(1242, $e->errorInfo[1] ?? null);
         }
     }
 

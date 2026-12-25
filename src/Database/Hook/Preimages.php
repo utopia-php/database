@@ -26,9 +26,11 @@ use Utopia\Query\Hook;
  * which is the engine's for integer sequences); a row gone by then, or replaced under its id, is not written and
  * gives nothing. A getDocument() for update that selects or joins gives nothing either. createDocument() and
  * createDocuments() give each created document as not stored, with the sequence it was created with, which costs
- * createDocuments() a read of its batch's sequences. createDocuments() told to skip duplicates, upsertDocument() and
- * upsertDocuments() give nothing for the documents they write; the writes a relationship makes for those documents
- * go through the other methods and give theirs, so what such a call gives is partial.
+ * createDocuments() a read of its batch's sequences. upsertDocument() and upsertDocuments() give each stored row they
+ * lock to merge onto, also when the upsert then changes nothing, and read it again for that as a batch update does; for
+ * a document they create they give nothing. createDocuments() told to skip duplicates gives nothing for the documents it writes.
+ * The writes a relationship makes for those documents go through the other methods and give theirs, so what such a
+ * call gives is partial.
  *
  * A row is given each time it is locked, as it is stored at that lock. A document written twice in a transaction is
  * given twice, the second time as the first write left it, and a relationship that locks the row its write is

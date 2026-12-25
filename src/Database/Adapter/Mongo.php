@@ -23,6 +23,7 @@ use Utopia\Database\Document;
 use Utopia\Database\Event;
 use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Index as IndexException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -2607,6 +2608,13 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                 }
 
                 $filters = [Storage::UID => $document->getId()];
+                $sequence = null;
+                if ($oldDocument->isEmpty()) {
+                    // Every stored document has an id, so the create never matches one: it inserts, seeded with the
+                    // sequence, and fails on the unique id or sequence of a document another writer created first
+                    $sequence = $document->getSequence() ?: $this->client->createUuid();
+                    $filters = [Storage::SEQUENCE => $sequence, Storage::UID => ['$exists' => false]];
+                }
 
                 if ($this->sharedTables) {
                     $tenant = $document->getTenant() ?? $this->getTenant();
@@ -2642,7 +2650,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                     $pipeline = $this->buildOperatorPipeline($record);
                     if ($pipeline !== null) {
                         $set = $pipeline[0]['$set'];
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $set[Storage::SEQUENCE] = ['$ifNull' => ['$' . Storage::SEQUENCE, $this->client->createUuid()]];
                         }
 
@@ -2660,7 +2668,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
                             $update['$unset'] = $unsetFields;
                         }
 
-                        if (empty($document->getSequence())) {
+                        if ($sequence === null && empty($document->getSequence())) {
                             $update['$setOnInsert'] = [
                                 Storage::SEQUENCE => $this->client->createUuid(),
                             ];
@@ -2820,7 +2828,7 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
      * @throws TimeoutException
      */
     #[\Override]
-    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read): array
+    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read, bool $forUpdate = false): array
     {
         $name = $this->getNamespace().'_'.$this->filter($collection->getId());
         $queries = array_map(fn ($query) => clone $query, $queries);
@@ -4283,6 +4291,9 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
             if ($index !== null && $index !== Storage::UID && $index !== '_id_') {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
             }
+            if ($index === Storage::UID) {
+                return new IdentifierException('Document already exists', $e->getCode(), $e);
+            }
 
             return new DuplicateException('Document already exists', $e->getCode(), $e);
         }
@@ -4318,9 +4329,13 @@ class Mongo extends Adapter implements Feature\Casting, Feature\Connection, Feat
         return $e;
     }
 
+    /**
+     * The index a duplicate key error names, at the first `index:` of the message. The collation of an index that has
+     * one stands between its name and the value, which may hold the same words.
+     */
     protected function getViolatedIndex(string $message): ?string
     {
-        if (\preg_match('/index:\s*(\S+)\s+dup key/', $message, $matches) !== 1) {
+        if (\preg_match('/^(?:(?!index:).)*index:\s*(\S+)\s+(?:collation:|dup key)/s', $message, $matches) !== 1) {
             return null;
         }
 

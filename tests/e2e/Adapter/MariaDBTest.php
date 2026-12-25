@@ -17,6 +17,7 @@ use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Hook\Permissions;
+use Utopia\Database\Hook\Relationships;
 use Utopia\Database\PDO;
 use Utopia\Database\Permission;
 use Utopia\Database\Role;
@@ -149,6 +150,12 @@ class MariaDBTest extends Base
         } finally {
             $database->deleteCollection($collection);
         }
+    }
+
+    #[\Override]
+    protected function secondConnection(): ?Database
+    {
+        return $this->connect()->addHook(new Relationships());
     }
 
     private function connect(): Database

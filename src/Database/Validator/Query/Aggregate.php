@@ -79,6 +79,13 @@ class Aggregate extends Base
     protected array $unordered = [];
 
     /**
+     * The attributes whose values are stored encrypted.
+     *
+     * @var array<string, true>
+     */
+    protected array $encrypted = [];
+
+    /**
      * Every attribute of the collection, and whether it holds a column.
      *
      * @var array<string, bool>
@@ -119,6 +126,10 @@ class Aggregate extends Base
 
             if (! self::isOrdered($attribute->type, $attribute->array)) {
                 $this->unordered[$attribute->key] = true;
+            }
+
+            if (\in_array('encrypt', $attribute->filters, true)) {
+                $this->encrypted[$attribute->key] = true;
             }
         }
 
@@ -204,7 +215,7 @@ class Aggregate extends Base
             return false;
         }
 
-        if (! $this->isValidOperand($query) || ! $this->isValidExtremum($query)) {
+        if (! $this->isValidEncrypted($query) || ! $this->isValidOperand($query) || ! $this->isValidExtremum($query)) {
             return false;
         }
 
@@ -233,6 +244,30 @@ class Aggregate extends Base
 
         if (isset($this->groups[$alias])) {
             $this->message = 'Aggregate alias "'.$alias.'" is the name the groupBy attribute "'.$this->groups[$alias].'" is returned under';
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * An encrypted attribute holds ciphertext, which only count can aggregate: any other method would read, compare
+     * or combine the ciphertext as if it were the value.
+     */
+    private function isValidEncrypted(Query $query): bool
+    {
+        if ($query->getMethod() === Method::Count) {
+            return true;
+        }
+
+        $attribute = $query->getAttribute();
+        $encrypted = isset($this->schema[$attribute])
+            ? isset($this->encrypted[$attribute])
+            : $this->isEncryptedJoinedAttribute($attribute);
+
+        if ($encrypted) {
+            $this->message = 'Cannot aggregate encrypted attribute: '.$attribute;
 
             return false;
         }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Many writers of one collection at once no longer make a write fail with `Cache mutation record kept changing`: after
+  four lost swaps of the record, a writer waits a short random time before it tries again.
+
 ### Added
 
 - Callbacks registered with `Database::addFilter()` receive the attribute key and the collection id, on encode and

@@ -75,11 +75,14 @@ final class Repeater
      */
     public static function finish(): void
     {
+        self::promote();
+
+        // Both attempts can yield. Keep the entries visible to readers and leave later writes for the next pass.
+        $documents = self::$documents;
+        $collections = self::$collections;
         self::repeat();
 
-        $left = self::count();
-        self::$documents = [];
-        self::$collections = [];
+        $left = self::discard(self::$documents, $documents) + self::discard(self::$collections, $collections);
 
         if ($left > 0) {
             Console::warning("Warning: Ended with {$left} cache purges that never succeeded");
@@ -96,10 +99,22 @@ final class Repeater
 
                     return;
                 }
+                self::promote();
                 self::repeat();
             }
         } finally {
             self::$running = false;
+        }
+    }
+
+    private static function promote(): void
+    {
+        $patience = \time() - self::PATIENCE;
+        foreach (self::$documents as $key => $unpurged) {
+            if ($unpurged->failedAt <= $patience && $unpurged->definition !== '') {
+                unset(self::$documents[$key]);
+                self::$collections[\strtolower($unpurged->collection)] = $unpurged;
+            }
         }
     }
 
@@ -109,14 +124,6 @@ final class Repeater
      */
     private static function repeat(): void
     {
-        $patience = \time() - self::PATIENCE;
-        foreach (self::$documents as $key => $unpurged) {
-            if ($unpurged->failedAt <= $patience && $unpurged->definition !== '') {
-                unset(self::$documents[$key]);
-                self::$collections[\strtolower($unpurged->collection)] = $unpurged;
-            }
-        }
-
         self::drain(self::$documents, static fn (Unpurged $unpurged) => $unpurged->purge());
         self::drain(self::$collections, static fn (Unpurged $unpurged) => $unpurged->retire());
     }
@@ -141,6 +148,22 @@ final class Repeater
 
             self::release($waiting, $key, $unpurged);
         }
+    }
+
+    /**
+     * @param  array<string, Unpurged>  $waiting
+     * @param  array<string, Unpurged>  $snapshot
+     */
+    private static function discard(array &$waiting, array $snapshot): int
+    {
+        $left = 0;
+        foreach ($snapshot as $key => $unpurged) {
+            if (self::release($waiting, $key, $unpurged)) {
+                $left++;
+            }
+        }
+
+        return $left;
     }
 
     /**

@@ -4,6 +4,7 @@ namespace Utopia\Database\Cache;
 
 use Closure;
 use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 use Throwable;
 use Utopia\Console;
 
@@ -29,6 +30,13 @@ final class Repeater
 
     private static bool $running = false;
 
+    /** Only the owner promotes and retries. The sleeping coroutine owns no cache work. */
+    private static ?int $owner = null;
+
+    private static bool $finishing = false;
+
+    private static ?Channel $done = null;
+
     public static function add(Unpurged $unpurged): void
     {
         if (! \extension_loaded('swoole') || Coroutine::getCid() < 0) {
@@ -41,7 +49,7 @@ final class Repeater
             self::$documents[\strtolower($unpurged->document)] = $unpurged;
         }
 
-        if (self::$running) {
+        if (self::$running || self::$finishing) {
             return;
         }
 
@@ -75,14 +83,23 @@ final class Repeater
      */
     public static function finish(): void
     {
-        self::repeat();
+        if (self::$owner === null) {
+            if (self::count() > 0) {
+                self::pass(true);
+            }
 
-        $left = self::count();
-        self::$documents = [];
-        self::$collections = [];
+            return;
+        }
 
-        if ($left > 0) {
-            Console::warning("Warning: Ended with {$left} cache purges that never succeeded");
+        self::$finishing = true;
+        if (self::$owner === Coroutine::getCid()) {
+            return;
+        }
+
+        // A caller can disconnect the cache as soon as we return. Cancellation also wakes pop().
+        $done = self::$done ??= new Channel(1);
+        while (self::$done === $done) {
+            $done->pop();
         }
     }
 
@@ -90,24 +107,52 @@ final class Repeater
     {
         try {
             while (self::count() > 0) {
-                // A worker that has finished cancels what still runs in it, once, and ends only when all of it has ended.
                 if (! Coroutine::sleep(self::INTERVAL)) {
-                    self::finish();
-
-                    return;
+                    break;
                 }
-                self::repeat();
+                if (self::$owner === null) {
+                    self::pass(false);
+                }
             }
         } finally {
             self::$running = false;
         }
+
+        // Interrupted sleep leaves no retry coroutine to take care of later arrivals.
+        if (self::count() > 0) {
+            self::finish();
+        }
     }
 
-    /**
-     * Documents and collections each stop at their first failure: a cache that is away gets two attempts a second at most,
-     * however much waits.
-     */
-    private static function repeat(): void
+    private static function pass(bool $finish): void
+    {
+        /** @var int $owner */
+        $owner = Coroutine::getCid();
+        self::$owner = $owner;
+        self::$finishing = $finish;
+        try {
+            if (! $finish) {
+                self::repeat(false);
+            }
+
+            // A finish request may have arrived during an ordinary retry. Each final pass
+            // lets go of its failures and leaves only newer writes for the next pass.
+            while (self::$finishing && self::count() > 0) {
+                $left = self::repeat(true);
+                if ($left > 0) {
+                    Console::warning("Warning: Ended with {$left} cache purges that never succeeded");
+                }
+            }
+        } finally {
+            $done = self::$done;
+            self::$done = null;
+            self::$owner = null;
+            self::$finishing = false;
+            $done?->close();
+        }
+    }
+
+    private static function promote(): void
     {
         $patience = \time() - self::PATIENCE;
         foreach (self::$documents as $key => $unpurged) {
@@ -116,18 +161,34 @@ final class Repeater
                 self::$collections[\strtolower($unpurged->collection)] = $unpurged;
             }
         }
+    }
 
-        self::drain(self::$documents, static fn (Unpurged $unpurged) => $unpurged->purge());
-        self::drain(self::$collections, static fn (Unpurged $unpurged) => $unpurged->retire());
+    /**
+     * Documents and collections each stop at their first failure: a cache that is away gets two attempts a second at most,
+     * however much waits.
+     */
+    private static function repeat(bool $finish): int
+    {
+        self::promote();
+        $documents = self::$documents;
+        $collections = self::$collections;
+        self::drain(self::$documents, $documents, static fn (Unpurged $unpurged) => $unpurged->purge());
+        self::drain(self::$collections, $collections, static fn (Unpurged $unpurged) => $unpurged->retire());
+
+        return $finish ? self::discard(self::$documents, $documents) + self::discard(self::$collections, $collections) : 0;
     }
 
     /**
      * @param  array<string, Unpurged>  $waiting
+     * @param  array<string, Unpurged>  $snapshot
      * @param  Closure(Unpurged): void  $attempt
      */
-    private static function drain(array &$waiting, Closure $attempt): void
+    private static function drain(array &$waiting, array $snapshot, Closure $attempt): void
     {
-        foreach ($waiting as $key => $unpurged) {
+        foreach ($snapshot as $key => $unpurged) {
+            if (($waiting[$key] ?? null) !== $unpurged) {
+                continue;
+            }
             try {
                 $attempt($unpurged);
             } catch (Throwable) {
@@ -141,6 +202,22 @@ final class Repeater
 
             self::release($waiting, $key, $unpurged);
         }
+    }
+
+    /**
+     * @param  array<string, Unpurged>  $waiting
+     * @param  array<string, Unpurged>  $snapshot
+     */
+    private static function discard(array &$waiting, array $snapshot): int
+    {
+        $left = 0;
+        foreach ($snapshot as $key => $unpurged) {
+            if (self::release($waiting, $key, $unpurged)) {
+                $left++;
+            }
+        }
+
+        return $left;
     }
 
     /**

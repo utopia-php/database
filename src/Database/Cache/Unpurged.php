@@ -9,6 +9,8 @@ use Utopia\Cache\Cache;
  */
 final readonly class Unpurged
 {
+    private string $token;
+
     /**
      * @param  string  $document  Cache key of the document
      * @param  string  $collection  Cache key of its collection, whose epoch the cached document is checked against
@@ -23,6 +25,7 @@ final readonly class Unpurged
         private int $timeout,
         public int $failedAt,
     ) {
+        $this->token = \time().'.'.\bin2hex(\random_bytes(16));
     }
 
     public function purge(): void
@@ -31,16 +34,16 @@ final readonly class Unpurged
     }
 
     /**
-     * Give the collection a new epoch, which no document cached before it survives.
+     * Give the collection a new epoch, which no document cached before it survives. Tried again after it stopped halfway,
+     * it goes on as the same writer instead of leaving one more behind each time.
      */
     public function retire(): void
     {
         $mutation = new Mutation($this->cache);
-        $token = \time().'.'.\bin2hex(\random_bytes(16));
 
-        $mutation->begin($this->collection, $token, $this->timeout);
+        $mutation->begin($this->collection, $this->token, $this->timeout);
         $this->cache->purge($this->definition);
-        $mutation->finish($this->collection, $token, $this->timeout);
+        $mutation->finish($this->collection, $this->token, $this->timeout);
         $this->cache->purge($this->definition);
     }
 }

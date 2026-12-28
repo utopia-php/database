@@ -50,6 +50,14 @@ class Document extends ArrayObject
     private array $undecoded = [];
 
     /**
+     * How each value the cache holds as stored was read, by attribute, or null for one that cannot be cached. Null as
+     * a whole when the document was not decoded from a collection with such attributes.
+     *
+     * @var array<string, array{stored: mixed, decoded: mixed, filters: list<string>, array: bool}|null>|null
+     */
+    private ?array $cacheForms = null;
+
+    /**
      * @return array<string, true>
      */
     private static function getInternalKeySet(): array
@@ -401,6 +409,28 @@ class Document extends ArrayObject
     final public function getUndecoded(): array
     {
         return $this->undecoded;
+    }
+
+    /**
+     * @internal
+     *
+     * @param  array<string, array{stored: mixed, decoded: mixed, filters: list<string>, array: bool}|null>|null  $forms
+     */
+    final public function setCacheForms(?array $forms): static
+    {
+        $this->cacheForms = $forms;
+
+        return $this;
+    }
+
+    /**
+     * @internal
+     *
+     * @return array<string, array{stored: mixed, decoded: mixed, filters: list<string>, array: bool}|null>|null
+     */
+    final public function getCacheForms(): ?array
+    {
+        return $this->cacheForms;
     }
 
     /**

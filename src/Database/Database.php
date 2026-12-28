@@ -1828,6 +1828,17 @@ class Database
         ];
     }
 
+    /**
+     * Set how the document cache holds what the filter of this name decodes, whichever filter is registered under it.
+     *
+     * A collection with an attribute using such a filter is cached under fields of its own, so set it before the
+     * first read, and alike in every process sharing the cache.
+     */
+    public static function setFilterCaching(string $name, Filter\Caching $caching): void
+    {
+        self::$filterCaching[$name] = $caching;
+    }
+
     private static function computeCallableSignature(callable $callable): string
     {
         if (\is_string($callable)) {
@@ -2089,6 +2100,7 @@ class Database
         $filtering = null;
         $disabledFilters = null;
         $undecoded = [];
+        $cacheForms = null;
 
         $hasRelationshipSelections = false;
         if ($selectionsMap !== null && $relationshipKeys !== []) {
@@ -2137,25 +2149,18 @@ class Database
                 || $selectAll
                 || ($selectionsMap !== null && isset($selectionsMap[$key]));
 
-            $filterCount = \count($filters);
+            $stored = $value;
+            $active = [];
 
-            if ($filterCount > 0 && ($selected || $hasRelationshipSelections)) {
+            if ($filters !== [] && ($selected || $hasRelationshipSelections)) {
                 $filtering ??= $this->filtering()->get();
                 $disabledFilters ??= $this->filterExclusions()->get() ?? [];
 
                 if ($filtering) {
-                    $stored = $value;
-                    $failed = false;
-                    foreach ($value as $index => $node) {
-                        for ($i = $filterCount - 1; $i >= 0; $i--) {
-                            if (! isset($disabledFilters[$filters[$i]])) {
-                                $encoded = $node;
-                                $node = $this->decodeAttribute($filters[$i], $node, $document, $key, $collection->getId());
-                                $failed = $failed || ($node === false && $encoded !== false && $encoded !== null);
-                            }
-                        }
-                        $value[$index] = $node;
-                    }
+                    $active = $disabledFilters === []
+                        ? $filters
+                        : \array_values(\array_filter($filters, static fn (string $filter): bool => ! isset($disabledFilters[$filter])));
+                    [$value, $failed] = $this->decodeNodes($active, $value, $document, $key, $collection->getId());
                     if ($failed) {
                         $undecoded[$key] = $array ? $stored : $stored[0];
                     }
@@ -2164,6 +2169,14 @@ class Database
 
             $resolved = $array ? $value : $value[0];
             $filteredValue[$key] = $resolved;
+
+            if (self::$filterCaching !== [] && self::cachesStored($filters)) {
+                $cacheForms ??= [];
+                $form = self::cacheForm($active, $array ? $stored : $stored[0], $resolved, $array);
+                if ($form !== false) {
+                    $cacheForms[$key] = $form;
+                }
+            }
 
             if ($selected) {
                 $document->setAttribute($key, $resolved);
@@ -2184,7 +2197,7 @@ class Database
             }
         }
 
-        return $document->setUndecoded($undecoded);
+        return $document->setUndecoded($undecoded)->setCacheForms($cacheForms);
     }
 
     /**
@@ -3312,6 +3325,30 @@ class Database
         }
 
         throw new NotFoundException("Filter \"{$filter}\" not found for attribute \"{$attribute}\"");
+    }
+
+    /**
+     * The nodes of an attribute's value decoded by the filters, and whether a filter could not decode one of them.
+     *
+     * @param  array<string>  $filters
+     * @param  array<int|string, mixed>  $nodes
+     * @return array{array<int|string, mixed>, bool}
+     */
+    protected function decodeNodes(array $filters, array $nodes, Document $document, string $attribute, string $collection): array
+    {
+        $filters = \array_reverse($filters);
+        $failed = false;
+
+        foreach ($nodes as $index => $node) {
+            foreach ($filters as $filter) {
+                $encoded = $node;
+                $node = $this->decodeAttribute($filter, $node, $document, $attribute, $collection);
+                $failed = $failed || ($node === false && $encoded !== false && $encoded !== null);
+            }
+            $nodes[$index] = $node;
+        }
+
+        return [$nodes, $failed];
     }
 
     /**

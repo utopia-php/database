@@ -42,6 +42,7 @@ use Utopia\Database\Exception\Schema as SchemaException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Type as TypeException;
+use Utopia\Database\Filter\Caching;
 use Utopia\Database\Hook\Lifecycle;
 use Utopia\Database\Hook\Preparation;
 use Utopia\Database\Hook\Queries;
@@ -107,11 +108,18 @@ trait Documents
 
     private const string DOCUMENT_CACHE_VALUE = 'document';
 
+    private const string DOCUMENT_CACHE_STORED = 'stored';
+
+    private const string DOCUMENT_CACHE_STORED_PREFIX = 'encrypted:';
+
     private const string DOCUMENT_CACHE_COLLECTION_EPOCH = 'collectionEpoch';
 
     private const string DOCUMENT_CACHE_BLOCKED_AT = 'blockedAt';
 
     private const string DOCUMENT_CACHE_CHECKED_AT = 'checkedAt';
+
+    /** @var array<string, Caching> How the document cache holds what each filter decodes, by filter name. */
+    protected static array $filterCaching = [];
 
     private int $cacheWriterTimeout = Scope::WRITER_TIMEOUT;
 
@@ -791,7 +799,7 @@ trait Documents
         $definition = $collection->getId() === self::METADATA;
         // The cache lower-cases keys; the hash key keeps the id's case, so casings an adapter tells apart keep separate fields.
         // A global collection's definition has one key for every tenant, and each tenant has its own collection epoch.
-        $field = \md5($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey);
+        $field = $this->getCacheFieldPrefix($collection).\md5($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey);
 
         // Collection definitions are cacheable because every schema mutation
         // persists the definition through updateMetadata(), which writes the
@@ -811,6 +819,7 @@ trait Documents
         $fillEpoch = $inTransaction ? null : $epoch;
         $fillDefinition = $cacheable && $definition && ! $inTransaction;
         $cached = null;
+        $cachedForms = [];
         $collectionEpoch = null;
         $cacheFailed = false;
         try {
@@ -821,7 +830,7 @@ trait Documents
                     $collectionEpoch = $entry[self::DOCUMENT_CACHE_COLLECTION_EPOCH] ?? null;
                 }
             } elseif ($epoch !== null) {
-                $cached = $this->loadCachedDocument($documentKey, $field, $epoch);
+                [$cached, $cachedForms] = $this->loadCachedDocument($documentKey, $field, $epoch) ?? [null, []];
             }
         } catch (Exception $e) {
             $cacheFailed = true;
@@ -848,6 +857,8 @@ trait Documents
                     return $this->newDocument($collection->getId(), []);
                 }
             }
+
+            $this->decodeCacheForms($document, $cachedForms);
 
             $document = $this->decorateDocument(Event::DocumentRead, $collection, $document);
 
@@ -926,7 +937,7 @@ trait Documents
 
             try {
                 if ($fillEpoch !== null && empty($relationships) && $missing) {
-                    $this->saveCachedDocument($documentKey, $field, $fillEpoch, [self::CACHE_EMPTY_MARKER => true], $version);
+                    $this->saveCachedDocument($documentKey, $field, $fillEpoch, [self::CACHE_EMPTY_MARKER => true], [], $version);
                 } elseif ($fillDefinition) {
                     $this->saveCachedDefinition($documentKey, $field, [self::CACHE_EMPTY_MARKER => true], [], $version);
                 }
@@ -986,7 +997,10 @@ trait Documents
 
         try {
             if ($fillEpoch !== null && empty($relationships)) {
-                $this->saveCachedDocument($documentKey, $field, $fillEpoch, $document->getArrayCopy(), $version);
+                $form = $this->toCacheForm($collection, $document);
+                if ($form !== null) {
+                    $this->saveCachedDocument($documentKey, $field, $fillEpoch, $form['document'], $form['stored'], $version);
+                }
             } elseif ($fillDefinition) {
                 $this->saveCachedDefinition(
                     $documentKey,
@@ -1047,10 +1061,10 @@ trait Documents
     }
 
     /**
-     * What a read under $epoch may serve from a document's cache slot: its copy, the absence
-     * marker, or null when the slot holds nothing for this read.
+     * What a read under $epoch may serve from a document's cache slot: its copy or the absence marker, with
+     * the values the copy holds as stored, or null when the slot holds nothing for this read.
      *
-     * @return array<mixed>|null
+     * @return array{array<mixed>, array<mixed>}|null
      */
     private function loadCachedDocument(string $documentKey, string $field, string $epoch): ?array
     {
@@ -1068,19 +1082,220 @@ trait Documents
             return null;
         }
 
-        return $document;
+        $stored = $entry[self::DOCUMENT_CACHE_STORED] ?? [];
+
+        return \is_array($stored) ? [$document, $stored] : null;
     }
 
     /**
      * @param  array<mixed>  $document
+     * @param  array<mixed>  $stored
      */
-    private function saveCachedDocument(string $documentKey, string $field, string $epoch, array $document, string $version): void
+    private function saveCachedDocument(string $documentKey, string $field, string $epoch, array $document, array $stored, string $version): void
     {
-        $this->cache->saveWithLease($documentKey, [
+        $entry = [
             self::DOCUMENT_CACHE_EPOCH => $epoch,
             self::DOCUMENT_CACHE_FIELD => $field,
             self::DOCUMENT_CACHE_VALUE => $document,
-        ], $field, $version);
+        ];
+        if ($stored !== []) {
+            $entry[self::DOCUMENT_CACHE_STORED] = $stored;
+        }
+
+        $this->cache->saveWithLease($documentKey, $entry, $field, $version);
+    }
+
+    /**
+     * What the cache fields of a collection's documents start with: they are told apart when the collection has
+     * values the cache holds as stored, so a process that does not decode them never reads them.
+     */
+    public function getCacheFieldPrefix(Document $collection): string
+    {
+        if (self::$filterCaching === []) {
+            return '';
+        }
+
+        foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+            if (self::cachesStored($attribute->filters)) {
+                return self::DOCUMENT_CACHE_STORED_PREFIX;
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * A document read from a collection as a cache may hold it: its array copy with the values of
+     * {@see Filter\Caching::Stored} filters as stored, in the documents it embeds too, and where they are. Null when
+     * it cannot be cached, as such a value is no longer the one decoded or the collection does not tell its fields apart.
+     *
+     * @return array{document: array<string, mixed>, stored: list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>}|null
+     */
+    public function toCacheForm(Document $collection, Document $document): ?array
+    {
+        $copy = $document->getArrayCopy();
+        $stored = [];
+
+        if (! self::replaceDecoded($document, $copy, [], $stored)) {
+            return null;
+        }
+        if ($stored !== [] && $this->getCacheFieldPrefix($collection) === '') {
+            return null;
+        }
+
+        /** @var array<string, mixed> $copy */
+        return ['document' => $copy, 'stored' => $stored];
+    }
+
+    /**
+     * The document of {@see toCacheForm()}, its values decoded.
+     *
+     * @param  array<string, mixed>  $document
+     * @param  array<mixed>  $stored
+     *
+     * @throws DatabaseException
+     */
+    public function fromCacheForm(string $collection, array $document, array $stored): Document
+    {
+        $document = $this->newDocument($collection, $document);
+        $this->decodeCacheForms($document, $stored);
+
+        return $document;
+    }
+
+    /**
+     * @param  array<string>  $filters
+     */
+    private static function cachesStored(array $filters): bool
+    {
+        foreach ($filters as $filter) {
+            if (isset(self::$filterCaching[$filter])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * How the cache holds an attribute's value read through these filters: as stored, with what decodes it; as
+     * decoded (false); or not at all (null), when a filter returned something else than the documents it declares.
+     *
+     * @param  array<string>  $filters
+     * @return array{stored: mixed, decoded: mixed, filters: list<string>, array: bool}|false|null
+     */
+    private static function cacheForm(array $filters, mixed $stored, mixed $decoded, bool $array): array|false|null
+    {
+        $form = false;
+
+        foreach ($filters as $filter) {
+            $caching = self::$filterCaching[$filter] ?? null;
+            if ($caching === Caching::Stored && $stored !== null && $stored !== []) {
+                return ['stored' => $stored, 'decoded' => $decoded, 'filters' => \array_values($filters), 'array' => $array];
+            }
+            if ($caching !== Caching::Embedded || $decoded === null) {
+                continue;
+            }
+            foreach (\is_array($decoded) ? $decoded : [$decoded] as $node) {
+                if (! $node instanceof Document || $node->getCacheForms() === null) {
+                    $form = null;
+                }
+            }
+        }
+
+        return $form;
+    }
+
+    /**
+     * Put the stored values of a document and the ones it embeds in its copy, and list where they are.
+     *
+     * @param  array<int|string, mixed>  $copy
+     * @param  list<int|string>  $path
+     * @param  list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>  $stored
+     */
+    private static function replaceDecoded(Document $document, array &$copy, array $path, array &$stored): bool
+    {
+        $attributes = [];
+
+        foreach ($document->getCacheForms() ?? [] as $key => $form) {
+            if (! $document->offsetExists($key)) {
+                continue;
+            }
+            if ($form === null || $document->offsetGet($key) !== $form['decoded']) {
+                return false;
+            }
+            $copy[$key] = $form['stored'];
+            $attributes[$key] = ['filters' => $form['filters'], 'array' => $form['array']];
+        }
+
+        if ($attributes !== []) {
+            $stored[] = ['path' => $path, 'attributes' => $attributes];
+        }
+
+        foreach ($document as $key => $value) {
+            if (isset($attributes[$key]) || ! isset($copy[$key]) || ! \is_array($copy[$key])) {
+                continue;
+            }
+            if ($value instanceof Document) {
+                if (! self::replaceDecoded($value, $copy[$key], [...$path, $key], $stored)) {
+                    return false;
+                }
+
+                continue;
+            }
+            if (! \is_array($value)) {
+                continue;
+            }
+            foreach ($value as $index => $node) {
+                if (! $node instanceof Document || ! isset($copy[$key][$index]) || ! \is_array($copy[$key][$index])) {
+                    continue;
+                }
+                if (! self::replaceDecoded($node, $copy[$key][$index], [...$path, $key, $index], $stored)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Decode the values a cached copy holds as stored, in place.
+     *
+     * @param  array<mixed>  $stored  Where they are, as {@see toCacheForm()} lists them
+     *
+     * @throws DatabaseException
+     */
+    private function decodeCacheForms(Document $document, array $stored): void
+    {
+        /** @var array<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}> $stored */
+        foreach ($stored as ['path' => $path, 'attributes' => $attributes]) {
+            $node = $document;
+            foreach ($path as $segment) {
+                $node = match (true) {
+                    $node instanceof Document => $node->getAttribute((string) $segment),
+                    \is_array($node) => $node[$segment] ?? null,
+                    default => null,
+                };
+            }
+            if (! $node instanceof Document) {
+                throw new DatabaseException('Cached document of collection "'.$document->getCollection().'" has no document at "'.\implode('.', $path).'"');
+            }
+
+            $undecoded = [];
+            $forms = [];
+            foreach ($attributes as $key => ['filters' => $filters, 'array' => $array]) {
+                $value = $node->getAttribute($key);
+                [$nodes, $failed] = $this->decodeNodes($filters, $array && \is_array($value) ? $value : [$value], $node, $key, $node->getCollection());
+                $decoded = $array ? $nodes : $nodes[0];
+                if ($failed) {
+                    $undecoded[$key] = $value;
+                }
+                $forms[$key] = ['stored' => $value, 'decoded' => $decoded, 'filters' => $filters, 'array' => $array];
+                $node->setAttribute($key, $decoded);
+            }
+            $node->setUndecoded($undecoded)->setCacheForms($forms);
+        }
     }
 
     /**
@@ -5187,7 +5402,9 @@ trait Documents
             }
 
             if ($hasCustomType) {
-                $node = $this->newDocument($collectionId, $node->getArrayCopy())->setUndecoded($node->getUndecoded());
+                $node = $this->newDocument($collectionId, $node->getArrayCopy())
+                    ->setUndecoded($node->getUndecoded())
+                    ->setCacheForms($node->getCacheForms());
             }
 
             if (! $node->isEmpty()) {

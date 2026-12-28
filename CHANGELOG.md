@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Many writers of one collection at once no longer make a write fail with `Cache mutation record kept changing`: after
-  four lost swaps of the record, a writer waits a short random time before it tries again.
+- Many writers of one collection at once are less likely to make a write fail with `Cache mutation record kept changing`:
+  after four lost swaps of the record, a writer waits a short random time before it tries again.
 
 ### Added
 

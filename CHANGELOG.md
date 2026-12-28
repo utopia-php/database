@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Callbacks registered with `Database::addFilter()` receive the attribute key and the collection id, on encode and
+  decode: `fn ($value, $document, $database, $attribute, $collection)`. Callbacks that declare fewer parameters keep
+  working. A subclass that overrides `encodeAttribute()` or `decodeAttribute()` must add the new parameters.
+
+### Changed
+
+- An attribute with the `encrypt` filter cannot be grouped by, selected in a distinct read, or aggregated other than
+  with `count`: these read the stored ciphertext as if it were the value. The read throws `Exception\Query`.
+
 ## 10.6.6
 
 ### Fixed

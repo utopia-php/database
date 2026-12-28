@@ -35,7 +35,7 @@ A list of the utopia/php concepts and their relevant equivalent using the differ
 
 Attribute filters encode an attribute's value before it is saved and decode it after it is read. List a filter's name in an attribute's `filters`.
 
-- `Database::addFilter($name, $encode, $decode)` registers a filter for every `Database` instance in the process. Its callbacks receive the value, the document and the database.
+- `Database::addFilter($name, $encode, $decode)` registers a filter for every `Database` instance in the process. Its callbacks receive the value, the document, the database, the key of the attribute and the id of the collection the value is stored in. A callback that declares fewer parameters still works. Take the collection from the argument, not from `$document->getCollection()`, which a bulk update and the groups of an aggregation do not set.
 - A `Utopia\Database\Filter\Codec` (`name()`, `encode()`, `decode()`) belongs to the instances you give it to: pass a list of codecs to the `Database` constructor, or put them on a `Filter\Registry` given to several instances with `setFilters()`. `Filter\Callback` builds a codec from two closures. Codecs override global filters of the same name.
 
 ```php

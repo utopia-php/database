@@ -68,6 +68,7 @@ final readonly class Aggregation
      * @param  array<string, Attribute>  $attributes  The attribute of each group but the tenant, which a read returns as the adapter reads it, keyed by the name a read returns it under
      * @param  array<string, string>  $sources  The join alias each group is read from, '' for the collection read, keyed by the name a read returns it under
      * @param  array<string, true>  $internal  The keys of the attributes every document carries
+     * @param  array<string, string>  $collections  The id of the collection each join alias reads, '' for the collection read
      */
     private function __construct(
         private Database $database,
@@ -77,6 +78,7 @@ final readonly class Aggregation
         private array $attributes,
         private array $sources,
         private array $internal,
+        private array $collections,
     ) {
     }
 
@@ -92,11 +94,13 @@ final readonly class Aggregation
 
         $schema = [];
         $origins = [];
+        $collections = ['' => $collection->getId()];
         foreach ([...$internal, ...self::attributes($collection)] as $attribute) {
             $schema[$attribute->key] = $attribute;
             $origins[$attribute->key] = '';
         }
         foreach ($joined as $alias => $definition) {
+            $collections[$alias] = $definition->getId();
             foreach ([...$internal, ...self::attributes($definition)] as $attribute) {
                 $schema[$alias.'.'.$attribute->key] = $attribute;
                 $origins[$alias.'.'.$attribute->key] = $alias;
@@ -144,7 +148,7 @@ final readonly class Aggregation
             $keys[$attribute->key] = true;
         }
 
-        return new self($database, $aggregates, $operands, $groups, $attributes, $sources, $keys);
+        return new self($database, $aggregates, $operands, $groups, $attributes, $sources, $keys, $collections);
     }
 
     /**
@@ -236,7 +240,7 @@ final readonly class Aggregation
         }
 
         $decoded = $this->database->decode(
-            new Document([Document::ID => $alias, 'attributes' => $definitions]),
+            new Document([Document::ID => $this->collections[$alias] ?? $alias, 'attributes' => $definitions]),
             $stored,
             \array_values($keys),
         );

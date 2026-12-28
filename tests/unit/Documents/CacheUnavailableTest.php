@@ -5,6 +5,7 @@ namespace Tests\Unit\Documents;
 use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Swoole\Coroutine;
 use Tests\Unit\Cache\UnavailableCache;
 use Tests\Unit\Support\UncachedTwin;
 use Throwable;
@@ -12,12 +13,15 @@ use Utopia\Cache\Cache;
 use Utopia\Cache\Exception\Unavailable;
 use Utopia\Database\Adapter\Memory as DatabaseMemory;
 use Utopia\Database\Attribute;
+use Utopia\Database\Cache\Repeater;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
+
+use function Swoole\Coroutine\run;
 
 final class CacheUnavailableTest extends TestCase
 {
@@ -144,6 +148,58 @@ final class CacheUnavailableTest extends TestCase
         $this->assertNull($failure, 'A stored write must not be reported as failed because its cache invalidation failed');
         $this->assertSame('updated', $this->stored($database));
         $this->assertSame('updated', $this->cached($database), 'A committed write whose purge failed must not leave the old document cached');
+
+        if (! \extension_loaded('swoole')) {
+            return;
+        }
+
+        $names = [];
+        $copies = [];
+        run(function () use (&$names, &$copies): void {
+            $cache = new UnavailableCache();
+            $adapter = new CommitHookMemory();
+            $database = $this->createDatabase($cache, $adapter);
+            $key = \strtolower($database->getCacheBaseKeys('webhooks', 'hook')[1]);
+            [$hash] = $cache->list($key);
+            $original = $cache->load($key, PHP_INT_MAX, $hash);
+            $adapter->afterCommit = static function () use ($cache, $key, $hash, $original): void {
+                if (\is_array($original)) {
+                    $cache->save($key, $original, $hash);
+                }
+                $cache->failWrites();
+            };
+
+            $database->updateDocument('webhooks', 'hook', new Document(['name' => 'updated']));
+            Coroutine::sleep(1.5);
+            $names['away'] = $this->cached($database);
+            $copies['away'] = $cache->load($key, PHP_INT_MAX, $hash) === $original;
+            $cache->recover();
+            Coroutine::sleep(1.2);
+            $copies['recovered'] = $cache->load($key, PHP_INT_MAX, $hash) === $original;
+            $names['recovered'] = $this->cached($database);
+
+            $cache->failWrites();
+            $this->assertNotNull($this->attempt(fn () => $database->purgeCachedDocument('webhooks', 'HOOK')));
+            $this->assertSame(1, Repeater::count(), 'A purge outside a transaction that failed is repeated too');
+            $this->assertTrue(Repeater::holds($key, $database->getCacheBaseKeys('webhooks')[0]), 'The cache keeps one copy for every casing of an id');
+            $cache->recover();
+            Coroutine::sleep(1.2);
+            $this->assertSame(0, Repeater::count());
+
+            $cache->failWrites();
+            $this->assertNotNull($this->attempt(fn () => $database->purgeCachedDocument('webhooks', 'hook')));
+            $coroutines = Coroutine::list();
+            $this->assertIsIterable($coroutines);
+            foreach ($coroutines as $id) {
+                if (\is_int($id) && $id !== Coroutine::getCid()) {
+                    Coroutine::cancel($id);
+                }
+            }
+            $this->assertSame(0, Repeater::count(), 'A finished worker must not be kept alive by a purge that waits');
+        });
+        $this->assertSame(['away' => 'updated', 'recovered' => 'updated'], $names, 'The process that could not purge a document must not serve its cached copy');
+        $this->assertSame(['away' => true, 'recovered' => false], $copies, 'A document a reader cached before the commit is purged once the cache answers');
+        $this->assertSame(0, Repeater::count());
     }
 
     /**

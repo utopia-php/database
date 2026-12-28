@@ -1,5 +1,13 @@
 # Changelog
 
+## 10.6.6
+
+### Fixed
+
+- A purge of a document that fails after its write was stored is made again, once a second, until the cache answers, and
+  the process reads the document past the cache until then. A process that is about to end calls `Repeater::finish()`,
+  which tries once more and does not keep the process alive.
+
 ## 10.6.5
 
 ### Fixed

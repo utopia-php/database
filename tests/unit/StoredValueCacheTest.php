@@ -144,6 +144,46 @@ class StoredValueCacheTest extends TestCase
         $this->assertStringContainsString('visible', $entry);
     }
 
+    public function testASingleEmbeddedDocumentIsCachedAsStored(): void
+    {
+        Database::addFilter(
+            'children',
+            static fn (mixed $value): null => null,
+            static fn (mixed $value, Document $document, Database $database): Document => $database->getAuthorization()->skip(
+                fn (): Document => $database->findOne('children', [Query::equal('parent', [$document->getId()])])
+            ),
+        );
+
+        foreach (['fill', 'hit'] as $read) {
+            $child = $this->database->getDocument('parents', 'p1')->getAttribute('children');
+            $this->assertInstanceOf(Document::class, $child, $read);
+            $this->assertSame('child-one', $child->getAttribute('token'), $read);
+        }
+
+        $entry = $this->store->entry(':parents:p1', 'encrypted:');
+        $this->assertStringNotContainsString('child-one', $entry);
+        $this->assertStringContainsString(\base64_encode('child-one'), $entry);
+    }
+
+    /**
+     * Other implementations read and write the same entries.
+     */
+    public function testWhereStoredValuesAreListed(): void
+    {
+        $this->database->getDocument('parents', 'p1');
+
+        $entry = \json_decode($this->store->entry(':parents:p1', 'encrypted:'), true);
+        $entry = \is_array($entry) ? $entry['data'] ?? null : null;
+        $this->assertIsArray($entry);
+        $this->assertSame(['epoch', 'field', 'document', 'stored'], \array_keys($entry));
+        $this->assertSame(
+            '[{"path":[],"attributes":{"secret":{"filters":["wrap"],"array":false},"settings":{"filters":["json","wrap"],"array":false},"codes":{"filters":["wrap"],"array":true}}},'
+            .'{"path":["children",0],"attributes":{"token":{"filters":["wrap"],"array":false}}},'
+            .'{"path":["children",1],"attributes":{"token":{"filters":["wrap"],"array":false}}}]',
+            \json_encode($entry['stored']),
+        );
+    }
+
     public function testACachedReadAnswersAsTheReadThatFilledIt(): void
     {
         $expected = ['visible', 'own-value', ['host' => 'json-value'], ['code-one', 'code-two'], ['child-one', 'child-two']];

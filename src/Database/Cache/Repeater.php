@@ -46,7 +46,10 @@ final class Repeater
         }
 
         self::$running = true;
-        Coroutine::create(self::run(...));
+        if (Coroutine::create(self::run(...)) === false) {
+            // As many run as may: the next failed purge tries again.
+            self::$running = false;
+        }
     }
 
     /**

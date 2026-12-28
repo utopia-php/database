@@ -31,6 +31,7 @@ use Tests\E2E\Adapter\Scopes\RelationshipTests;
 use Tests\E2E\Adapter\Scopes\SchemalessTests;
 use Tests\E2E\Adapter\Scopes\SchemaReconciliationTests;
 use Tests\E2E\Adapter\Scopes\SpatialTests;
+use Tests\E2E\Adapter\Scopes\UpsertCollisionTests;
 use Tests\E2E\Adapter\Scopes\VectorTests;
 use Utopia\Database\Adapter;
 use Utopia\Database\Adapter\MariaDB;
@@ -78,6 +79,7 @@ abstract class Base extends TestCase
     use SchemaReconciliationTests;
     use SchemalessTests;
     use SpatialTests;
+    use UpsertCollisionTests;
     use VectorTests;
 
     /**
@@ -101,6 +103,15 @@ abstract class Base extends TestCase
     abstract protected function deleteColumn(string $collection, string $column): bool;
 
     abstract protected function deleteIndex(string $collection, string $index): bool;
+
+    /**
+     * Another connection, in a session of its own, to the database getDatabase() uses, for tests of concurrent
+     * transactions; null when the adapter's test offers none.
+     */
+    protected function secondConnection(): ?Database
+    {
+        return null;
+    }
 
     #[\Override]
     protected function setUp(): void

@@ -4,6 +4,7 @@ namespace Tests\E2E\Adapter\Scopes;
 
 use Exception;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\E2E\Adapter\Support\User;
 use Throwable;
 use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Adapter\Memory;
@@ -1575,6 +1576,242 @@ trait AttributeTests
         } catch (Throwable) {
             $this->fail('Should not have thrown error');
         }
+    }
+
+    /**
+     * A row can hold a value whose key is gone next to one that still decodes. Every write of the row keeps the first
+     * as stored, unless the caller sends another value for it.
+     */
+    public function testWritesKeepValuesThatDoNotDecode(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'undecoded';
+
+        $current = 'old';
+        $database->addFilter(
+            'sealed',
+            static function (mixed $value) use (&$current): string {
+                return $current.':'.\base64_encode(\is_scalar($value) ? (string) $value : '');
+            },
+            static function (mixed $value) use (&$current): mixed {
+                if (! \is_string($value)) {
+                    return $value;
+                }
+                [$key, $data] = \explode(':', $value, 2);
+
+                return $key === $current ? \base64_decode($data) : false;
+            },
+        );
+
+        $database->createCollection(Collection::create(
+            id: $collection,
+            attributes: [
+                Attribute::string(key: 'name', size: 128, required: false),
+                Attribute::integer(key: 'count', required: false, default: 0),
+                Attribute::boolean(key: 'flag', required: false),
+                Attribute::string(key: 'secret', size: 1024, required: false, filters: ['sealed']),
+                Attribute::string(key: 'settings', size: 1024, required: false, filters: ['json', 'sealed']),
+                Attribute::string(key: 'codes', size: 1024, required: false, array: true, filters: ['sealed']),
+                Attribute::string(key: 'empty', size: 1024, required: false, filters: ['sealed']),
+                Attribute::string(key: 'readable', size: 1024, required: false, filters: ['sealed']),
+            ],
+            permissions: [Permission::read(Role::any()), Permission::create(Role::any()), Permission::update(Role::any())],
+        ));
+
+        $definition = $database->getCollection($collection);
+        $stored = static function (string $id = 'row') use ($database, $definition): array {
+            $row = $database->getAdapter()->getDocument($definition, $id);
+
+            return \array_map($row->getAttribute(...), ['secret', 'settings', 'codes', 'empty']);
+        };
+
+        $database->createDocument($collection, new Document([
+            '$id' => 'row',
+            'name' => 'created',
+            'flag' => false,
+            'secret' => 'a',
+            'settings' => ['host' => 'b/c'],
+            'codes' => ['d', '???'],
+        ]));
+        $before = $stored();
+        $this->assertIsString($before[0]);
+        $this->assertStringStartsWith('old:', $before[0]);
+        $this->assertNull($before[3]);
+
+        $current = 'new';
+        $database->updateDocument($collection, 'row', new Document(['readable' => 'f']));
+        $this->assertSame($before, $stored(), 'an update of a value that decodes');
+
+        $writes = [
+            'an update of one attribute' => static fn () => $database->updateDocument($collection, 'row', new Document(['name' => 'one'])),
+            'an update with the document as it was read' => static fn () => $database->updateDocument(
+                $collection,
+                'row',
+                $database->getDocument($collection, 'row')->setAttribute('name', 'whole'),
+            ),
+            'a bulk update' => static fn () => $database->updateDocuments($collection, new Document(['name' => 'bulk'])),
+            'an increase' => static fn () => $database->increaseDocumentAttribute($collection, 'row', 'count', 2),
+            'a decrease' => static fn () => $database->decreaseDocumentAttribute($collection, 'row', 'count', 1),
+        ];
+        if ($database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $writes['an upsert of one attribute'] = static fn () => $database->upsertDocument($collection, new Document(['$id' => 'row', 'name' => 'upsert']));
+            $writes['an upsert with the document as it was read'] = static fn () => $database->upsertDocument(
+                $collection,
+                $database->getDocument($collection, 'row')->setAttribute('name', 'whole upsert'),
+            );
+        }
+        if ($database->getAdapter()->hasFeature(Feature\Relationships::class)) {
+            $database->createCollection(Collection::create(
+                id: $collection.'Owners',
+                permissions: [Permission::read(Role::any()), Permission::create(Role::any()), Permission::update(Role::any())],
+            ));
+            $database->createRelationship($collection.'Owners', Relationship::oneToMany(relatedCollection: $collection, key: 'rows', twoWay: true, twoWayKey: 'owner'));
+            $writes['a write through a related document'] = static fn () => $database->createDocument(
+                $collection.'Owners',
+                new Document(['$id' => 'owner', 'rows' => ['row']]),
+            );
+            $writes['an update of a related document'] = static fn () => $database->updateDocument(
+                $collection.'Owners',
+                'owner',
+                new Document(['rows' => [new Document(['$id' => 'row', 'name' => 'related'])]]),
+            );
+        }
+        if ($database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $writes['an upsert of a mapped document'] = static function () use ($database, $collection): void {
+                $database->setDocumentType($collection, User::class);
+                $database->upsertDocument($collection, new Document(['$id' => 'row', 'name' => 'mapped']));
+                $database->clearDocumentType($collection);
+            };
+        }
+        foreach ($writes as $name => $write) {
+            $write();
+            $this->assertSame($before, $stored(), $name);
+
+            $read = $database->getDocument($collection, 'row');
+            $this->assertFalse($read->getAttribute('secret'), $name);
+            $this->assertFalse($read->getAttribute('flag'), $name);
+            $this->assertSame('f', $read->getAttribute('readable'), $name);
+        }
+        $this->assertSame(1, $database->getDocument($collection, 'row')->getAttribute('count'));
+
+        $database->updateDocument($collection, 'row', new Document(['secret' => 'g', 'settings' => []]));
+        $read = $database->getDocument($collection, 'row');
+        $this->assertSame('g', $read->getAttribute('secret'));
+        $this->assertSame([], $read->getAttribute('settings'));
+        $this->assertSame($before[2], $stored()[2]);
+
+        $database->updateDocument($collection, 'row', new Document(['codes' => ['h']]));
+        $this->assertSame(['h'], $database->getDocument($collection, 'row')->getAttribute('codes'));
+
+        $current = 'newer';
+        $database->updateDocuments($collection, new Document(['secret' => 'i']), [Query::equal('$id', ['row'])]);
+        $this->assertSame('i', $database->getDocument($collection, 'row')->getAttribute('secret'));
+
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            return;
+        }
+
+        foreach ([null, '', '0', 'j'] as $index => $value) {
+            $current = 'old';
+            $database->createDocument($collection, new Document(['$id' => 'replaced'.$index, 'secret' => 'a']));
+            $current = 'new';
+            $database->upsertDocument($collection, new Document(['$id' => 'replaced'.$index, 'secret' => $value]));
+            $this->assertSame($value, $database->getDocument($collection, 'replaced'.$index)->getAttribute('secret'));
+        }
+
+        $database->createDocument($collection, new Document(['$id' => 'first', 'secret' => 'k']));
+        $current = 'old';
+        $database->createDocument($collection, new Document(['$id' => 'second', 'secret' => 'l', 'codes' => ['m', 'n/o']]));
+        $before = $stored('second');
+        $current = 'new';
+        $database->upsertDocuments($collection, \array_map(
+            static fn (string $id): Document => new Document(['$id' => $id, 'name' => 'batch']),
+            ['first', 'second', 'third'],
+        ));
+        $this->assertSame($before, $stored('second'));
+        $this->assertSame('k', $database->getDocument($collection, 'first')->getAttribute('secret'));
+        foreach (['first', 'second', 'third'] as $id) {
+            $this->assertSame('batch', $database->getDocument($collection, $id)->getAttribute('name'));
+        }
+    }
+
+    /**
+     * An item with an ID is read as a document. A list that has one next to an item that does not decode is kept as
+     * stored too, unless the caller changes it.
+     */
+    public function testWritesKeepListsOfDocumentsThatDoNotDecode(): void
+    {
+        $database = $this->getDatabase();
+        $collection = 'undecodedLists';
+
+        $database->addFilter(
+            'sealedDocument',
+            static fn (mixed $value): string => match ($value) {
+                'first' => '{"$id":"first","title":"a\/b","$permissions":["read(\"any\")","read(\"any\")"]}',
+                'second' => 'lost',
+                default => \json_encode($value instanceof Document ? $value->getArrayCopy() : $value, JSON_THROW_ON_ERROR),
+            },
+            static fn (mixed $value): mixed => \is_string($value) && $value !== 'lost' ? \json_decode($value, true) : false,
+        );
+
+        $database->createCollection(Collection::create(
+            id: $collection,
+            attributes: [
+                Attribute::string(key: 'name', size: 128, required: false),
+                Attribute::string(key: 'items', size: 1024, required: false, array: true, filters: ['sealedDocument']),
+            ],
+            permissions: [Permission::read(Role::any()), Permission::create(Role::any()), Permission::update(Role::any())],
+        ));
+        $database->createDocument($collection, new Document([
+            '$id' => 'row',
+            'items' => ['first', 'second'],
+        ]));
+
+        $definition = $database->getCollection($collection);
+        $stored = static fn (): mixed => $database->getAdapter()->getDocument($definition, 'row')->getAttribute('items');
+        $before = $stored();
+
+        $writes = [
+            'an update of one attribute' => static fn () => $database->updateDocument($collection, 'row', new Document(['name' => 'one'])),
+            'an update with the document as it was read' => static fn () => $database->updateDocument(
+                $collection,
+                'row',
+                $database->getDocument($collection, 'row')->setAttribute('name', 'whole'),
+            ),
+            'a bulk update' => static fn () => $database->updateDocuments($collection, new Document(['name' => 'bulk'])),
+        ];
+        $upserts = $database->getAdapter()->hasFeature(Feature\Upserts::class);
+        if ($upserts) {
+            $writes['an upsert of one attribute'] = static fn () => $database->upsertDocument($collection, new Document(['$id' => 'row', 'name' => 'upsert']));
+            $writes['an upsert with the document as it was read'] = static fn () => $database->upsertDocument(
+                $collection,
+                $database->getDocument($collection, 'row')->setAttribute('name', 'whole upsert'),
+            );
+            $writes['an upsert of several documents'] = static fn () => $database->upsertDocuments($collection, [
+                new Document(['$id' => 'row', 'name' => 'batch']),
+                new Document(['$id' => 'other', 'name' => 'batch']),
+            ]);
+        }
+        foreach ($writes as $name => $write) {
+            $write();
+            $this->assertSame($before, $stored(), $name);
+        }
+
+        if ($upserts) {
+            $read = $database->getDocument($collection, 'row');
+            $this->assertSame(0, $database->upsertDocuments($collection, [new Document([
+                '$id' => 'row',
+                'items' => $read->getAttribute('items'),
+            ])]), 'an upsert of the list as it was read');
+            $this->assertSame($read->getUpdatedAt(), $database->getDocument($collection, 'row')->getUpdatedAt());
+        }
+
+        $database->updateDocument($collection, 'row', new Document(['items' => [['$id' => 'first', 'title' => 'changed'], false]]));
+        $items = $database->getDocument($collection, 'row')->getAttribute('items');
+        $this->assertIsArray($items);
+        $this->assertIsArray($items[0]);
+        $this->assertSame('changed', $items[0]['title']);
+        $this->assertNotSame($before, $stored());
     }
 
     /**

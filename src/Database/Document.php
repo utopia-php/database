@@ -43,6 +43,13 @@ class Document extends ArrayObject
     private ?array $parsedPermissions = null;
 
     /**
+     * What is stored of each attribute a filter could not decode.
+     *
+     * @var array<string, mixed>
+     */
+    private array $undecoded = [];
+
+    /**
      * @return array<string, true>
      */
     private static function getInternalKeySet(): array
@@ -372,6 +379,28 @@ class Document extends ArrayObject
         }
 
         return null;
+    }
+
+    /**
+     * @internal
+     *
+     * @param  array<string, mixed>  $stored
+     */
+    final public function setUndecoded(array $stored): static
+    {
+        $this->undecoded = $stored;
+
+        return $this;
+    }
+
+    /**
+     * @internal
+     *
+     * @return array<string, mixed>
+     */
+    final public function getUndecoded(): array
+    {
+        return $this->undecoded;
     }
 
     /**

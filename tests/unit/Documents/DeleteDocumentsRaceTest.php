@@ -211,6 +211,24 @@ final class DeleteDocumentsRaceTest extends TestCase
         $this->assertSame([2], $events->counts, 'The deleted batch is reported');
     }
 
+    public function testADeadlockThatLosesTheEnclosingTransactionReportsOnlyTheRetryThatCommitted(): void
+    {
+        [$database, $engine] = $this->database(new Memory());
+        $this->seed($database, ['a' => self::EXPIRED, 'b' => self::EXPIRED, 'c' => self::EXPIRED, 'd' => self::EXPIRED]);
+        $engine->beforeDelete = function (Document $collection) use ($engine): void {
+            if ($collection->getId() === self::COLLECTION && $engine->deletes === 2) {
+                $engine->deadlock();
+            }
+        };
+        $events = $this->batchEvents($database);
+
+        $count = $database->withTransaction(fn (): int => $database->deleteDocuments(self::COLLECTION, [$this->expired()], batchSize: 2));
+
+        $this->assertSame(4, $count);
+        $this->assertSame([], $this->stored($database));
+        $this->assertSame([4], $events->counts, 'The batch the deadlock rolled back with the enclosing transaction is not reported');
+    }
+
     public function testWithoutATransactionADocumentChangedRightBeforeTheDeleteIsKeptAndTheRestReported(): void
     {
         [$database, $engine] = $this->database(new Standalone());

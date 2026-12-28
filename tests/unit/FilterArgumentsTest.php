@@ -31,6 +31,8 @@ final class FilterArgumentsTest extends TestCase
 
     private const string LEGACY = 'legacyThreeArguments';
 
+    private const string LEGACY_FOUR = 'legacyFourArguments';
+
     /**
      * The trailing arguments of every encode call, as [attribute, collection].
      *
@@ -209,6 +211,21 @@ final class FilterArgumentsTest extends TestCase
     }
 
     /**
+     * @param  \Closure(): Adapter  $adapter
+     */
+    #[DataProvider('adapters')]
+    public function testFourArgumentFilterStillEncodesAndDecodes(\Closure $adapter): void
+    {
+        $database = $this->database($adapter());
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'one', 'token' => 'a', 'code' => 'b', 'memo' => 'hello']));
+        $database->updateDocuments(self::COLLECTION, new Document(['memo' => 'bulk']));
+
+        $stored = $database->skipFilters(fn () => $database->getDocument(self::COLLECTION, 'one'));
+        $this->assertSame('memo:bulk', $stored->getAttribute('memo'));
+        $this->assertSame('bulk', $database->getDocument(self::COLLECTION, 'one')->getAttribute('memo'));
+    }
+
+    /**
      * The encode calls recorded since the last reset.
      *
      * @return list<array{string, string}>
@@ -248,6 +265,13 @@ final class FilterArgumentsTest extends TestCase
             static fn (?string $value, Document $document, Database $database): ?string => $value === null ? null : \substr($value, \strlen('legacy:')),
         );
 
+        // A filter written against the four-argument decode, with a fixed arity.
+        Database::addFilter(
+            self::LEGACY_FOUR,
+            static fn (string $value, Document $document, Database $database, string $attribute): string => $attribute.':'.$value,
+            static fn (?string $value, Document $document, Database $database, string $attribute): ?string => $value === null ? null : \substr($value, \strlen($attribute.':')),
+        );
+
         $database = new Database($adapter, new Cache(new None()));
         $database->setDatabase('filters')->setNamespace('arguments_'.\uniqid());
         $database->create();
@@ -257,6 +281,7 @@ final class FilterArgumentsTest extends TestCase
                 Attribute::string(key: 'token', size: 128, filters: [self::RECORDING]),
                 Attribute::string(key: 'code', size: 128, filters: [self::RECORDING]),
                 Attribute::string(key: 'note', size: 128, required: false, filters: [self::LEGACY]),
+                Attribute::string(key: 'memo', size: 128, required: false, filters: [self::LEGACY_FOUR]),
             ],
             permissions: [
                 Permission::create(Role::any()),

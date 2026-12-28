@@ -269,6 +269,15 @@ class PDO
         );
     }
 
+    /**
+     * Whether the open transaction was lost with the connection and is not rolled back yet: every statement but a
+     * ROLLBACK is refused without being sent.
+     */
+    public function hasLostTransaction(): bool
+    {
+        return $this->lostTransaction !== null;
+    }
+
     public function inTransaction(): bool
     {
         return $this->lostTransaction !== null || $this->pdo->inTransaction();

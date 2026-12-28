@@ -22,6 +22,7 @@ use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Exception\Character as CharacterException;
 use Utopia\Database\Exception\Contention as ContentionException;
 use Utopia\Database\Exception\Duplicate as DuplicateException;
+use Utopia\Database\Exception\Identifier as IdentifierException;
 use Utopia\Database\Exception\Limit as LimitException;
 use Utopia\Database\Exception\Mismatch as MismatchException;
 use Utopia\Database\Exception\NotFound as NotFoundException;
@@ -116,30 +117,48 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
             return true;
         }
 
-        $schema = $this->schema();
-        $sql = $schema->createDatabase($name)->query;
-
-        $dbCreation = $this->executeStatement($sql, Event::DatabaseCreate);
-
-        foreach (['postgis', 'vector', 'pg_trgm'] as $ext) {
-            try {
-                $this->executeStatement($schema->createExtension($ext)->query, Event::DatabaseCreate);
-            } catch (PDOException) {
-                // Extension may already exist due to concurrent worker
-            }
-        }
-
         try {
-            $collation = $schema->createCollation('utf8_ci_ai', [
-                'provider' => 'icu',
-                'locale' => 'und-u-ks-level1',
-            ], deterministic: false);
-            $this->executeStatement($collation->query, Event::DatabaseCreate);
-        } catch (PDOException) {
-            // Collation may already exist due to concurrent worker
-        }
+            // One transaction: concurrent workers see the schema only once its extensions and collation are there too.
+            return $this->withTransaction(function () use ($name): bool {
+                $schema = $this->schema();
+                $created = $this->executeStatement($schema->createDatabase($name)->query, Event::DatabaseCreate);
 
-        return $dbCreation;
+                $collation = $schema->createCollation('utf8_ci_ai', [
+                    'provider' => 'icu',
+                    'locale' => 'und-u-ks-level1',
+                ], deterministic: false);
+
+                foreach ([...\array_map($schema->createExtension(...), ['postgis', 'vector', 'pg_trgm']), $collation] as $prerequisite) {
+                    try {
+                        $this->withTransaction(fn (): bool => $this->executeStatement($prerequisite->query, Event::DatabaseCreate));
+                    } catch (PDOException $error) {
+                        // May already exist due to concurrent worker, unless the wait for that worker was cut short
+                        if ($prerequisite === $collation && self::isInterruptedWait($error)) {
+                            throw $error;
+                        }
+                    }
+                }
+
+                return $created;
+            });
+        } catch (PDOException $error) {
+            if (! $this->exists($name)) {
+                throw $error;
+            }
+
+            return true;
+        }
+    }
+
+    /**
+     * Whether a statement ended while it may still have been waiting for another transaction: a statement or lock
+     * timeout, or SQLSTATE class 40, such as a deadlock.
+     */
+    private static function isInterruptedWait(PDOException $error): bool
+    {
+        $state = $error->errorInfo[0] ?? $error->getCode();
+
+        return \in_array($state, ['57014', '55P03'], true) || (\is_string($state) && \str_starts_with($state, '40'));
     }
 
     /**
@@ -173,6 +192,7 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
         }
     }
 
+    /** @phpstan-impure */
     #[\Override]
     public function exists(string $database): bool
     {
@@ -1987,11 +2007,14 @@ class Postgres extends SQL implements Feature\Spatial, Feature\Timeouts
 
         if ($e->getCode() === '23505' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 7) {
             $columns = $this->getViolatedColumns($e->getMessage());
-            if ($columns !== null && $columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
+            if ($columns === null) {
+                return new DuplicateException('Document already exists', $e->getCode(), $e);
+            }
+            if ($columns !== [Storage::UID] && $columns !== [Storage::TENANT, Storage::UID]) {
                 return new UniqueException(UniqueException::MESSAGE, $e->getCode(), $e);
             }
 
-            return new DuplicateException('Document already exists', $e->getCode(), $e);
+            return new IdentifierException('Document already exists', $e->getCode(), $e);
         }
 
         if ($e->getCode() === '22001' && isset($e->errorInfo[1]) && $e->errorInfo[1] === 7) {

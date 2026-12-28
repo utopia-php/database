@@ -84,7 +84,7 @@ final readonly class Mutation
                 $changed = true;
             }
             if ($releasing && ! $changed) {
-                $optional = new Epoch(blockedAt: $held === [] ? $now : \min($held));
+                $optional = new Epoch(blockedAt: $held === [] ? null : \min($held));
                 try {
                     $epoch = $this->cache->compareAndSwap($record, ['owners' => $stored], $snapshot['version']);
                 } catch (\Throwable) {

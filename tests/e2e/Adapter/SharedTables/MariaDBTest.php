@@ -2,12 +2,16 @@
 
 namespace Tests\E2E\Adapter\SharedTables;
 
+use PDO as PhpPDO;
 use Redis;
 use Tests\E2E\Adapter\Base;
+use Utopia\Cache\Adapter\None as NoCache;
 use Utopia\Cache\Adapter\Redis as RedisAdapter;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter\MariaDB;
 use Utopia\Database\Database;
+use Utopia\Database\Hook\Permissions;
+use Utopia\Database\Hook\Relationships;
 use Utopia\Database\PDO;
 
 class MariaDBTest extends Base
@@ -65,6 +69,30 @@ class MariaDBTest extends Base
         self::$pdo = $pdo;
 
         return self::$database = $database;
+    }
+
+    #[\Override]
+    protected function secondConnection(): ?Database
+    {
+        $pdo = new PDO(
+            'mysql:host=mariadb;port=3306;charset=utf8mb4',
+            'root',
+            'password',
+            [PhpPDO::ATTR_PERSISTENT => false] + self::PDO_ATTRIBUTES,
+        );
+
+        $main = $this->getDatabase();
+        $database = new Database(new MariaDB($pdo), new Cache(new NoCache()));
+        assert(self::$authorization !== null);
+
+        return $database
+            ->setAuthorization(self::$authorization)
+            ->setDatabase($main->getDatabase())
+            ->setSharedTables(true)
+            ->setTenant($main->getTenant())
+            ->setNamespace($main->getNamespace())
+            ->addHook(new Permissions())
+            ->addHook(new Relationships());
     }
 
     #[\Override]

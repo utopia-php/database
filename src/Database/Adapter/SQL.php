@@ -41,6 +41,7 @@ use Utopia\Database\Exception\NotFound as NotFoundException;
 use Utopia\Database\Exception\Query as QueryException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Transaction as TransactionException;
+use Utopia\Database\Exception\Unconfirmed as UnconfirmedException;
 use Utopia\Database\Hook\Tenancy;
 use Utopia\Database\Operator;
 use Utopia\Database\OperatorType;
@@ -80,6 +81,8 @@ use Utopia\Query\Schema\Table\PostgreSQL as PostgresTable;
 
 abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQuery, Feature\QueryBuilder, Feature\Relationships, Feature\Upserts
 {
+    private const string UNCONFIRMED_COMMIT = 'Failed to commit transaction: the commit could not be confirmed';
+
     /**
      * remapRow() drops every column with this prefix from every row it reads. filter() strips `$` from
      * every column name and a join alias cannot hold one, so only the columns an emulated full outer
@@ -366,6 +369,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         return true;
     }
 
+    /**
+     * @throws TransactionException If nothing was committed.
+     * @throws UnconfirmedException If the commit was sent but its result could not be confirmed.
+     */
     #[\Override]
     public function commitTransaction(): bool
     {
@@ -385,18 +392,38 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return true;
         }
 
+        $driver = $this->getDriver();
+        // The driver refuses this COMMIT before it is sent
+        $unsent = $driver instanceof DatabasePDO && $driver->hasLostTransaction();
+
         try {
-            $result = $this->getDriver()->commit();
-            $this->inTransaction = 0;
-        } catch (PDOException $e) {
-            throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            $committed = $driver->commit();
+        } catch (Throwable $e) {
+            if ($e instanceof PDOException && ($unsent || self::isRolledBack($e))) {
+                throw new TransactionException('Failed to commit transaction: '.$e->getMessage(), $e->getCode(), $e);
+            }
+
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT, previous: $e);
         }
 
-        if (! $result) {
-            throw new TransactionException('Failed to commit transaction');
+        if (! $committed) {
+            throw new UnconfirmedException(self::UNCONFIRMED_COMMIT);
         }
 
-        return $result;
+        $this->inTransaction = 0;
+
+        return true;
+    }
+
+    /**
+     * Whether the engine answered that it rolled the transaction back: SQLSTATE class 40, such as a deadlock or a
+     * serialization failure, except 40003, which leaves the result open.
+     */
+    private static function isRolledBack(PDOException $error): bool
+    {
+        $state = $error->errorInfo[0] ?? $error->getCode();
+
+        return \is_string($state) && \str_starts_with($state, '40') && $state !== '40003';
     }
 
     #[\Override]
@@ -1259,62 +1286,19 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $attributeDefaults[$declared->key] = $declared->default;
             }
 
-            $collection = $collection->getId();
-            $name = $this->filter($collection);
+            $name = $this->filter($collection->getId());
 
-            $hasOperators = false;
-            $firstChange = $changes[0];
-            $firstDoc = $firstChange->new;
-            $firstExtracted = Operator::extractOperators($firstDoc->getAttributes());
-
-            if (! empty($firstExtracted['operators'])) {
-                $hasOperators = true;
-            } else {
-                foreach ($changes as $change) {
-                    $doc = $change->new;
-                    $extracted = Operator::extractOperators($doc->getAttributes());
-                    if (! empty($extracted['operators'])) {
-                        $hasOperators = true;
-                        break;
-                    }
+            $run = [];
+            $insert = $changes[0]->old->isEmpty();
+            foreach ($changes as $change) {
+                if ($change->old->isEmpty() !== $insert) {
+                    $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
+                    $run = [];
+                    $insert = ! $insert;
                 }
+                $run[] = $change;
             }
-
-            if (! $hasOperators) {
-                $this->executeUpsertBatch($name, $changes, $spatialAttributes, $increase ?? '', [], $attributeDefaults, false);
-            } else {
-                $groups = [];
-
-                foreach ($changes as $change) {
-                    $document = $change->new;
-                    $extracted = Operator::extractOperators($document->getAttributes());
-                    $operators = $extracted['operators'];
-
-                    if (empty($operators)) {
-                        $signature = 'no_ops';
-                    } else {
-                        $parts = [];
-                        foreach ($operators as $attribute => $operation) {
-                            $parts[] = $attribute.':'.$operation->getMethod()->value.':'.json_encode($operation->getValues());
-                        }
-                        sort($parts);
-                        $signature = implode('|', $parts);
-                    }
-
-                    if (! isset($groups[$signature])) {
-                        $groups[$signature] = [
-                            'documents' => [],
-                            'operators' => $operators,
-                        ];
-                    }
-
-                    $groups[$signature]['documents'][] = $change;
-                }
-
-                foreach ($groups as $group) {
-                    $this->executeUpsertBatch($name, $group['documents'], $spatialAttributes, '', $group['operators'], $attributeDefaults, true);
-                }
-            }
+            $this->writeUpsertBatch($name, $run, $spatialAttributes, $increase ?? '', $attributeDefaults, $insert);
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentUpsert($name, $changes, $context));
@@ -1369,7 +1353,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, \array_values($permissionIds), $context));
         } catch (Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+            throw $this->processWriteException($e);
         }
 
         return $deleted;
@@ -1544,11 +1528,28 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
 
             $context = $this->writeContext();
             $this->runWriteHooks(fn ($hook) => $hook->afterDocumentDelete($name, [$id], $context));
-        } catch (\Throwable $e) {
-            throw new DatabaseException($e->getMessage(), $e->getCode(), $e);
+        } catch (Throwable $e) {
+            throw $this->processWriteException($e);
         }
 
         return $deleted > 0;
+    }
+
+    /**
+     * The failure of a document write as this library's exception: a driver error mapped by processException(),
+     * so that a lock conflict stays a retryable `Exception\Contention`, and an exception of this library unchanged.
+     */
+    protected function processWriteException(Throwable $e): DatabaseException
+    {
+        if ($e instanceof PDOException) {
+            $e = $this->processException($e);
+        }
+
+        if ($e instanceof DatabaseException) {
+            return $e;
+        }
+
+        return new DatabaseException($e->getMessage(), $e->getCode(), $e);
     }
 
     /**
@@ -1563,7 +1564,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @throws Exception
      */
     #[\Override]
-    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read): array
+    public function find(Document $collection, array $queries = [], ?int $limit = 25, ?int $offset = null, array $orderAttributes = [], array $orderTypes = [], array $cursor = [], CursorDirection $cursorDirection = CursorDirection::After, PermissionType $forPermission = PermissionType::Read, bool $forUpdate = false): array
     {
         $collectionDoc = $collection;
         $collection = $collection->getId();
@@ -1585,6 +1586,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             && ($orderAttributes[0] === Document::SEQUENCE)
             && (empty($orderTypes) || ($orderTypes[0] ?? OrderDirection::Asc) === OrderDirection::Asc)
             && $cursorDirection === CursorDirection::After
+            && ! $forUpdate
         ) {
             $internalOrder = $this->quote($this->getInternalKeyForAttribute(Document::SEQUENCE));
             $tableExpr = $this->getTable($name);
@@ -1640,9 +1642,16 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         $hasDistinct = $plan->hasDistinct;
         $hasPreservingOuterJoin = $plan->hasPreservingOuterJoin;
 
+        if ($forUpdate && ($hasJoins || $hasAggregation || $hasDistinct)) {
+            throw new QueryException('Cannot lock documents for update when join, aggregate or distinct queries are present');
+        }
+
         if ($joinTablePrefixes !== []) {
             [$orderAttributes, $cursor] = $this->qualifyJoinedOrders($orderAttributes, $cursor, $collectionDoc, $joinTablePrefixes);
         }
+
+        // A distinct row has no $sequence to settle a tie between values that share a prefix, so it sorts on whole values.
+        $boundedSorts = $hasAggregation || $hasDistinct ? [] : $this->boundedSorts($collectionDoc, $orderAttributes, $joinTablePrefixes);
 
         $joinAliases = \array_column($joinTablePrefixes, 'alias');
         $internalKeyCache = [];
@@ -1673,7 +1682,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $results = $this->fullOuterJoinResultNames($this->executeSelect($aggregation, Event::DocumentFind, $name), $columns, $qualifiedGroups);
         } elseif ($plan->emulatesFullOuterJoin) {
             $results = $this->executeSelect(
-                $this->fullOuterJoinUnion($collectionDoc, $plan, $name, $alias, $roles, $forPermission, $orderAttributes, $orderTypes, $limit, $offset, $cursor, $cursorDirection, $resolveInternalKey),
+                $this->fullOuterJoinUnion($collectionDoc, $plan, $name, $alias, $roles, $forPermission, $orderAttributes, $orderTypes, $limit, $offset, $cursor, $cursorDirection, $resolveInternalKey, $boundedSorts),
                 Event::DocumentFind,
                 $name,
             );
@@ -1732,6 +1741,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                     $cursorDirection,
                     $resolveInternalKey,
                     nullable: $hasJoins,
+                    boundedSorts: $boundedSorts,
+                    alias: $alias,
                 );
             }
 
@@ -1767,8 +1778,12 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 );
             }
 
-            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases);
-            $results = $this->executeSelect($builder, Event::DocumentFind, $name);
+            $this->applyFindPage($builder, $orderAttributes, $orderTypes, $limit, $offset, $cursorDirection, joinAliases: $joinAliases, boundedSorts: $boundedSorts, alias: $alias);
+            $locks = $forUpdate && $this->supports(Capability::UpdateLock);
+            if ($locks) {
+                $builder->forUpdate();
+            }
+            $results = $this->executeSelect($builder, Event::DocumentFind, $name, $locks ? $this->lockingIndex($queries) : null);
         }
 
         $documents = [];
@@ -3906,6 +3921,44 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     }
 
     /**
+     * Write upserted changes, grouping those with operators by the operators they apply.
+     *
+     * @param  array<Change>  $changes
+     * @param  list<string>  $spatialAttributes
+     * @param  array<string, mixed>  $attributeDefaults
+     * @param  bool  $insert  Whether the changes are created, inserted without updating a stored document
+     *
+     * @throws DatabaseException
+     */
+    private function writeUpsertBatch(string $name, array $changes, array $spatialAttributes, string $increase, array $attributeDefaults, bool $insert): void
+    {
+        $groups = [];
+        foreach ($changes as $change) {
+            $operators = Operator::extractOperators($change->new->getAttributes())['operators'];
+
+            $parts = [];
+            foreach ($operators as $attribute => $operation) {
+                $parts[] = $attribute.':'.$operation->getMethod()->value.':'.\json_encode($operation->getValues());
+            }
+            \sort($parts);
+            $signature = \implode('|', $parts);
+
+            $groups[$signature] ??= ['changes' => [], 'operators' => $operators];
+            $groups[$signature]['changes'][] = $change;
+        }
+
+        if (\array_keys($groups) === ['']) {
+            $this->executeUpsertBatch($name, $changes, $spatialAttributes, $increase, [], $attributeDefaults, false, $insert);
+
+            return;
+        }
+
+        foreach ($groups as $group) {
+            $this->executeUpsertBatch($name, $group['changes'], $spatialAttributes, '', $group['operators'], $attributeDefaults, true, $insert);
+        }
+    }
+
+    /**
      * Builds an INSERT ... ON CONFLICT/DUPLICATE KEY UPDATE statement via the
      * query builder, handling spatial columns, shared-table tenant guards,
      * increment attributes, and operator expressions.
@@ -3916,8 +3969,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  string  $attribute  Increment attribute name (empty if none)
      * @param  array<string, Operator>  $operators  Operator map keyed by attribute name
      * @param  array<string, mixed>  $attributeDefaults  Attribute default values
+     * @param  bool  $insert  Whether the changes are created: inserted with no conflict clause, so that a stored
+     *                        document with the same id fails the statement instead of being overwritten
      *
-     * @throws DatabaseException
+     * @throws DatabaseException|PDOException
      */
     protected function executeUpsertBatch(
         string $name,
@@ -3926,7 +3981,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         string $attribute,
         array $operators,
         array $attributeDefaults,
-        bool $hasOperators
+        bool $hasOperators,
+        bool $insert = false,
     ): void {
         $builder = $this->dialectBuilder()->into($this->getTableRaw($name));
 
@@ -4014,6 +4070,14 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $builder->set($row);
         }
 
+        if ($insert) {
+            $statement = $this->executeResult($builder->insert(), Event::DocumentsUpsert);
+            $this->execute($statement);
+            $statement->closeCursor();
+
+            return;
+        }
+
         $conflictKeys = $this->sharedTables ? [Storage::UID, Storage::TENANT] : [Storage::UID];
 
         $skipColumns = [Storage::UID, Storage::SEQUENCE, Storage::CREATED_AT, Storage::TENANT];
@@ -4027,7 +4091,17 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             ));
         }
 
+        $guard = $this->getConflictGuardExpression();
+        if ($guard !== null) {
+            // Assigned first, so the row is checked before any column changes.
+            $updateColumns = [Storage::UID, ...$updateColumns];
+        }
+
         $builder->onConflict($conflictKeys, $updateColumns);
+
+        if ($guard !== null) {
+            $builder->conflictSetRaw(Storage::UID, $guard);
+        }
 
         // conflictSetRaw() takes the column names given to onConflict(); the expression methods quote their own.
         if (! empty($attribute)) {
@@ -4053,6 +4127,9 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             }
         } elseif ($this->sharedTables) {
             foreach ($updateColumns as $column) {
+                if ($column === Storage::UID) {
+                    continue;
+                }
                 $builder->conflictSetRaw($column, $this->getConflictTenantExpression($column));
             }
         }
@@ -5246,6 +5323,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string>  $orderAttributes
      * @param  array<OrderDirection>  $orderTypes
      * @param  list<JoinAlias>  $joinTablePrefixes
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      */
     private function applyFullOuterJoinOrderProjection(
         SQLBuilder $builder,
@@ -5254,7 +5332,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         array $orderAttributes,
         array $orderTypes,
         bool $hasSelectionProjection,
-        array $joinTablePrefixes = [],
+        array $joinTablePrefixes,
+        array $boundedSorts,
     ): void {
         $hasOrderColumns = false;
         foreach (\array_keys($orderAttributes) as $i) {
@@ -5284,7 +5363,10 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 continue;
             }
 
-            $expression = $this->quoteOrderColumn($this->qualifyOrderAttribute($attribute, $joinAliases), $alias);
+            $key = $this->qualifyOrderAttribute($attribute, $joinAliases);
+            $expression = \in_array($attribute, $boundedSorts, true)
+                ? $this->boundedSortColumn($key, $alias)
+                : $this->quoteOrderColumn($key, $alias);
             $builder->selectRaw($expression.' AS '.$this->quote(self::FOJ_ORDER_ALIAS_PREFIX.$i));
         }
     }
@@ -5312,6 +5394,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      *
      * @throws DatabaseException
      */
@@ -5329,6 +5412,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         array $cursor,
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
+        array $boundedSorts = [],
     ): SQLBuilder {
         if ($plan->hasDistinct) {
             $this->assertDistinctOrderIsSelected($plan->queries, $orderAttributes, $orderTypes, \array_column($plan->joinTablePrefixes, 'alias'));
@@ -5360,6 +5444,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $orderTypes,
             $leftProjected,
             $plan->joinTablePrefixes,
+            $boundedSorts,
         );
         $this->applyFindCursor(
             $left,
@@ -5369,6 +5454,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $cursorDirection,
             $resolveInternalKey,
             nullable: true,
+            boundedSorts: $boundedSorts,
+            alias: $alias,
         );
 
         $right = $this->newBuilder($name, $alias, true, unindexed: $plan->unindexed);
@@ -5394,6 +5481,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $orderTypes,
             $rightProjected,
             $plan->joinTablePrefixes,
+            $boundedSorts,
         );
         $this->applyFindCursor(
             $right,
@@ -5403,6 +5491,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $cursorDirection,
             $resolveInternalKey,
             nullable: true,
+            boundedSorts: $boundedSorts,
+            alias: $alias,
         );
 
         if ($plan->hasDistinct) {
@@ -5752,6 +5842,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      */
     private function applyFindCursor(
         SQLBuilder $builder,
@@ -5761,12 +5852,14 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
         bool $nullable = false,
+        array $boundedSorts = [],
+        string $alias = Query::DEFAULT_ALIAS,
     ): void {
         if ($cursor === []) {
             return;
         }
 
-        $cursorConditions = $this->cursorConditions($orderAttributes, $orderTypes, $cursor, $cursorDirection, $resolveInternalKey, $nullable);
+        $cursorConditions = $this->cursorConditions($orderAttributes, $orderTypes, $cursor, $cursorDirection, $resolveInternalKey, $nullable, $boundedSorts, $alias);
 
         if ($cursorConditions === []) {
             return;
@@ -5783,6 +5876,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      * @return list<BaseQuery>
      */
     private function cursorConditions(
@@ -5792,6 +5886,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection,
         callable $resolveInternalKey,
         bool $nullable,
+        array $boundedSorts,
+        string $alias,
     ): array {
         $cursorConditions = [];
 
@@ -5825,13 +5921,15 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $andConditions = [];
 
             for ($j = 0; $j < $i; $j++) {
-                $andConditions[] = $this->cursorEquality($orderAttributes[$j], $cursor, $resolveInternalKey, $nullable);
+                $andConditions[] = $this->cursorEquality($orderAttributes[$j], $cursor, $resolveInternalKey, $nullable, $boundedSorts, $alias);
             }
+
+            $bounded = \in_array($originalAttribute, $boundedSorts, true) ? $this->boundedSortColumn($internalAttr, $alias) : null;
 
             if ($nullable) {
                 /** @var bool|float|int|string|null $nullableValue */
                 $nullableValue = $cursor[$originalAttribute];
-                $comparison = $this->nullableCursorComparison($internalAttr, $nullableValue, $direction);
+                $comparison = $this->nullableCursorComparison($internalAttr, $nullableValue, $direction, $bounded);
                 if ($comparison === null) {
                     continue;
                 }
@@ -5839,11 +5937,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             } else {
                 /** @var bool|float|int|string $cursorAttrVal */
                 $cursorAttrVal = $cursor[$originalAttribute];
-                if ($direction === OrderDirection::Desc) {
-                    $andConditions[] = BaseQuery::lessThan($internalAttr, $cursorAttrVal);
-                } else {
-                    $andConditions[] = BaseQuery::greaterThan($internalAttr, $cursorAttrVal);
-                }
+                $andConditions[] = $this->cursorComparison($internalAttr, $cursorAttrVal, $direction, $bounded);
             }
 
             $cursorConditions[] = $this->allOf($andConditions);
@@ -5855,18 +5949,109 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     /**
      * @param  array<string, mixed>  $cursor
      * @param  callable(string): string  $resolveInternalKey
+     * @param  array<string>  $boundedSorts  The order attributes the read sorts on their sortKeyLength() leading characters
      */
-    private function cursorEquality(string $attribute, array $cursor, callable $resolveInternalKey, bool $nullable): BaseQuery
+    private function cursorEquality(string $attribute, array $cursor, callable $resolveInternalKey, bool $nullable, array $boundedSorts, string $alias): BaseQuery
     {
         $column = $resolveInternalKey($attribute);
         if ($nullable && $cursor[$attribute] === null) {
             return BaseQuery::isNull($column);
         }
 
+        if (\in_array($attribute, $boundedSorts, true)) {
+            return BaseQuery::raw($this->boundedSortColumn($column, $alias).' = ?', [$this->boundedSortValue($cursor[$attribute])]);
+        }
+
         /** @var array<array<mixed>|bool|float|int|string|null> $values */
         $values = [$cursor[$attribute]];
 
         return BaseQuery::equal($column, $values);
+    }
+
+    /**
+     * The rows after a cursor value in one order position. With $bounded, the expression the read sorts the attribute
+     * on, the value is cut to the same length: compared whole, it would skip or repeat rows the sort ties.
+     */
+    private function cursorComparison(string $attribute, bool|float|int|string $value, OrderDirection $direction, ?string $bounded): BaseQuery
+    {
+        if ($bounded !== null) {
+            return BaseQuery::raw($bounded.($direction === OrderDirection::Desc ? ' < ?' : ' > ?'), [$this->boundedSortValue($value)]);
+        }
+
+        return $direction === OrderDirection::Desc
+            ? BaseQuery::lessThan($attribute, $value)
+            : BaseQuery::greaterThan($attribute, $value);
+    }
+
+    /**
+     * What a read sorts and pages a boundedSorts() attribute on.
+     */
+    private function boundedSortColumn(string $key, string $alias): string
+    {
+        return 'LEFT('.$this->quoteOrderColumn($key, $alias).', '.$this->sortKeyLength().')';
+    }
+
+    private function boundedSortValue(mixed $value): mixed
+    {
+        return \is_string($value) ? \mb_substr($value, 0, $this->sortKeyLength(), 'UTF-8') : $value;
+    }
+
+    /**
+     * How many leading characters a read sorts and pages a text column on, or null for whole values. MySQL's NO PAD
+     * collations (its utf8mb4 default) ignore max_sort_length and sort on a text value's whole weight string, so one
+     * value larger than sort_buffer_size fails the read with "Out of sort memory". PAD SPACE collations sort on the
+     * leading max_sort_length bytes only: a longer key than those bytes cover ties rows a cursor tells apart, and a
+     * page then skips or repeats them.
+     */
+    protected function sortKeyLength(): ?int
+    {
+        return null;
+    }
+
+    /**
+     * The orders on attributes, the main collection's or a joined one's, that the engine stores as TEXT, MEDIUMTEXT or
+     * LONGTEXT: no index serves their order, and sorting on them whole can exceed the sort buffer (sortKeyLength()).
+     *
+     * @param  array<string>  $orderAttributes
+     * @param  list<JoinAlias>  $joinTablePrefixes
+     * @return list<string>
+     */
+    private function boundedSorts(Document $collection, array $orderAttributes, array $joinTablePrefixes): array
+    {
+        if ($this->sortKeyLength() === null || $orderAttributes === []) {
+            return [];
+        }
+
+        $attributes = [];
+        foreach (self::collectionAttributes($collection) as $attribute) {
+            $attributes[$attribute->key] = $attribute;
+        }
+
+        $definitions = $collection->getAttribute(Database::JOIN_DEFINITIONS, []);
+        foreach ($joinTablePrefixes as $join) {
+            $joined = \is_array($definitions) ? ($definitions[$join->table] ?? []) : [];
+            foreach (\is_array($joined) ? $joined : [] as $attribute) {
+                if ($attribute instanceof Attribute) {
+                    $attributes[$join->alias.'.'.$attribute->key] = $attribute;
+                }
+            }
+        }
+
+        $text = [ColumnType::String, ColumnType::Text, ColumnType::MediumText, ColumnType::LongText];
+        $bounded = [];
+        foreach ($orderAttributes as $order) {
+            $attribute = $attributes[$order] ?? null;
+            if (
+                $attribute !== null
+                && ! $attribute->array
+                && \in_array($attribute->type, $text, true)
+                && \in_array($this->getAttributeSqlType($attribute), ['TEXT', 'MEDIUMTEXT', 'LONGTEXT'], true)
+            ) {
+                $bounded[] = $order;
+            }
+        }
+
+        return $bounded;
     }
 
     /**
@@ -6097,17 +6282,19 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             $page->addHook($this->newPermissionHook($name, $roles, $forPermission->value, $alias.'.'.Storage::UID));
         }
 
+        $boundedSorts = $this->boundedSorts($collection, $bound->orderAttributes, []);
+
         if ($cursor !== []) {
-            $conditions = $this->cursorConditions($bound->orderAttributes, $bound->orderTypes, $cursor, $cursorDirection, $resolveInternalKey, nullable: true);
+            $conditions = $this->cursorConditions($bound->orderAttributes, $bound->orderTypes, $cursor, $cursorDirection, $resolveInternalKey, true, $boundedSorts, $alias);
             $equalities = [];
             foreach ($bound->orderAttributes as $attribute) {
-                $equalities[] = $this->cursorEquality($attribute, $cursor, $resolveInternalKey, nullable: true);
+                $equalities[] = $this->cursorEquality($attribute, $cursor, $resolveInternalKey, true, $boundedSorts, $alias);
             }
             $conditions[] = $this->allOf($equalities);
             $page->filter([$this->anyOf($conditions)]);
         }
 
-        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection);
+        $this->applyFindPage($page, $bound->orderAttributes, $bound->orderTypes, $bound->rows, null, $cursorDirection, boundedSorts: $boundedSorts, alias: $alias);
 
         $builder->fromSub($page, $alias);
     }
@@ -6219,7 +6406,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      *
      * @param  bool|float|int|string|null  $value
      */
-    private function nullableCursorComparison(string $attribute, mixed $value, OrderDirection $direction): ?BaseQuery
+    private function nullableCursorComparison(string $attribute, mixed $value, OrderDirection $direction, ?string $bounded): ?BaseQuery
     {
         $nullsFirst = $direction === $this->getNullOrder();
 
@@ -6227,9 +6414,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return $nullsFirst ? BaseQuery::isNotNull($attribute) : null;
         }
 
-        $comparison = $direction === OrderDirection::Desc
-            ? BaseQuery::lessThan($attribute, $value)
-            : BaseQuery::greaterThan($attribute, $value);
+        $comparison = $this->cursorComparison($attribute, $value, $direction, $bounded);
 
         return $nullsFirst ? $comparison : BaseQuery::or([$comparison, BaseQuery::isNull($attribute)]);
     }
@@ -6238,6 +6423,7 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
      * @param  array<string>  $orderAttributes
      * @param  array<OrderDirection>  $orderTypes
      * @param  array<string>  $joinAliases
+     * @param  array<string>  $boundedSorts  The order attributes to sort on their sortKeyLength() leading characters
      */
     private function applyFindPage(
         SQLBuilder $builder,
@@ -6248,6 +6434,8 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
         CursorDirection $cursorDirection = CursorDirection::After,
         bool $afterUnion = false,
         array $joinAliases = [],
+        array $boundedSorts = [],
+        string $alias = Query::DEFAULT_ALIAS,
     ): void {
         if ($limit === null && $offset !== null) {
             $limit = self::UNBOUNDED_LIMIT;
@@ -6304,11 +6492,18 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
             return;
         }
 
+        // The builder emits raw orders before its own, so once one order is raw every order is, to keep their places.
+        $raw = \array_intersect($orderAttributes, $boundedSorts) !== [];
+
         foreach ($orderAttributes as $i => $originalAttribute) {
             $orderType = $orderTypes[$i] ?? OrderDirection::Asc;
 
             if ($orderType === OrderDirection::Random) {
-                $builder->sortRandom();
+                if ($raw) {
+                    $builder->orderByRaw($this->dialectBuilder()->compileOrder(BaseQuery::orderRandom()));
+                } else {
+                    $builder->sortRandom();
+                }
 
                 continue;
             }
@@ -6320,6 +6515,15 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
                 $direction = ($direction === OrderDirection::Asc)
                     ? OrderDirection::Desc
                     : OrderDirection::Asc;
+            }
+
+            if ($raw) {
+                $column = \in_array($originalAttribute, $boundedSorts, true)
+                    ? $this->boundedSortColumn($internalAttr, $alias)
+                    : $this->quoteOrderColumn($internalAttr, $alias);
+                $builder->orderByRaw($column.($direction === OrderDirection::Desc ? ' DESC' : ' ASC'));
+
+                continue;
             }
 
             if ($direction === OrderDirection::Desc) {
@@ -6340,12 +6544,21 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     /**
      * @return array<int, array<string, mixed>>
      */
-    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = ''): array
+    private function executeSelect(SQLBuilder $builder, Event $event, string $collection = '', ?string $index = null): array
     {
         try {
             $result = $builder->build();
         } catch (ValidationException|UnsupportedException $e) {
             throw new QueryException($e->getMessage(), $e->getCode(), $e);
+        }
+
+        if ($index !== null) {
+            $table = ' AS '.$this->quote(Query::DEFAULT_ALIAS);
+            $from = \strpos($result->query, $table);
+            if ($from !== false) {
+                $query = \substr_replace($result->query, $table.' FORCE INDEX ('.$this->quote($index).')', $from, \strlen($table));
+                $result = new Statement($query, $result->bindings, $result->readOnly);
+            }
         }
 
         return $this->runSelect($result, $event, $collection);
@@ -7071,6 +7284,27 @@ abstract class SQL extends Adapter implements Feature\Connection, Feature\RawQue
     protected function insertRequiresAlias(): bool
     {
         return false;
+    }
+
+    /**
+     * The index a locking read must use, on engines that lock every row they examine and not only the rows returned.
+     * Null leaves the choice to the engine.
+     *
+     * @param  array<BaseQuery>  $queries
+     */
+    protected function lockingIndex(array $queries): ?string
+    {
+        return null;
+    }
+
+    /**
+     * The value an upsert's conflict clause assigns to the document ID: the ID
+     * itself when the matched row is the upserted document, an error otherwise.
+     * Null where the clause names its conflict columns and matches no other row.
+     */
+    protected function getConflictGuardExpression(): ?string
+    {
+        return null;
     }
 
     /**

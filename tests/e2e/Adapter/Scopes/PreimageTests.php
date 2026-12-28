@@ -2,6 +2,7 @@
 
 namespace Tests\E2E\Adapter\Scopes;
 
+use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
@@ -64,6 +65,38 @@ trait PreimageTests
             $this->assertSame(['c', 'a', 'b'], \array_map(static fn (Preimage $preimage): mixed => $preimage->before?->getAttribute('title'), $updated));
             $this->assertSame(["{$collection}/a", "{$collection}/d"], $this->preimageNames($deleted));
             $this->assertSame(['changed', 'd'], \array_map(static fn (Preimage $preimage): mixed => $preimage->before?->getAttribute('title'), $deleted));
+        } finally {
+            $database->removeHook($recorder);
+            $database->deleteCollection($collection);
+        }
+    }
+
+    public function testPreimagesOfUpserts(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        if (! $database->getAdapter()->hasFeature(Feature\Upserts::class)) {
+            $this->expectNotToPerformAssertions();
+
+            return;
+        }
+
+        $collection = $this->preimageCollection($database, 'preimage_upsert', ['b', 'a']);
+        $recorder = $this->preimageRecorder();
+        $database->addHook($recorder);
+
+        try {
+            $database->upsertDocuments($collection, \array_map(
+                static fn (string $id): Document => new Document([Document::ID => $id, 'title' => 'upserted', 'views' => 2]),
+                ['a', 'new', 'b'],
+            ));
+            $database->upsertDocument($collection, new Document([Document::ID => 'a', 'title' => 'again', 'views' => 2]));
+
+            $this->assertSame(["{$collection}/b", "{$collection}/a", "{$collection}/a"], $this->preimageNames($recorder->captured));
+            $this->assertSame(['b', 'a', 'upserted'], \array_map(
+                static fn (Preimage $preimage): mixed => $preimage->before?->getAttribute('title'),
+                $recorder->captured,
+            ));
         } finally {
             $database->removeHook($recorder);
             $database->deleteCollection($collection);

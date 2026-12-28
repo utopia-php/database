@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use Utopia\Database\Database;
+use Utopia\Database\Filter\Caching;
 
 final class FilterRegistry extends Database
 {
@@ -26,6 +27,22 @@ final class FilterRegistry extends Database
     {
         self::$filters = $filters;
         self::$defaultFiltersRegistered = $defaultsRegistered;
+    }
+
+    /**
+     * @return array<string, Caching>
+     */
+    public static function caching(): array
+    {
+        return self::$filterCaching;
+    }
+
+    /**
+     * @param  array<string, Caching>  $caching
+     */
+    public static function restoreCaching(array $caching): void
+    {
+        self::$filterCaching = $caching;
     }
 
     public static function clear(): void

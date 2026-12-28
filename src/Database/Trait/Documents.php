@@ -15,7 +15,9 @@ use Utopia\Database\Aggregation;
 use Utopia\Database\Attribute;
 use Utopia\Database\Cache\Epoch;
 use Utopia\Database\Cache\Mutation;
+use Utopia\Database\Cache\Repeater;
 use Utopia\Database\Cache\Scope;
+use Utopia\Database\Cache\Unpurged;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
 use Utopia\Database\Collection;
@@ -801,6 +803,7 @@ trait Documents
         $cacheable = $this->cache->supportsVersioning()
             && ! $forUpdate
             && empty($joins)
+            && ! Repeater::holds($documentKey, $collectionKey)
             && (! $inTransaction || $this->isCachedInTransaction($documentKey))
             && ! isset($this->documentCacheMutations[$this->getEventContext()][$collectionKey]);
         $epoch = $cacheable && ! $definition ? $this->getCollectionCacheEpoch($collection) : null;
@@ -4318,6 +4321,10 @@ trait Documents
             }
         } catch (Throwable $error) {
             if (! $scoped) {
+                if (! isset($this->documentCachePurges[$context])) {
+                    $this->repeatPurge($documentKey, $collectionKey, $collectionId === self::METADATA ? '' : $this->getDefinitionCacheKey($collectionId));
+                }
+
                 throw $error;
             }
 
@@ -4366,7 +4373,8 @@ trait Documents
      * Purge the documents a transaction wrote once it has committed or rolled back. A reader
      * outside the transaction may have cached the pre-commit row after the purge inside it, so
      * when this purge fails the collection's epoch is retired instead, which no such fill survives.
-     * A collection definition has no epoch of its own, so its failed purge is the one thrown.
+     * A collection definition has no epoch of its own, so its failed purge is the one thrown. What
+     * neither step reached is purged again once the cache answers.
      *
      * @param  array<string, string>  $documents  Collection keys by document key
      */
@@ -4390,6 +4398,7 @@ trait Documents
                 $reachable = false;
                 if (! isset($definitions[$collectionKey])) {
                     $failure ??= $error;
+                    $this->repeatPurge($documentKey, $collectionKey, '');
 
                     continue;
                 }
@@ -4398,6 +4407,7 @@ trait Documents
                     $retired[$collectionKey] = true;
                 } catch (Throwable) {
                     $failure ??= $error;
+                    $this->repeatPurge($documentKey, $collectionKey, $definitions[$collectionKey]);
                 }
             }
         }
@@ -4405,6 +4415,15 @@ trait Documents
         if ($failure !== null) {
             throw $failure;
         }
+    }
+
+    private function repeatPurge(string $documentKey, string $collectionKey, string $definitionKey): void
+    {
+        if (! $this->cache->supportsVersioning()) {
+            return;
+        }
+
+        Repeater::add(new Unpurged($this->cache, $documentKey, $collectionKey, $definitionKey, $this->cacheWriterTimeout, \time()));
     }
 
     /**

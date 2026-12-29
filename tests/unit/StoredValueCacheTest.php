@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use ArrayObject;
 use Closure;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -675,28 +676,28 @@ class StoredValueCacheTest extends TestCase
             $this->markTestSkipped('Swoole is not loaded');
         }
 
-        $decoding = false;
-        $during = null;
-        $this->embed(static function () use (&$decoding): null {
-            $decoding = true;
+        /** @var ArrayObject<int, string> $events */
+        $events = new ArrayObject();
+        $this->embed(static function () use ($events): null {
+            $events->append('decoding');
             Coroutine::sleep(0.05);
-            $decoding = false;
+            $events->append('decoded');
 
             return null;
         });
-        run(function () use (&$decoding, &$during): void {
+        run(function () use ($events): void {
             Coroutine::create(function (): void {
                 $this->database->getDocument('teams', 'p1');
             });
-            Coroutine::create(function () use (&$decoding, &$during): void {
+            Coroutine::create(function () use ($events): void {
                 Coroutine::sleep(0.01);
-                $during = $decoding;
                 $this->database->updateDocument('children', 'c1', new Document(['token' => 'new']));
                 $this->handle()->updateDocument('children', 'c2', new Document(['token' => 'new']));
+                $events->append('written');
             });
         });
 
-        $this->assertTrue($during);
+        $this->assertSame(['decoding', 'written', 'decoded'], $events->getArrayCopy());
         foreach (['c1', 'c2'] as $id) {
             $this->assertSame('new', $this->database->getDocument('children', $id)->getAttribute('token'));
         }

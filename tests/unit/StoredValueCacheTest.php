@@ -810,10 +810,11 @@ class StoredValueCacheTest extends TestCase
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));
         $first = $this->database;
-        $writes = false;
-        Database::addFilter('audited', static fn (mixed $value): mixed => $value, static function (mixed $value, Document $document, Database $database) use (&$writes, $first): mixed {
-            if ($writes) {
-                $writes = false;
+        /** @var ArrayObject<int, string> $writes What it has to write. */
+        $writes = new ArrayObject();
+        Database::addFilter('audited', static fn (mixed $value): mixed => $value, static function (mixed $value, Document $document, Database $database) use ($writes, $first): mixed {
+            if ($writes->count() > 0) {
+                $writes->exchangeArray([]);
                 $database->createDocument('children', new Document([
                     'parent' => 'audit',
                     'token' => $first->getDocument('children', 'c2')->getAttribute('token'),
@@ -830,7 +831,7 @@ class StoredValueCacheTest extends TestCase
         $other = $this->handle()->setAuthorization($this->database->getAuthorization());
 
         $this->embed(static fn (): Document => $other->getDocument('chained', 'x'));
-        $writes = true;
+        $writes->append('audit');
         $this->database->getDocument('teams', 'p1');
 
         $audits = $this->database->find('children', [Query::equal('parent', ['audit'])]);

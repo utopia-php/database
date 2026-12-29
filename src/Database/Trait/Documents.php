@@ -1448,6 +1448,7 @@ trait Documents
         $this->assertCreateTenancy($collection);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $document = $this->prepareDocument($collection, $document);
         $preparation = $this->nestedPreparation(lock: true);
@@ -1528,6 +1529,7 @@ trait Documents
     public function prepareCreate(Document $collection, Document $document): Document
     {
         $this->assertCreateTenancy($collection->getId());
+        $this->assertWritable($collection);
 
         return $this->prepareDocument($collection, $document);
     }
@@ -1766,6 +1768,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         if ($collection->getId() !== self::METADATA) {
             if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
                 throw new AuthorizationException($this->authorization->getDescription());
@@ -1916,7 +1919,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
-        $this->decodeReadAsStored($collection, $document, $id);
+        $this->assertWritable($collection);
         $preparation = $this->nestedPreparation(lock: true);
         $newUpdatedAt = $document->getUpdatedAt();
         $hasOperators = false;
@@ -2129,7 +2132,7 @@ trait Documents
             }
 
             $undecoded = self::undecoded($document, $old);
-            $document = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
+            $document = $this->encode($collection, $document)->setAttributes($undecoded);
 
             if ($this->validation()->get()) {
                 $structureValidator = new Structure(
@@ -2246,6 +2249,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         foreach ($this->roundOperators($collection, $updates) as $key) {
             $updates->removeAttribute($key);
@@ -2300,9 +2304,8 @@ trait Documents
         $updatedAt = $updates->getUpdatedAt();
         $updates[Document::UPDATED_AT] = ($updatedAt === null || ! $this->datePreservation()->get()) ? DateTime::now() : $updatedAt;
 
-        $this->decodeReadAsStored($collection, $updates, '');
         $decodedUpdates = clone $updates;
-        $updates = $this->encodeDecoded(
+        $updates = $this->encode(
             $collection,
             $updates,
             applyDefaults: false
@@ -2353,12 +2356,12 @@ trait Documents
                 $new[] = Query::cursorAfter($last);
             }
 
-            $batch = $this->withDecodedReads(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
+            $batch = $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
                 $collection,
                 array_merge($new, $queries),
                 PermissionType::Update,
                 false,
-            ))));
+            )));
 
             if (empty($batch)) {
                 break;
@@ -2416,7 +2419,7 @@ trait Documents
                     $undecoded = self::undecoded($new, $document);
                     $document = $new;
 
-                    $encoded = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
+                    $encoded = $this->encode($collection, $document)->setAttributes($undecoded);
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
 
@@ -2661,6 +2664,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         $time = DateTime::now();
         $created = 0;
         $updated = 0;
@@ -2668,7 +2672,6 @@ trait Documents
             if ($document->getId() === '') {
                 $document->setAttribute(Document::ID, Id::unique());
             }
-            $this->decodeReadAsStored($collection, $document, $document->getId());
         }
         $given = $documents;
         $hasRelationships = self::relationshipAttributes($collection) !== [];
@@ -2801,7 +2804,7 @@ trait Documents
     ): void {
         $identities = [];
         foreach ($batches as $input) {
-            $stored = $this->withDecodedReads(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: false));
+            $stored = $this->findDocumentsToUpsert($collection, $input, lock: false);
             foreach ($input as $document) {
                 $old = $stored[$this->upsertKey($document)] ?? new Document();
                 $identities[] = $this->getDocumentIdentity($old->isEmpty() ? $document : $old);
@@ -3225,7 +3228,7 @@ trait Documents
         }
 
         $undecoded = self::undecoded($document, $row);
-        $document = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
+        $document = $this->encode($collection, $document)->setAttributes($undecoded);
 
         if ($this->validation()->get()) {
             $validator = new Structure(
@@ -3573,6 +3576,7 @@ trait Documents
         $this->assertPositiveChange($value);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         $numericAttribute = $this->numericAttribute($collection, $attribute);
         $declared = $numericAttribute ?? $this->declaredAttribute($collection, $attribute);
 
@@ -3709,6 +3713,7 @@ trait Documents
         $this->assertPositiveChange($value);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $numericAttribute = $this->numericAttribute($collection, $attribute);
         $declared = $numericAttribute ?? $this->declaredAttribute($collection, $attribute);
@@ -3826,6 +3831,7 @@ trait Documents
     public function deleteDocument(string $collection, string $id): bool
     {
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $cacheTarget = $collection->getId() === self::METADATA
             ? new Document([Document::ID => $id, Document::COLLECTION => self::METADATA])
@@ -3975,6 +3981,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
         $skipAuth = $this->authorization->isValid(new Input(PermissionType::Delete, $collection->getPermissionsByType(PermissionType::Delete)));

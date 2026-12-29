@@ -1816,7 +1816,8 @@ class Database
      * The filter named `encrypt` is decoded last, once every other attribute of the document is, and its value is
      * cached as it is stored. While the filters of a document run, the documents they read from this database keep
      * their `encrypt` values as stored: these are decoded in what the filters returned, where a value is still under
-     * its attribute in a document or an array with the `$collection` and `$id` it was read with.
+     * its attribute in a document or an array with the `$collection` and `$id` it was read with. They cannot write to
+     * a collection that has such an attribute through this database: that throws. Write after the read has returned.
      *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
@@ -1912,7 +1913,6 @@ class Database
      */
     public function encode(Document $collection, Document $document, bool $applyDefaults = true): Document
     {
-        $this->decodeReadAsStored($collection, $document, $document->getId());
         $known = [];
 
         foreach (Collection::fromDocument($collection)->attributesWith($this->internalAttributes()) as $attribute) {
@@ -2055,7 +2055,7 @@ class Database
     }
 
     /**
-     * What a running filter reads leaves its encrypted values to, null when none runs.
+     * What the documents a filter reads leave their encrypted values to while it decodes, null when none does.
      *
      * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
      */
@@ -2076,77 +2076,22 @@ class Database
     }
 
     /**
-     * What the filter that makes the running write read as stored, null when none does.
-     *
-     * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
-     */
-    private ?Value $readAsStored = null;
-
-    /**
-     * @return Value<\Utopia\Database\Cache\Encrypted|null>
-     */
-    private function readAsStored(): Value
-    {
-        if ($this->readAsStored === null) {
-            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $readAsStored */
-            $readAsStored = new Value(null);
-            $this->readAsStored = $readAsStored;
-        }
-
-        return $this->readAsStored;
-    }
-
-    /**
-     * Decode, in place, what a document to write holds as stored because a running filter read it so. The write would
-     * encode it once more, and see it as a change.
-     *
-     * @param  string  $id  The document written to
+     * Refuse a write to a collection with encrypted attributes while a filter decodes a document: what the filter
+     * read holds these values as stored, and the write would encode them once more.
      *
      * @throws DatabaseException
      */
-    private function decodeReadAsStored(Document $collection, Document $document, string $id): void
+    private function assertWritable(Document $collection): void
     {
-        $encrypted = $this->deferral()->get() ?? $this->readAsStored()->get();
-        if ($encrypted === null || $encrypted->takeDecoded($document)) {
+        if ($this->deferral()->get() === null) {
             return;
         }
 
         foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
-            if (! \in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true) || ! $document->offsetExists($attribute->key)) {
-                continue;
-            }
-
-            $value = $document->getAttribute($attribute->key);
-            $nodes = $attribute->array && \is_array($value) ? $value : [$value];
-            $found = false;
-            foreach ($nodes as $index => $node) {
-                $sources = \is_string($node) ? $encrypted->sourcesOf($node, $collection->getId(), $id, $attribute->key) : [];
-                foreach ($sources as $position => $source) {
-                    $encrypted->preventCaching();
-                    [$decoded] = $this->deferral()->with(null, fn (): array => $this->decodeNodes($source['filters'], [$node], $source['document'], $source['attribute'], $source['collection']));
-                    if ($position > 0 && \serialize($decoded[0]) !== \serialize($nodes[$index])) {
-                        throw new DatabaseException("The value for attribute \"{$attribute->key}\" was read from several documents that decode it differently.");
-                    }
-                    $nodes[$index] = $decoded[0];
-                    $found = true;
-                }
-            }
-            if ($found) {
-                $document->setAttribute($attribute->key, $attribute->array && \is_array($value) ? $nodes : $nodes[0]);
+            if (\in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true)) {
+                throw new DatabaseException("Cannot write to collection \"{$collection->getId()}\" while a filter decodes a document: attribute \"{$attribute->key}\" is encrypted. Write after the read has returned.");
             }
         }
-    }
-
-    /**
-     * Encode a document {@see decodeReadAsStored()} was called for, without another call.
-     *
-     * @throws DatabaseException
-     */
-    private function encodeDecoded(Document $collection, Document $document, bool $applyDefaults = true): Document
-    {
-        ($this->deferral()->get() ?? $this->readAsStored()->get())?->markDecoded($document);
-
-        return $this->encode($collection, $document, $applyDefaults);
     }
 
     /**

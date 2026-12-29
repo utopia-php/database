@@ -22,12 +22,10 @@ final class Encrypted
 {
     public const string FILTER = 'encrypt';
 
-    /** @var array<string, array<string, array<string, list<array{document: Document, stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
+    /** @var array<string, array<string, array<string, list<array{stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
     private array $values = [];
 
     private bool $cacheable = true;
-
-    private ?Document $decoded = null;
 
     /**
      * Whether one of the filters is the application's, so may return documents it read.
@@ -48,23 +46,14 @@ final class Encrypted
     /**
      * Keep the attributes the document holds as stored, to find them where a filter returns it.
      *
+     * @param  Document|array<mixed>  $document
      * @param  Attributes  $attributes
      */
-    public function keep(Document $document, string $collection, array $attributes): void
+    public function keep(Document|array $document, string $collection, array $attributes): void
     {
-        if ($attributes === []) {
-            return;
-        }
-
-        // As it was read: what a filter does to it later does not change how the value decodes. Cloned while empty, as a
-        // clone would follow a document that embeds itself without end.
-        $row = \iterator_to_array($document);
-        $document->exchangeArray([]);
-        $source = clone $document;
-        $document->exchangeArray($row);
-        $source->exchangeArray($row);
+        $id = $document[Document::ID] ?? '';
         foreach ($attributes as $key => $attribute) {
-            $this->values[$collection][$document->getId()][$key][] = ['document' => $source, 'stored' => $document->getAttribute($key), ...$attribute];
+            $this->values[$collection][\is_string($id) ? $id : ''][$key][] = ['stored' => $document[$key] ?? null, ...$attribute];
         }
     }
 
@@ -83,64 +72,11 @@ final class Encrypted
                     continue 2;
                 }
             }
-            if (\is_array($node)) {
-                /** @var array<string, mixed> $row */
-                $row = $node;
-                $node = Document::fromStorage($row);
-            }
-            $this->keep($node, $node->getCollection(), $attributes);
-        }
-    }
-
-    /**
-     * Where a value was read as stored: only at an attribute of a document when it was read there, else everywhere.
-     *
-     * @return list<array{collection: string, document: Document, attribute: string, filters: list<string>}>
-     */
-    public function sourcesOf(string $value, string $collection, string $id, string $attribute): array
-    {
-        $sources = [];
-        foreach ($this->values as $name => $documents) {
-            foreach ($documents as $document => $attributes) {
-                foreach ($attributes as $key => $reads) {
-                    foreach ($reads as $read) {
-                        if ($read['stored'] !== $value && ! (\is_array($read['stored']) && \in_array($value, $read['stored'], true))) {
-                            continue;
-                        }
-                        $source = ['collection' => $name, 'document' => $read['document'], 'attribute' => $key, 'filters' => $read['filters']];
-                        if ([(string) $name, (string) $document, (string) $key] === [$collection, $id, $attribute]) {
-                            return [$source];
-                        }
-                        $sources[] = $source;
-                        break;
-                    }
-                }
+            $collection = $node[Document::COLLECTION] ?? null;
+            if (\is_string($collection)) {
+                $this->keep($node, $collection, $attributes);
             }
         }
-
-        return $sources;
-    }
-
-    /**
-     * What the document to write next held as stored is decoded. A second pass could take a decoded value for the
-     * stored one of another document.
-     */
-    public function markDecoded(Document $document): void
-    {
-        $this->decoded = $document;
-    }
-
-    /**
-     * Whether the document was marked, once.
-     */
-    public function takeDecoded(Document $document): bool
-    {
-        if ($this->decoded !== $document) {
-            return false;
-        }
-        $this->decoded = null;
-
-        return true;
     }
 
     /**

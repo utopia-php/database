@@ -181,6 +181,22 @@ class StoredValueCacheTest extends TestCase
         $this->store->clear();
     }
 
+    /**
+     * @return array<string, array<mixed>>
+     */
+    private function rows(): array
+    {
+        $rows = [];
+        foreach (['plain' => ['x'], 'children' => ['c1', 'c2', 'c3'], 'teams' => ['p1', 'p3']] as $name => $ids) {
+            $collection = $this->database->getCollection($name);
+            foreach ($ids as $id) {
+                $rows[$name.':'.$id] = $this->adapter->getDocument($collection, $id)->getArrayCopy();
+            }
+        }
+
+        return $rows;
+    }
+
     private function addGroups(): void
     {
         Database::addFilter(
@@ -546,173 +562,112 @@ class StoredValueCacheTest extends TestCase
         }
     }
 
-    public function testAFilterThatWritesKeepsTheStoredValues(): void
-    {
-        $this->embed(static function (Database $database): array {
-            $database->updateDocument('children', 'c1', new Document(['parent' => 'moved']));
-
-            return [$database->getDocument('children', 'c1')];
-        });
-
-        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
-        $this->assertSame([], $this->store->fields(':teams:p1'));
-        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
-        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
-    }
+    private const string REFUSED = 'Cannot write to collection "children" while a filter decodes a document: attribute "token" is encrypted. Write after the read has returned.';
 
     /**
-     * @return array<string, array{Closure(Database, Document): mixed}>
+     * @return array<string, array{Closure(Database): mixed}>
      */
     public static function writes(): array
     {
+        $changed = static fn (): Document => new Document(['parent' => 'moved']);
+        $created = static fn (): Document => new Document(['$id' => 'c3', 'parent' => 'p1', 'token' => 'new']);
+        $queries = [Query::equal('$id', ['c1'])];
+
         return [
-            'an update' => [static fn (Database $database, Document $child): Document => $database->updateDocument('children', 'c1', $child)],
-            'an update of a copy' => [static fn (Database $database, Document $child): Document => $database->updateDocument('children', 'c1', new Document($child->getArrayCopy()))],
-            'an update in a transaction' => [static fn (Database $database, Document $child): mixed => $database->withTransaction(static fn (): Document => $database->updateDocument('children', 'c1', $child))],
-            'a bulk update' => [static fn (Database $database, Document $child): int => $database->updateDocuments('children', new Document(['parent' => 'moved', 'token' => $child->getAttribute('token')]), [Query::equal('$id', ['c1'])])],
-            'an upsert' => [static fn (Database $database, Document $child): Document => $database->upsertDocument('children', $child)],
+            'a create' => [static fn (Database $database): Document => $database->createDocument('children', $created())],
+            'a bulk create' => [static fn (Database $database): int => $database->createDocuments('children', [$created()])],
+            'an update' => [static fn (Database $database): Document => $database->updateDocument('children', 'c1', $changed())],
+            'an update with what was read' => [static fn (Database $database): Document => $database->updateDocument('children', 'c1', $database->getDocument('children', 'c1'))],
+            'a bulk update' => [static fn (Database $database): int => $database->updateDocuments('children', $changed(), $queries)],
+            'an upsert' => [static fn (Database $database): Document => $database->upsertDocument('children', $created())],
+            'a bulk upsert' => [static fn (Database $database): int => $database->upsertDocuments('children', [$created()])],
+            'an increase' => [static fn (Database $database): Document => $database->increaseDocumentAttribute('children', 'c1', 'count')],
+            'a decrease' => [static fn (Database $database): Document => $database->decreaseDocumentAttribute('children', 'c1', 'count')],
+            'a delete' => [static fn (Database $database): bool => $database->deleteDocument('children', 'c1')],
+            'a bulk delete' => [static fn (Database $database): int => $database->deleteDocuments('children', $queries)],
+            'a write in a transaction' => [static fn (Database $database): mixed => $database->withTransaction(static function () use ($database, $changed): Document {
+                $database->updateDocument('plain', 'x', new Document(['name' => 'changed']));
+
+                return $database->updateDocument('children', 'c1', $changed());
+            })],
+            'a write in the filter of another write' => [static function (Database $database) use ($changed): Document {
+                Database::addFilter('children', static fn (mixed $value): Document => $database->updateDocument('children', 'c1', $changed()), static fn (): null => null);
+
+                return $database->createDocument('teams', new Document(['$id' => 'p3', 'name' => 'team']));
+            }],
         ];
     }
 
     /**
-     * @param  Closure(Database, Document): mixed  $write
+     * @param  Closure(Database): mixed  $write
      */
     #[DataProvider('writes')]
-    public function testAFilterWritesBackWhatItRead(Closure $write): void
+    public function testAFilterCannotWriteToACollectionWithEncryptedAttributes(Closure $write): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));
-        $this->embed(static function (Database $database) use ($write): array {
-            $child = $database->getDocument('children', 'c1');
-            $write($database, $child->setAttribute('parent', 'moved'));
+        $before = $this->rows();
+        $this->embed($write);
 
-            return [$database->getDocument('children', 'c1')];
-        });
+        try {
+            $this->database->getDocument('teams', 'p1');
+            $this->fail('The write must be refused');
+        } catch (DatabaseException $exception) {
+            $this->assertSame(self::REFUSED, $exception->getMessage());
+        }
+        $this->assertEquals($before, $this->rows());
 
-        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
-        $this->assertSame([], $this->store->fields(':teams:p1'));
-        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
-        $this->assertSame('moved', $row->getAttribute('parent'));
-        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+        // Once the read has ended, the collection can be written to again.
+        $this->database->updateDocument('children', 'c1', new Document(['parent' => 'moved', 'token' => 'new']));
+        $this->assertSame('new', $this->database->getDocument('children', 'c1')->getAttribute('token'));
     }
 
-    public function testAFilterWritesWhatItReadToAnotherDocument(): void
+    public function testAFilterCannotWriteInAChildCoroutine(): void
     {
-        $written = false;
-        $this->embed(static function (Database $database) use (&$written): array {
-            // The document it creates has the filter too.
-            if (! $written) {
-                $written = true;
-                $token = $database->getDocument('children', 'c1')->getAttribute('token');
-                $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token, 'codes' => ['new', $token]]));
-            }
-
-            return [];
-        });
-
-        $this->database->getDocument('teams', 'p1');
-        $row = $this->adapter->getDocument($this->database->getCollection('parents'), 'copy');
-        $wrapped = 'wrapped('.\base64_encode('child-one').')';
-        $this->assertSame($wrapped, $row->getAttribute('secret'));
-        $this->assertStringContainsString($wrapped, (string) \json_encode($row->getAttribute('codes'), JSON_UNESCAPED_SLASHES));
-    }
-
-    public function testAnEqualStoredValueIsDecodedAsWhereItIsWritten(): void
-    {
-        Database::addFilter('encrypt', static fn (mixed $value): string => 'same', static fn (mixed $value, Document $document): string => 'of '.$document->getId());
-        foreach (['c1', 'c2'] as $id) {
-            $this->database->updateDocument('children', $id, new Document(['token' => 'new']));
+        if (! \extension_loaded('swoole')) {
+            $this->markTestSkipped('Swoole is not loaded');
         }
 
-        $written = [];
-        $failure = '';
-        $this->embed(static function (Database $database) use (&$written, &$failure): array {
-            $database->find('children');
-            Database::addFilter('encrypt', static function (mixed $value) use (&$written): mixed {
-                $written[] = $value;
-
-                return $value;
-            }, static fn (mixed $value, Document $document): string => 'of '.$document->getId());
-            $database->updateDocument('children', 'c2', new Document(['$id' => 'c2', 'parent' => 'moved', 'token' => 'same']));
-            $database->updateDocument('children', 'c2', new Document(['parent' => 'moved again', 'token' => 'same']));
-            try {
-                $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => 'same']));
-            } catch (DatabaseException $exception) {
-                $failure = $exception->getMessage();
-            }
-
-            return [];
-        });
-        $this->database->getDocument('teams', 'p1');
-
-        $this->assertSame(['of c2', 'of c2'], $written);
-        $this->assertStringContainsString('decode it differently', $failure);
-        $this->assertTrue($this->database->getDocument('parents', 'copy')->isEmpty());
-    }
-
-    /**
-     * @param  Closure(Database, Document): mixed  $write
-     */
-    #[DataProvider('writes')]
-    public function testAValueThatIsStoredByAnotherDocumentIsDecodedOnce(Closure $write): void
-    {
-        $this->open(new SQLite(new PDO('sqlite::memory:')));
-        Database::addFilter(
-            'encrypt',
-            static fn (mixed $value): string => 'E:'.(\is_string($value) ? $value : ''),
-            static fn (mixed $value): mixed => \is_string($value) && \str_starts_with($value, 'E:') ? \substr($value, 2) : $value,
-        );
-        // What `c1` holds decoded is what `c2` holds as stored.
-        $this->database->updateDocument('children', 'c1', new Document(['token' => 'E:value']));
-        $this->database->updateDocument('children', 'c2', new Document(['token' => 'value']));
-
-        $this->embed(static function (Database $database) use ($write): array {
-            $database->getDocument('children', 'c2');
-            $write($database, $database->getDocument('children', 'c1')->setAttribute('parent', 'moved'));
-
-            return [];
-        });
-        $this->database->getDocument('teams', 'p1');
-
-        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
-        $this->assertSame('moved', $row->getAttribute('parent'));
-        $this->assertSame('E:E:value', $row->getAttribute('token'));
-    }
-
-    /**
-     * @return array<string, array{Closure(Database, callable(Document): void): mixed}>
-     */
-    public static function partialWrites(): array
-    {
-        return [
-            'a bulk update' => [static fn (Database $database, callable $onNext): int => $database->updateDocuments('children', new Document(['parent' => 'moved']), [Query::equal('$id', ['c1'])], onNext: $onNext)],
-            'an upsert' => [static fn (Database $database, callable $onNext): int => $database->upsertDocuments('children', [new Document(['$id' => 'c1', 'parent' => 'moved'])], onNext: $onNext)],
-            'an upsert in batches' => [static fn (Database $database, callable $onNext): int => $database->upsertDocuments('children', [new Document(['$id' => 'c1', 'parent' => 'moved']), new Document(['$id' => 'c3', 'parent' => 'moved'])], 1, $onNext)],
-        ];
-    }
-
-    /**
-     * @param  Closure(Database, callable(Document): void): mixed  $write
-     */
-    #[DataProvider('partialWrites')]
-    public function testAWriteInAFilterThatLeavesAnEncryptedValueOutKeepsIt(Closure $write): void
-    {
-        $this->open(new SQLite(new PDO('sqlite::memory:')));
-        $this->embed(static function (Database $database) use ($write): array {
-            $given = [];
-            $write($database, static function (Document $document) use (&$given): void {
-                if ($document->getId() === 'c1') {
-                    $given[] = $document;
+        $message = null;
+        $before = $this->rows();
+        $this->embed(static function (Database $database) use (&$message): null {
+            $done = new Channel(1);
+            Coroutine::create(static function () use ($database, $done): void {
+                try {
+                    $database->updateDocument('children', 'c1', new Document(['parent' => 'moved']));
+                    $done->push('written');
+                } catch (DatabaseException $exception) {
+                    $done->push($exception->getMessage());
                 }
             });
+            $message = $done->pop(5);
 
-            return $given;
+            return null;
+        });
+        run(function (): void {
+            $this->database->getDocument('teams', 'p1');
         });
 
-        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
-        $this->assertSame([], $this->store->fields(':teams:p1'));
-        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
-        $this->assertSame('moved', $row->getAttribute('parent'));
-        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+        $this->assertSame(self::REFUSED, $message);
+        $this->assertEquals($before, $this->rows());
+    }
+
+    public function testAFilterWritesToACollectionWithoutEncryptedAttributes(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->embed(static function (Database $database): mixed {
+            $database->updateDocument('plain', 'x', new Document(['name' => 'changed']));
+
+            return $database->withTransaction(static function () use ($database): array {
+                $database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'new']));
+
+                return $database->find('children');
+            });
+        });
+
+        $this->assertSame(['child-one', 'child-two'], self::tokens($this->database->getDocument('teams', 'p1')));
+        $this->assertSame('changed', $this->database->getDocument('plain', 'x')->getAttribute('name'));
+        $this->assertSame('new', $this->database->getDocument('plain', 'y')->getAttribute('name'));
+        $this->assertStringNotContainsString('child-one', $this->json('teams', 'p1'));
     }
 
     public function testADocumentThatEmbedsItselfIsDecoded(): void
@@ -732,93 +687,6 @@ class StoredValueCacheTest extends TestCase
         [$document] = $this->database->find('parents');
         $this->assertSame($theirs, $document->getAttribute('children'));
         $this->assertSame('own-value', $document->getAttribute('secret'));
-    }
-
-    public function testAWriteBackDoesNotTakeAnArrayForADocument(): void
-    {
-        $theirs = ['$collection' => 'external', '$permissions' => [7]];
-        $given = [];
-        $reading = false;
-        $this->embed(static function (Database $database) use ($theirs, &$given, &$reading): array {
-            // The document it reads has the filter too.
-            if ($reading) {
-                return $theirs;
-            }
-            $reading = true;
-            Database::addFilter('encrypt', static fn (mixed $value): mixed => $value, static function (mixed $value, Document $document) use (&$given): mixed {
-                $given[] = $document->getAttribute('children');
-
-                return $value;
-            });
-            [$parent] = $database->find('parents');
-            $database->createDocument('children', new Document(['$id' => 'c3', 'token' => $parent->getAttribute('secret')]));
-
-            return [];
-        });
-
-        $this->database->getDocument('teams', 'p1');
-        $this->assertContains($theirs, $given);
-        $this->assertFalse($this->database->getDocument('children', 'c3')->isEmpty());
-    }
-
-    public function testAWriteInAnEncodeFilterWritesBackWhatWasRead(): void
-    {
-        $this->open(new SQLite(new PDO('sqlite::memory:')));
-        $this->embed(static function (Database $database): array {
-            $token = $database->getDocument('children', 'c1')->getAttribute('token');
-            $written = false;
-            Database::addFilter('encrypt', static function (mixed $value) use ($database, $token, &$written): string {
-                if (! $written) {
-                    $written = true;
-                    $database->updateDocument('children', 'c1', new Document(['parent' => 'moved', 'token' => $token]));
-                }
-
-                return 'wrapped('.\base64_encode(\is_string($value) ? $value : '').')';
-            }, static fn (mixed $value): mixed => \is_string($value) ? \base64_decode(\substr($value, 8, -1)) : $value);
-            $database->updateDocument('children', 'c2', new Document(['token' => 'new']));
-
-            return [];
-        });
-        $this->database->getDocument('teams', 'p1');
-
-        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
-        $this->assertSame('moved', $row->getAttribute('parent'));
-        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
-    }
-
-    public function testAValueIsDecodedAsItsDocumentWasRead(): void
-    {
-        $this->database->setDocumentType('children', MappedDocument::class);
-        $secret = null;
-        $this->embed(static function (Database $database) use (&$secret): array {
-            // The document it creates has the filter too.
-            if ($secret !== null) {
-                return [];
-            }
-            Database::addFilter('encrypt', static function (mixed $value) use (&$secret): mixed {
-                $secret ??= $value;
-
-                return $value;
-            }, static fn (mixed $value, Document $document): string => $document::class.' '.$document->getId().' '.($document instanceof MappedDocument ? $document->builtAs : ''));
-            $child = $database->getDocument('children', 'c1');
-            $token = $child->getAttribute('token');
-            $child->setAttribute('$id', 'renamed');
-            $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token]));
-
-            return [];
-        });
-        $this->database->getDocument('teams', 'p1');
-
-        $this->assertSame(MappedDocument::class.' c1 c1', $secret);
-    }
-
-    public function testAFilterThatWritesNothingNewDoesNotUpdate(): void
-    {
-        $before = $this->database->getDocument('children', 'c1')->getUpdatedAt();
-        $this->embed(static fn (Database $database): Document => $database->updateDocument('children', 'c1', $database->getDocument('children', 'c1')));
-
-        $this->database->getDocument('teams', 'p1');
-        $this->assertSame($before, $this->database->getDocument('children', 'c1')->getUpdatedAt());
     }
 
     public function testAValueAnotherFilterReplacedIsKeptAndNotCached(): void

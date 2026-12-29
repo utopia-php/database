@@ -2339,15 +2339,15 @@ class Database
     }
 
     /**
-     * Whether one of the filters is the application's, so may return documents it read. One that replaces a built-in
-     * filter is: only the built-in ones are declared in this file.
+     * Whether one of the filters is the application's, so may return documents it read. One that replaces the
+     * decode of a built-in filter is: only the built-in ones are declared in this file. A signature ends with the decode.
      *
      * @param  list<string>  $filters
      */
     private static function canReturnDocuments(array $filters): bool
     {
         foreach ($filters as $filter) {
-            if (Filter::tryFrom($filter) === null || ! \str_starts_with(self::$filters[$filter]['signature'] ?? '', __FILE__.':')) {
+            if (Filter::tryFrom($filter) === null || ! \str_contains(self::$filters[$filter]['signature'] ?? '', ':'.__FILE__.':')) {
                 return true;
             }
         }

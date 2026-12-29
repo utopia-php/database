@@ -6,6 +6,7 @@ use ArrayObject;
 use Closure;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Swoole\Coroutine;
@@ -766,11 +767,13 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame(3, $audits());
     }
 
-    public function testWhatAReplacedBuiltInFilterEmbedsIsCachedAsStored(): void
+    #[TestWith([false], 'both callbacks')]
+    #[TestWith([true], 'the decode only')]
+    public function testWhatAReplacedBuiltInFilterEmbedsIsCachedAsStored(bool $keepsEncode): void
     {
         Database::addFilter(
             'linestring',
-            static fn (mixed $value): null => null,
+            $keepsEncode ? FilterRegistry::filters()['linestring']['encode'] : static fn (mixed $value): null => null,
             static fn (mixed $value, Document $document, Database $database): array => [$database->getDocument('children', 'c1')],
         );
         $this->database->createCollection(Collection::create('replaced', attributes: [

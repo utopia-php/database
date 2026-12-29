@@ -287,7 +287,7 @@ trait EncryptedReadTests
         $stored = $redis->hGetAll(\strtolower($database->getCacheKeys($collection, $id)[1]));
         $entries = [];
         foreach (\is_array($stored) ? $stored : [] as $field => $entry) {
-            if (\is_string($entry) && \preg_match('/^[0-9a-f]{32}$/', (string) $field) === 1) {
+            if (\preg_match('/^[0-9a-f]{32}$/', (string) $field) === 1) {
                 $entries[(string) $field] = $entry;
             }
         }
@@ -405,9 +405,10 @@ trait EncryptedReadTests
             $writes['upsert'] = static fn (Database $database): mixed => $database->upsertDocument($collection, $created());
             $writes['bulk upsert'] = static fn (Database $database): mixed => $database->upsertDocuments($collection, [$created()]);
         }
+        /** @var (Closure(Database): mixed)|null $write */
         $write = null;
         $this->createEmbeddingCollection($database, $teams, static function (Database $database) use (&$write): null {
-            if ($write instanceof Closure) {
+            if ($write !== null) {
                 $write($database);
             }
 

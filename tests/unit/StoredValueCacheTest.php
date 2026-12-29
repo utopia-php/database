@@ -596,9 +596,14 @@ class StoredValueCacheTest extends TestCase
 
     public function testAFilterWritesWhatItReadToAnotherDocument(): void
     {
-        $this->embed(static function (Database $database): array {
-            $token = $database->getDocument('children', 'c1')->getAttribute('token');
-            $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token, 'codes' => ['new', $token]]));
+        $written = false;
+        $this->embed(static function (Database $database) use (&$written): array {
+            // The document it creates has the filter too.
+            if (! $written) {
+                $written = true;
+                $token = $database->getDocument('children', 'c1')->getAttribute('token');
+                $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token, 'codes' => ['new', $token]]));
+            }
 
             return [];
         });

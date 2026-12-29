@@ -80,25 +80,32 @@ final class Encrypted
     }
 
     /**
-     * Where a value was read as stored, null when it was not.
+     * Where a value was read as stored: only at an attribute of a document when it was read there, else everywhere.
      *
-     * @return array{collection: string, document: Document, attribute: string, filters: list<string>}|null
+     * @return list<array{collection: string, document: Document, attribute: string, filters: list<string>}>
      */
-    public function sourceOf(string $value): ?array
+    public function sourcesOf(string $value, string $collection, string $id, string $attribute): array
     {
-        foreach ($this->values as $collection => $documents) {
-            foreach ($documents as $attributes) {
+        $sources = [];
+        foreach ($this->values as $name => $documents) {
+            foreach ($documents as $document => $attributes) {
                 foreach ($attributes as $key => $reads) {
-                    foreach ($reads as ['document' => $document, 'stored' => $stored, 'filters' => $filters]) {
-                        if ($stored === $value || (\is_array($stored) && \in_array($value, $stored, true))) {
-                            return ['collection' => $collection, 'document' => $document, 'attribute' => $key, 'filters' => $filters];
+                    foreach ($reads as $read) {
+                        if ($read['stored'] !== $value && ! (\is_array($read['stored']) && \in_array($value, $read['stored'], true))) {
+                            continue;
                         }
+                        $source = ['collection' => $name, 'document' => $read['document'], 'attribute' => $key, 'filters' => $read['filters']];
+                        if ([(string) $name, (string) $document, (string) $key] === [$collection, $id, $attribute]) {
+                            return [$source];
+                        }
+                        $sources[] = $source;
+                        break;
                     }
                 }
             }
         }
 
-        return null;
+        return $sources;
     }
 
     /**

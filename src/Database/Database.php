@@ -2118,10 +2118,13 @@ class Database
             $nodes = $attribute->array && \is_array($value) ? $value : [$value];
             $found = false;
             foreach ($nodes as $index => $node) {
-                $source = \is_string($node) ? $encrypted->sourceOf($node) : null;
-                if ($source !== null) {
+                $sources = \is_string($node) ? $encrypted->sourcesOf($node, $collection->getId(), $document->getId(), $attribute->key) : [];
+                foreach ($sources as $position => $source) {
                     $encrypted->preventCaching();
                     [$decoded] = $this->deferral()->with(null, fn (): array => $this->decodeNodes($source['filters'], [$node], $source['document'], $source['attribute'], $source['collection']));
+                    if ($position > 0 && \serialize($decoded[0]) !== \serialize($nodes[$index])) {
+                        throw new DatabaseException("The value for attribute \"{$attribute->key}\" was read from several documents that decode it differently.");
+                    }
                     $nodes[$index] = $decoded[0];
                     $found = true;
                 }

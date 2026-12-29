@@ -16,6 +16,7 @@ use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
+use Utopia\Database\Exception as DatabaseException;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
@@ -578,6 +579,7 @@ class StoredValueCacheTest extends TestCase
     #[DataProvider('writes')]
     public function testAFilterWritesBackWhatItRead(Closure $write): void
     {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
         $this->embed(static function (Database $database) use ($write): array {
             $child = $database->getDocument('children', 'c1');
             $write($database, $child->setAttribute('parent', 'moved'));
@@ -602,9 +604,42 @@ class StoredValueCacheTest extends TestCase
         });
 
         $this->database->getDocument('teams', 'p1');
-        $copy = $this->database->getDocument('parents', 'copy');
-        $this->assertSame('child-one', $copy->getAttribute('secret'));
-        $this->assertSame(['new', 'child-one'], $copy->getAttribute('codes'));
+        $row = $this->adapter->getDocument($this->database->getCollection('parents'), 'copy');
+        $wrapped = 'wrapped('.\base64_encode('child-one').')';
+        $this->assertSame($wrapped, $row->getAttribute('secret'));
+        $this->assertStringContainsString($wrapped, (string) \json_encode($row->getAttribute('codes'), JSON_UNESCAPED_SLASHES));
+    }
+
+    public function testAnEqualStoredValueIsDecodedAsWhereItIsWritten(): void
+    {
+        Database::addFilter('encrypt', static fn (mixed $value): string => 'same', static fn (mixed $value, Document $document): string => 'of '.$document->getId());
+        foreach (['c1', 'c2'] as $id) {
+            $this->database->updateDocument('children', $id, new Document(['token' => 'new']));
+        }
+
+        $written = [];
+        $failure = '';
+        $this->embed(static function (Database $database) use (&$written, &$failure): array {
+            $database->find('children');
+            Database::addFilter('encrypt', static function (mixed $value) use (&$written): mixed {
+                $written[] = $value;
+
+                return $value;
+            }, static fn (mixed $value, Document $document): string => 'of '.$document->getId());
+            $database->updateDocument('children', 'c2', new Document(['$id' => 'c2', 'parent' => 'moved', 'token' => 'same']));
+            try {
+                $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => 'same']));
+            } catch (DatabaseException $exception) {
+                $failure = $exception->getMessage();
+            }
+
+            return [];
+        });
+        $this->database->getDocument('teams', 'p1');
+
+        $this->assertSame(['of c2'], $written);
+        $this->assertStringContainsString('decode it differently', $failure);
+        $this->assertTrue($this->database->getDocument('parents', 'copy')->isEmpty());
     }
 
     public function testAFilterThatWritesNothingNewDoesNotUpdate(): void

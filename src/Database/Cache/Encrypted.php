@@ -50,8 +50,14 @@ final class Encrypted
      */
     public function keep(Document $document, string $collection, array $attributes): void
     {
+        if ($attributes === []) {
+            return;
+        }
+
+        // As it was read: what a filter does to it later does not change how the value decodes.
+        $source = clone $document;
         foreach ($attributes as $key => $attribute) {
-            $this->values[$collection][$document->getId()][$key][] = ['document' => $document, 'stored' => $document->getAttribute($key), ...$attribute];
+            $this->values[$collection][$document->getId()][$key][] = ['document' => $source, 'stored' => $document->getAttribute($key), ...$attribute];
         }
     }
 

@@ -1916,7 +1916,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
-        $this->decodeReadAsStored($collection, $document);
+        $this->decodeReadAsStored($collection, $document, $id);
         $preparation = $this->nestedPreparation(lock: true);
         $newUpdatedAt = $document->getUpdatedAt();
         $hasOperators = false;
@@ -2129,7 +2129,7 @@ trait Documents
             }
 
             $undecoded = self::undecoded($document, $old);
-            $document = $this->encode($collection, $document)->setAttributes($undecoded);
+            $document = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
 
             if ($this->validation()->get()) {
                 $structureValidator = new Structure(
@@ -2300,8 +2300,9 @@ trait Documents
         $updatedAt = $updates->getUpdatedAt();
         $updates[Document::UPDATED_AT] = ($updatedAt === null || ! $this->datePreservation()->get()) ? DateTime::now() : $updatedAt;
 
+        $this->decodeReadAsStored($collection, $updates, '');
         $decodedUpdates = clone $updates;
-        $updates = $this->encode(
+        $updates = $this->encodeDecoded(
             $collection,
             $updates,
             applyDefaults: false
@@ -2415,7 +2416,7 @@ trait Documents
                     $undecoded = self::undecoded($new, $document);
                     $document = $new;
 
-                    $encoded = $this->encode($collection, $document)->setAttributes($undecoded);
+                    $encoded = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
                     $batch[$index] = $this->castBefore($collection, $encoded);
                 }
 
@@ -2667,7 +2668,7 @@ trait Documents
             if ($document->getId() === '') {
                 $document->setAttribute(Document::ID, Id::unique());
             }
-            $this->decodeReadAsStored($collection, $document);
+            $this->decodeReadAsStored($collection, $document, $document->getId());
         }
         $given = $documents;
         $hasRelationships = self::relationshipAttributes($collection) !== [];
@@ -3224,7 +3225,7 @@ trait Documents
         }
 
         $undecoded = self::undecoded($document, $row);
-        $document = $this->encode($collection, $document)->setAttributes($undecoded);
+        $document = $this->encodeDecoded($collection, $document)->setAttributes($undecoded);
 
         if ($this->validation()->get()) {
             $validator = new Structure(

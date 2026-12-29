@@ -1912,7 +1912,7 @@ class Database
      */
     public function encode(Document $collection, Document $document, bool $applyDefaults = true): Document
     {
-        $this->decodeReadAsStored($collection, $document);
+        $this->decodeReadAsStored($collection, $document, $document->getId());
         $known = [];
 
         foreach (Collection::fromDocument($collection)->attributesWith($this->internalAttributes()) as $attribute) {
@@ -2100,9 +2100,11 @@ class Database
      * Decode, in place, what a document to write holds as stored because a running filter read it so. The write would
      * encode it once more, and see it as a change.
      *
+     * @param  string  $id  The document written to
+     *
      * @throws DatabaseException
      */
-    private function decodeReadAsStored(Document $collection, Document $document): void
+    private function decodeReadAsStored(Document $collection, Document $document, string $id): void
     {
         $encrypted = $this->deferral()->get() ?? $this->readAsStored()->get();
         if ($encrypted === null) {
@@ -2118,7 +2120,7 @@ class Database
             $nodes = $attribute->array && \is_array($value) ? $value : [$value];
             $found = false;
             foreach ($nodes as $index => $node) {
-                $sources = \is_string($node) ? $encrypted->sourcesOf($node, $collection->getId(), $document->getId(), $attribute->key) : [];
+                $sources = \is_string($node) ? $encrypted->sourcesOf($node, $collection->getId(), $id, $attribute->key) : [];
                 foreach ($sources as $position => $source) {
                     $encrypted->preventCaching();
                     [$decoded] = $this->deferral()->with(null, fn (): array => $this->decodeNodes($source['filters'], [$node], $source['document'], $source['attribute'], $source['collection']));
@@ -2133,6 +2135,21 @@ class Database
                 $document->setAttribute($attribute->key, $attribute->array && \is_array($value) ? $nodes : $nodes[0]);
             }
         }
+    }
+
+    /**
+     * Encode a document {@see decodeReadAsStored()} was called for. A second pass could take a decoded value for the
+     * stored one of another document.
+     *
+     * @throws DatabaseException
+     */
+    private function encodeDecoded(Document $collection, Document $document, bool $applyDefaults = true): Document
+    {
+        $encode = fn (): Document => $this->encode($collection, $document, $applyDefaults);
+
+        return ($this->deferral()->get() ?? $this->readAsStored()->get()) === null
+            ? $encode()
+            : $this->deferral()->with(null, fn (): Document => $this->readAsStored()->with(null, $encode));
     }
 
     /**

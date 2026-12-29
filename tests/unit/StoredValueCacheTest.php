@@ -633,6 +633,7 @@ class StoredValueCacheTest extends TestCase
                 return $value;
             }, static fn (mixed $value, Document $document): string => 'of '.$document->getId());
             $database->updateDocument('children', 'c2', new Document(['$id' => 'c2', 'parent' => 'moved', 'token' => 'same']));
+            $database->updateDocument('children', 'c2', new Document(['parent' => 'moved again', 'token' => 'same']));
             try {
                 $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => 'same']));
             } catch (DatabaseException $exception) {
@@ -643,9 +644,63 @@ class StoredValueCacheTest extends TestCase
         });
         $this->database->getDocument('teams', 'p1');
 
-        $this->assertSame(['of c2'], $written);
+        $this->assertSame(['of c2', 'of c2'], $written);
         $this->assertStringContainsString('decode it differently', $failure);
         $this->assertTrue($this->database->getDocument('parents', 'copy')->isEmpty());
+    }
+
+    /**
+     * @param  Closure(Database, Document): mixed  $write
+     */
+    #[DataProvider('writes')]
+    public function testAValueThatIsStoredByAnotherDocumentIsDecodedOnce(Closure $write): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        Database::addFilter(
+            'encrypt',
+            static fn (mixed $value): string => 'E:'.(\is_string($value) ? $value : ''),
+            static fn (mixed $value): mixed => \is_string($value) && \str_starts_with($value, 'E:') ? \substr($value, 2) : $value,
+        );
+        // What `c1` holds decoded is what `c2` holds as stored.
+        $this->database->updateDocument('children', 'c1', new Document(['token' => 'E:value']));
+        $this->database->updateDocument('children', 'c2', new Document(['token' => 'value']));
+
+        $this->embed(static function (Database $database) use ($write): array {
+            $database->getDocument('children', 'c2');
+            $write($database, $database->getDocument('children', 'c1')->setAttribute('parent', 'moved'));
+
+            return [];
+        });
+        $this->database->getDocument('teams', 'p1');
+
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $this->assertSame('moved', $row->getAttribute('parent'));
+        $this->assertSame('E:E:value', $row->getAttribute('token'));
+    }
+
+    public function testAValueIsDecodedAsItsDocumentWasRead(): void
+    {
+        $secret = null;
+        $this->embed(static function (Database $database) use (&$secret): array {
+            // The document it creates has the filter too.
+            if ($secret !== null) {
+                return [];
+            }
+            Database::addFilter('encrypt', static function (mixed $value) use (&$secret): mixed {
+                $secret ??= $value;
+
+                return $value;
+            }, static fn (mixed $value, Document $document): string => 'of '.$document->getId());
+            $child = $database->getDocument('children', 'c1');
+            $token = $child->getAttribute('token');
+            $child->setAttribute('$id', 'renamed');
+            $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token]));
+
+            return [];
+        });
+        $this->database->getDocument('teams', 'p1');
+
+        $this->assertSame('of c1', $secret);
     }
 
     public function testAFilterThatWritesNothingNewDoesNotUpdate(): void

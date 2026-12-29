@@ -21,8 +21,8 @@
   read, after the permission check. So do the rows a filter embeds. While the filters of a document run, the documents
   they read from the same `Database` hold these values as stored; they are decoded once all of its filters have run.
 - Every document is cached under a new field, so the first read of each after an upgrade is a miss.
-- `withCache()` no longer caches a result whose callback decoded an attribute with the `encrypt` filter, nor inside a
-  filter. Its entries have a new key, so each is read again once.
+- `withCache()` no longer caches a result whose callback decoded an attribute with the `encrypt` filter, through any
+  `Database`, nor inside a filter. Its entries have a new key, so each is read again once.
 
 ## 10.6.6
 

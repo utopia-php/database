@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Swoole\Coroutine;
+use Swoole\Coroutine\Channel;
 use Utopia\Cache\Cache;
 use Utopia\Database\Adapter;
 use Utopia\Database\Adapter\Memory;
@@ -736,6 +737,64 @@ class StoredValueCacheTest extends TestCase
 
         $this->database->withCache('plain', fn (): Document => $this->database->getDocument('plain', 'x'));
         $this->assertStringContainsString('plain-value', $this->store->all('plain#'));
+    }
+
+    public function testACallerOwnedCacheHoldsNoEncryptedValueReadThroughAnotherHandle(): void
+    {
+        $other = $this->handle();
+        foreach (['parents', 'teams'] as $name) {
+            $this->database->withCache($name, static fn (): Document => $other->getDocument($name, 'p1'));
+            $this->assertSame('', $this->store->all($name.'#'), $name);
+        }
+    }
+
+    public function testCallerOwnedCachesOfOtherCoroutinesAreApart(): void
+    {
+        if (! \extension_loaded('swoole')) {
+            $this->markTestSkipped('Swoole is not loaded');
+        }
+
+        // Each through a handle of its own. `early` decodes while `plain` is open, `late` once `plain` has ended.
+        $read = function (string $key, string $collection, string $id, float $before, float $after): void {
+            $this->handle()->withCache($key, function () use ($collection, $id, $before, $after): Document {
+                Coroutine::sleep($before);
+                $document = $this->handle()->getDocument($collection, $id);
+                Coroutine::sleep($after);
+
+                return $document;
+            });
+        };
+        run(static function () use ($read): void {
+            Coroutine::create($read, 'late', 'children', 'c1', 0.12, 0.001);
+            Coroutine::create($read, 'plain', 'plain', 'x', 0.001, 0.06);
+            Coroutine::create($read, 'early', 'children', 'c2', 0.03, 0.06);
+        });
+
+        $this->assertStringContainsString('plain-value', $this->store->all('plain#'));
+        $this->assertSame('', $this->store->all('early#'));
+        $this->assertSame('', $this->store->all('late#'));
+    }
+
+    public function testACallerOwnedCacheHoldsNoEncryptedValueReadInAChildCoroutine(): void
+    {
+        if (! \extension_loaded('swoole')) {
+            $this->markTestSkipped('Swoole is not loaded');
+        }
+
+        $token = null;
+        run(function () use (&$token): void {
+            $token = $this->database->withCache('child', function (): mixed {
+                $results = new Channel(1);
+                Coroutine::create(function () use ($results): void {
+                    $results->push($this->handle()->getDocument('children', 'c1')->getAttribute('token'));
+                });
+
+                return $results->pop();
+            });
+        });
+
+        $this->assertSame('child-one', $token);
+        $this->assertSame('', $this->store->all('child#'));
     }
 
     public function testACallerOwnedCacheIsNotUsedInsideAFilter(): void

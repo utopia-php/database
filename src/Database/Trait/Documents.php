@@ -4844,8 +4844,8 @@ trait Documents
             return $callback();
         }
 
-        $reads = $this->decryptedReads()->get() ?? new Encrypted();
-        $callbackValue = $this->decryptedReads()->with($reads, $callback);
+        $reads = self::decryptedReads()->get() ?? new Encrypted();
+        $callbackValue = self::decryptedReads()->with($reads, $callback);
 
         if ($callbackValue !== false && $reads->isCacheable()) {
             try {

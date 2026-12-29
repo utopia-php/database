@@ -2136,24 +2136,25 @@ class Database
     }
 
     /**
-     * Told when the callback of a withCache() decodes encrypted values, null outside one.
+     * Told when the callback of a withCache() decodes encrypted values, null outside one. Shared by every database, as
+     * the callback may read through another one; each coroutine has its own.
      *
      * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
      */
-    private ?Value $decryptedReads = null;
+    private static ?Value $decryptedReads = null;
 
     /**
      * @return Value<\Utopia\Database\Cache\Encrypted|null>
      */
-    private function decryptedReads(): Value
+    private static function decryptedReads(): Value
     {
-        if ($this->decryptedReads === null) {
+        if (self::$decryptedReads === null) {
             /** @var Value<\Utopia\Database\Cache\Encrypted|null> $decryptedReads */
             $decryptedReads = new Value(null);
-            $this->decryptedReads = $decryptedReads;
+            self::$decryptedReads = $decryptedReads;
         }
 
-        return $this->decryptedReads;
+        return self::$decryptedReads;
     }
 
     /**
@@ -2355,7 +2356,7 @@ class Database
     private function decrypt(Document $document, array $places, string $collection): Document
     {
         if ($places !== []) {
-            $this->decryptedReads()->get()?->preventCaching();
+            self::decryptedReads()->get()?->preventCaching();
         }
 
         /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */

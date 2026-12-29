@@ -4705,7 +4705,8 @@ trait Documents
 
     /**
      * Execute a callback behind a version-protected cache-aside lookup. Documents of a collection with an `encrypt`
-     * attribute, or that embed such documents, are not cached: the callback gets their values decoded.
+     * attribute, or that embed such documents, are not cached: the callback gets their values decoded. Nor is a result
+     * whose callback read encrypted values through a join.
      *
      * @template T
      * @param  callable(): T  $callback
@@ -4756,7 +4757,8 @@ trait Documents
                 ? $cached['value']
                 : false;
 
-            if ($cachedValue !== false) {
+            // Saved by a version that cached decoded values.
+            if ($cachedValue !== false && ! $this->hasEncrypted($cachedValue)) {
                 $decoded = $cachedValue;
                 $collectionId = $cached['collection'] ?? null;
 
@@ -4783,12 +4785,6 @@ trait Documents
 
                             foreach ($payload as $item) {
                                 if (! \is_array($item)) {
-                                    $decoded = false;
-                                    break;
-                                }
-
-                                // Saved by a version that cached decoded values.
-                                if ($this->hasEncrypted($item)) {
                                     $decoded = false;
                                     break;
                                 }
@@ -4847,9 +4843,10 @@ trait Documents
             return $callback();
         }
 
-        $callbackValue = $callback();
+        $joined = new Encrypted();
+        $callbackValue = $this->joinedReads()->with($joined, $callback);
 
-        if ($callbackValue !== false) {
+        if ($callbackValue !== false && $joined->isCacheable()) {
             try {
                 $encoded = $this->encodeCacheValue($callbackValue);
 

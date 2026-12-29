@@ -594,6 +594,8 @@ class StoredValueCacheTest extends TestCase
         self::$decoded = [];
 
         $this->assertSame('default 0', $this->database->getDocument('parents', 'p3')->getAttribute('secret'));
+        $this->replaceEntry('parents', 'p3', [...$this->entry('parents', 'p3'), 'encrypted' => []]);
+        $this->assertSame('default 0', $this->database->getDocument('parents', 'p3')->getAttribute('secret'));
         self::$decoded[] = 'changed';
         $this->assertSame('default 1', $this->database->getDocument('parents', 'p3')->getAttribute('secret'));
     }
@@ -609,6 +611,39 @@ class StoredValueCacheTest extends TestCase
 
         $this->database->withCache('plain', fn (): Document => $this->database->getDocument('plain', 'x'));
         $this->assertStringContainsString('plain-value', $this->store->all('plain#'));
+    }
+
+    public function testACallerOwnedCacheOfAnotherVersionIsNotServed(): void
+    {
+        $this->database->withCache('own', fn (): array => ['a' => 1]);
+        [$key] = $this->store->keys('own#');
+        $child = ['$id' => 'c1', '$collection' => 'children', 'token' => 'older-value'];
+
+        foreach ([['value' => $child], ['collection' => 'children', 'type' => 'documents', 'value' => [$child]]] as $entry) {
+            $this->store->save($key, $entry, '');
+            self::$decoded = [];
+            $this->database->withCache('own', static function (): string {
+                self::$decoded[] = 'read again';
+
+                return 'fresh';
+            });
+            $this->assertSame(['read again'], self::decoded());
+        }
+    }
+
+    public function testACallerOwnedCacheHoldsNoJoinedEncryptedValue(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'p1']));
+
+        foreach (['parent' => true, 'token' => false] as $attribute => $cached) {
+            $rows = $this->database->withCache('joined-'.$attribute, fn (): array => $this->database->find('plain', [
+                Query::join('children', 'child', [Query::on('name', 'child.parent')]),
+                Query::select(['$id', 'child.'.$attribute]),
+            ]));
+            $this->assertCount(2, $rows);
+            $this->assertSame($cached, $this->store->all('joined-'.$attribute.'#') !== '', $attribute);
+        }
     }
 
     public function testAValueThatCannotBeDecodedIsKeptByAnUpdate(): void

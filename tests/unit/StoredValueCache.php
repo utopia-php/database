@@ -41,6 +41,24 @@ final class StoredValueCache extends HashAwareMemoryCache
     }
 
     /**
+     * The keys of the values saved under the keys starting so.
+     *
+     * @return list<string>
+     */
+    public function keys(string $prefix): array
+    {
+        $keys = [];
+        foreach (\array_keys($this->store) as $stored) {
+            [$key] = \explode("\0", (string) $stored);
+            if (\str_starts_with($key, $prefix) && ! \str_contains($key, '#epoch')) {
+                $keys[] = $key;
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
      * Everything saved under the keys starting so.
      */
     public function all(string $prefix): string

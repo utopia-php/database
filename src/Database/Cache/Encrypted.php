@@ -266,7 +266,7 @@ final class Encrypted
         }
 
         foreach ($expected as $key) {
-            if (! isset($own[$key]) && ($document[$key] ?? []) !== []) {
+            if (! isset($own[$key]) && \array_key_exists($key, $document) && $document[$key] !== []) {
                 return null;
             }
         }

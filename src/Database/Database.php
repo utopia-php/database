@@ -2075,6 +2075,27 @@ class Database
     }
 
     /**
+     * Told when a callback of withCache() reads encrypted values through a join, null outside one.
+     *
+     * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
+     */
+    private ?Value $joinedReads = null;
+
+    /**
+     * @return Value<\Utopia\Database\Cache\Encrypted|null>
+     */
+    private function joinedReads(): Value
+    {
+        if ($this->joinedReads === null) {
+            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $joinedReads */
+            $joinedReads = new Value(null);
+            $this->joinedReads = $joinedReads;
+        }
+
+        return $this->joinedReads;
+    }
+
+    /**
      * Decode a document in place but for the values of `encrypt` filters, in what its filters read too. Returns its own
      * attributes left as stored, and the names of the ones an application's filter decoded, which may embed others.
      *
@@ -2349,6 +2370,12 @@ class Database
             $joined = $this->castAfterDocument($collection, $joined);
             $joined = $this->casting($collection, $joined);
             $joined = $this->decode($collection, $joined, $keys);
+
+            foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+                if (\in_array($attribute->key, $keys, true) && \in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true)) {
+                    $this->joinedReads()->get()?->preventCaching();
+                }
+            }
 
             foreach ($keys as $key) {
                 $document->setAttribute($alias.'.'.$key, $joined->getAttribute($key));

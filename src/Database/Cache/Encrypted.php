@@ -103,7 +103,10 @@ final class Encrypted
                         if ($read['stored'] !== $value && ! (\is_array($read['stored']) && \in_array($value, $read['stored'], true))) {
                             continue;
                         }
-                        $source = ['collection' => $name, 'document' => $read['class']::fromArray($read['row']), 'attribute' => $key, 'filters' => $read['filters']];
+                        // Set after it is built, which would take an array that names a collection for a document.
+                        $source = $read['class']::fromArray([]);
+                        $source->exchangeArray($read['row']);
+                        $source = ['collection' => $name, 'document' => $source, 'attribute' => $key, 'filters' => $read['filters']];
                         if ([(string) $name, (string) $document, (string) $key] === [$collection, $id, $attribute]) {
                             return [$source];
                         }

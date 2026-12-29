@@ -734,6 +734,33 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('own-value', $document->getAttribute('secret'));
     }
 
+    public function testAWriteBackDoesNotTakeAnArrayForADocument(): void
+    {
+        $theirs = ['$collection' => 'external', '$permissions' => [7]];
+        $given = [];
+        $reading = false;
+        $this->embed(static function (Database $database) use ($theirs, &$given, &$reading): array {
+            // The document it reads has the filter too.
+            if ($reading) {
+                return $theirs;
+            }
+            $reading = true;
+            Database::addFilter('encrypt', static fn (mixed $value): mixed => $value, static function (mixed $value, Document $document) use (&$given): mixed {
+                $given[] = $document->getAttribute('children');
+
+                return $value;
+            });
+            [$parent] = $database->find('parents');
+            $database->createDocument('children', new Document(['$id' => 'c3', 'token' => $parent->getAttribute('secret')]));
+
+            return [];
+        });
+
+        $this->database->getDocument('teams', 'p1');
+        $this->assertContains($theirs, $given);
+        $this->assertFalse($this->database->getDocument('children', 'c3')->isEmpty());
+    }
+
     public function testAWriteInAnEncodeFilterWritesBackWhatWasRead(): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));

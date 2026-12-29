@@ -856,7 +856,7 @@ trait Documents
                 }
             }
 
-            $outer = $this->deferral()->get();
+            $outer = $this->deferredTo();
             if ($outer === null) {
                 $this->decrypt($document, $encryptedPlaces, $collection->getId());
             } else {
@@ -984,7 +984,7 @@ trait Documents
         }
 
         $document = $this->casting($collection, $document);
-        $outer = $this->deferral()->get();
+        $outer = $this->deferredTo();
         $encrypted = $outer ?? new Encrypted();
         $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
         $copy = null;
@@ -4732,7 +4732,7 @@ trait Documents
         ?string $hash = '',
     ): mixed {
         // A running filter reads encrypted values as stored, and a cached result would not say which these are.
-        if ($hash === null || $this->deferral()->get() !== null || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
+        if ($hash === null || $this->deferredTo() !== null || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
             return $callback();
         }
 

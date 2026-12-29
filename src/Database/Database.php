@@ -1818,7 +1818,8 @@ class Database
      * their `encrypt` values as stored: these are decoded in what the filters returned, where a value is still under
      * its attribute in a document or an array with the `$collection` and `$id` it was read with. They cannot write to
      * a collection that has such an attribute, nor page by one with a cursor: that throws. Do so after the read has
-     * returned. The decode of `encrypt` itself, which gets decoded values from what it reads, is not held to this.
+     * returned. The decode of `encrypt` itself, and of another filter of the same attribute, get decoded values from
+     * what they read, so they are not held to this.
      *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
@@ -2046,7 +2047,7 @@ class Database
      */
     public function decode(Document $collection, Document $document, array $selections = []): Document
     {
-        $outer = $this->deferral()->get();
+        $outer = $this->deferredTo();
         $encrypted = $outer ?? new \Utopia\Database\Cache\Encrypted();
         $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
 
@@ -2096,6 +2097,15 @@ class Database
         }
 
         return self::$decoding;
+    }
+
+    /**
+     * What a read now leaves its encrypted values to, null when it decodes them: outside a filter, and in the decode
+     * of `encrypt`, which may write what it reads.
+     */
+    private function deferredTo(): ?\Utopia\Database\Cache\Encrypted
+    {
+        return self::decoding()->get() ? $this->deferral()->get() : null;
     }
 
     /**
@@ -2450,7 +2460,7 @@ class Database
      */
     protected function decodeJoins(Document $document, array $collections): Document
     {
-        $outer = $this->deferral()->get();
+        $outer = $this->deferredTo();
         if ($outer !== null) {
             // The document has these values under another name than they were read with, so they are decoded now.
             $outer->preventCaching();

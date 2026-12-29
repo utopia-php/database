@@ -735,36 +735,46 @@ class StoredValueCacheTest extends TestCase
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));
         $this->database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'p1']));
-        // The row it writes embeds children too, whose tokens it does not write a row for.
+        // What it reads and writes has tokens too, which it writes no row for.
         /** @var ArrayObject<int, string> $writing */
         $writing = new ArrayObject();
+        $first = $this->database;
         Database::addFilter(
             'encrypt',
-            static fn (mixed $value): mixed => $value,
-            static function (mixed $value, Document $document, Database $database, string $attribute) use ($writing): mixed {
+            static fn (string $value): string => 'wrapped('.\base64_encode($value).')',
+            static function (mixed $value, Document $document, Database $database, string $attribute) use ($writing, $first): mixed {
                 if ($attribute === 'token' && $writing->count() === 0) {
                     $writing->append('audit');
-                    $database->createDocument('parents', new Document(['name' => 'audit', 'secret' => 'read']));
+                    $database->createDocument('children', new Document([
+                        'parent' => 'audit',
+                        'token' => $first->getDocument('children', 'c2')->getAttribute('token'),
+                    ]));
                     $writing->exchangeArray([]);
                 }
 
-                return $value;
+                return \is_string($value) ? \base64_decode(\substr($value, 8, -1)) : $value;
             },
         );
         // The adapter both handles use has one authorization.
         $other = $this->handle()->setAuthorization($this->database->getAuthorization());
-        $audits = fn (): int => $this->database->count('parents', [Query::equal('name', ['audit'])]);
+        $audits = function () use ($writing): array {
+            $writing->append('none');
+            $rows = $this->database->find('children', [Query::equal('parent', ['audit'])]);
+            $writing->exchangeArray([]);
+
+            return \array_map(static fn (Document $row): mixed => $row->getAttribute('token'), $rows);
+        };
 
         $this->embed(static fn (): Document => $other->getDocument('children', 'c1'));
         $this->database->getDocument('teams', 'p1');
-        $this->assertSame(1, $audits());
+        $this->assertSame(['child-two'], $audits());
 
         $this->embed(static fn (Database $database): array => $database->find('plain', [
             Query::join('children', 'child', [Query::on('name', 'child.parent')]),
             Query::select(['$id', 'child.token']),
         ]));
         $this->database->getDocument('teams', 'p1');
-        $this->assertSame(3, $audits());
+        $this->assertSame(['child-two', 'child-two', 'child-two'], $audits());
     }
 
     #[TestWith([false], 'both callbacks')]

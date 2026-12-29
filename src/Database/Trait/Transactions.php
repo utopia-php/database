@@ -258,7 +258,7 @@ trait Transactions
         $deferral = $this->deferral()->get();
         if ($deferral !== null) {
             // A write encodes what it read, so a filter that writes reads decoded values, which are not cached.
-            $deferral->refuse();
+            $deferral->preventCaching();
 
             return $this->deferral()->with(null, fn () => $this->withInvalidationScope($callback));
         }

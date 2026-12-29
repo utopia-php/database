@@ -25,14 +25,14 @@ final class Encrypted
     /** @var array<string, array<string, array<string, list<array{stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
     private array $values = [];
 
-    private bool $refused = false;
+    private bool $cacheable = true;
 
     /**
      * Whether one of the filters is the application's, so may return documents it read.
      *
      * @param  list<string>  $filters
      */
-    public static function mayEmbed(array $filters): bool
+    public static function canReturnDocuments(array $filters): bool
     {
         foreach ($filters as $filter) {
             if (Filter::tryFrom($filter) === null) {
@@ -44,11 +44,11 @@ final class Encrypted
     }
 
     /**
-     * The document holds the attributes as stored.
+     * Keep the attributes the document holds as stored, to find them where a filter returns it.
      *
      * @param  Attributes  $attributes
      */
-    public function add(Document $document, string $collection, array $attributes): void
+    public function keep(Document $document, string $collection, array $attributes): void
     {
         foreach ($attributes as $key => $attribute) {
             $this->values[$collection][$document->getId()][$key][] = ['stored' => $document->getAttribute($key), ...$attribute];
@@ -56,11 +56,11 @@ final class Encrypted
     }
 
     /**
-     * The document, and the ones it embeds, hold the attributes at the places as stored.
+     * Keep what the document, and the ones it embeds, hold as stored at the places.
      *
      * @param  list<Place>  $places
      */
-    public function addPlaces(Document $document, array $places): void
+    public function keepAt(Document $document, array $places): void
     {
         foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
             $node = $document;
@@ -75,30 +75,30 @@ final class Encrypted
                 $row = $node;
                 $node = new Document($row);
             }
-            $this->add($node, $node->getCollection(), $attributes);
+            $this->keep($node, $node->getCollection(), $attributes);
         }
     }
 
     /**
-     * Keep the document that is read from being cached: it may embed values that are decoded.
+     * For a document that may embed values that are decoded.
      */
-    public function refuse(): void
+    public function preventCaching(): void
     {
-        $this->refused = true;
+        $this->cacheable = false;
     }
 
-    public function isRefused(): bool
+    public function isCacheable(): bool
     {
-        return $this->refused;
+        return $this->cacheable;
     }
 
     /**
-     * Where a document holds values as stored.
+     * Find the places where a document holds values as stored.
      *
      * @param  array{attributes: Attributes, embedding: list<string>}  $deferred  Its own, and the attributes that may embed others
      * @return list<Place>
      */
-    public function locate(Document $document, array $deferred): array
+    public function find(Document $document, array $deferred): array
     {
         $places = $deferred['attributes'] === [] ? [] : [['path' => [], 'attributes' => $deferred['attributes']]];
         if ($this->values === []) {
@@ -109,7 +109,7 @@ final class Encrypted
         $parents = new SplObjectStorage();
         $parents->offsetSet($document);
         foreach ($deferred['embedding'] as $key) {
-            $this->search($document->getAttribute($key), [$key], $parents, $places);
+            $this->collect($document->getAttribute($key), [$key], $parents, $places);
         }
 
         return $places;
@@ -120,7 +120,7 @@ final class Encrypted
      * @param  SplObjectStorage<Document, null>  $parents  The documents the value is in
      * @param  list<Place>  $places
      */
-    private function search(mixed $value, array $path, SplObjectStorage $parents, array &$places): void
+    private function collect(mixed $value, array $path, SplObjectStorage $parents, array &$places): void
     {
         $document = $value instanceof Document ? $value : null;
         if ($document !== null) {
@@ -133,13 +133,13 @@ final class Encrypted
             return;
         }
 
-        $attributes = $this->match($value);
+        $attributes = $this->attributesOf($value);
         if ($attributes !== []) {
             $places[] = ['path' => $path, 'attributes' => $attributes];
         }
         foreach ($value as $key => $item) {
             if (! isset($attributes[$key]) && (\is_array($item) || $item instanceof Document)) {
-                $this->search($item, [...$path, $key], $parents, $places);
+                $this->collect($item, [...$path, $key], $parents, $places);
             }
         }
 
@@ -152,7 +152,7 @@ final class Encrypted
      * @param  array<mixed>  $row
      * @return Attributes
      */
-    private function match(array $row): array
+    private function attributesOf(array $row): array
     {
         $collection = $row[Document::COLLECTION] ?? null;
         $id = $row[Document::ID] ?? '';
@@ -174,26 +174,26 @@ final class Encrypted
     }
 
     /**
-     * The array copy of a document with no document left in it, so decoding the ones it embeds does not reach it.
+     * The array of a document to cache, with no document left in it, so decoding the ones it embeds does not reach it.
      *
      * @return array<mixed>
      */
-    public static function copy(Document $document): array
+    public static function toCacheArray(Document $document): array
     {
-        return self::detach($document->getArrayCopy());
+        return self::withoutDocuments($document->getArrayCopy());
     }
 
     /**
      * @param  array<mixed>  $copy
      * @return array<mixed>
      */
-    private static function detach(array $copy): array
+    private static function withoutDocuments(array $copy): array
     {
         foreach ($copy as $key => $item) {
             if ($item instanceof Document) {
-                $copy[$key] = self::copy($item);
+                $copy[$key] = self::toCacheArray($item);
             } elseif (\is_array($item)) {
-                $copy[$key] = self::detach($item);
+                $copy[$key] = self::withoutDocuments($item);
             }
         }
 
@@ -208,7 +208,7 @@ final class Encrypted
      * @param  list<string>  $expected  The document's own attributes with an `encrypt` filter
      * @return list<Place>|null
      */
-    public static function parse(mixed $places, array $document, array $expected): ?array
+    public static function fromCacheEntry(mixed $places, array $document, array $expected): ?array
     {
         if (! \is_array($places) || ! \array_is_list($places)) {
             return null;

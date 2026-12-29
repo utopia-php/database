@@ -2049,7 +2049,7 @@ class Database
         $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
 
         return $outer === null
-            ? $this->decrypt($document, $encrypted->locate($document, $deferred))
+            ? $this->decrypt($document, $encrypted->find($document, $deferred))
             : $document;
     }
 
@@ -2201,7 +2201,7 @@ class Database
                 } elseif ($active !== []) {
                     $stored = $value;
                     $decode = fn (): array => $this->decodeNodes($active, $value, $document, $key, $collection->getId());
-                    if (\Utopia\Database\Cache\Encrypted::mayEmbed($active)) {
+                    if (\Utopia\Database\Cache\Encrypted::canReturnDocuments($active)) {
                         $embedding[] = $key;
                         [$value, $failed] = $this->deferral()->with($encrypted, $decode);
                     } else {
@@ -2239,7 +2239,7 @@ class Database
 
         // A filter may have removed one, and a selection leaves out the ones only decoded for a relationship.
         $deferred = \array_filter($deferred, static fn (string $key): bool => $document->offsetExists($key), ARRAY_FILTER_USE_KEY);
-        $encrypted->add($document, $collection->getId(), $deferred);
+        $encrypted->keep($document, $collection->getId(), $deferred);
 
         return ['attributes' => $deferred, 'embedding' => $embedding];
     }
@@ -2266,7 +2266,7 @@ class Database
         /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
         $done = new \SplObjectStorage();
         foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
-            $this->decryptAt($document, $path, $attributes, $done);
+            $this->decryptPath($document, $path, $attributes, $done);
         }
 
         return $document;
@@ -2281,15 +2281,15 @@ class Database
      *
      * @throws DatabaseException
      */
-    private function decryptAt(Document|array $node, array $path, array $attributes, \SplObjectStorage $done): Document|array
+    private function decryptPath(Document|array $node, array $path, array $attributes, \SplObjectStorage $done): Document|array
     {
         if ($path !== []) {
             $segment = \array_shift($path);
             $child = $node[$segment] ?? null;
             if ($child instanceof Document) {
-                $this->decryptAt($child, $path, $attributes, $done);
+                $this->decryptPath($child, $path, $attributes, $done);
             } elseif (\is_array($child)) {
-                $node[$segment] = $this->decryptAt($child, $path, $attributes, $done);
+                $node[$segment] = $this->decryptPath($child, $path, $attributes, $done);
             }
 
             return $node;
@@ -2336,7 +2336,7 @@ class Database
         $outer = $this->deferral()->get();
         if ($outer !== null) {
             // The document has these values under another name than they were read with, so they are decoded now.
-            $outer->refuse();
+            $outer->preventCaching();
 
             return $this->deferral()->with(null, fn (): Document => $this->decodeJoins($document, $collections));
         }

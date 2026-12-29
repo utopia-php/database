@@ -860,7 +860,7 @@ trait Documents
             if ($outer === null) {
                 $this->decrypt($document, $encryptedPlaces);
             } else {
-                $outer->addPlaces($document, $encryptedPlaces);
+                $outer->keepAt($document, $encryptedPlaces);
             }
 
             $document = $this->decorateDocument(Event::DocumentRead, $collection, $document);
@@ -990,10 +990,10 @@ trait Documents
         $copy = null;
         $places = [];
         if ($outer === null || $fillEpoch !== null) {
-            $places = $encrypted->locate($document, $deferred);
+            $places = $encrypted->find($document, $deferred);
         }
-        if ($fillEpoch !== null && empty($relationships) && ! $encrypted->isRefused()) {
-            $copy = $places === [] ? $document->getArrayCopy() : Encrypted::copy($document);
+        if ($fillEpoch !== null && empty($relationships) && $encrypted->isCacheable()) {
+            $copy = $places === [] ? $document->getArrayCopy() : Encrypted::toCacheArray($document);
         }
         if ($outer === null) {
             $this->decrypt($document, $places);
@@ -1108,7 +1108,7 @@ trait Documents
                 }
             }
         }
-        $places = Encrypted::parse($entry[self::DOCUMENT_CACHE_ENCRYPTED] ?? null, $document, $expected);
+        $places = Encrypted::fromCacheEntry($entry[self::DOCUMENT_CACHE_ENCRYPTED] ?? null, $document, $expected);
 
         return $places === null ? null : [$document, $places];
     }
@@ -4888,7 +4888,7 @@ trait Documents
                 if (\in_array(Encrypted::FILTER, $attribute->filters, true)) {
                     return true;
                 }
-                if ($attribute->filters !== [] && ! Encrypted::mayEmbed($attribute->filters)) {
+                if ($attribute->filters !== [] && ! Encrypted::canReturnDocuments($attribute->filters)) {
                     $data[$attribute->key] = true;
                 }
             }

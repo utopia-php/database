@@ -716,7 +716,9 @@ class StoredValueCacheTest extends TestCase
         $this->assertCount(1, self::tokens($this->database->getDocument('teams', 'p1')));
         $this->assertCount(1, $page($this->database, 'token'));
 
-        foreach ([null, $this->handle()] as $other) {
+        // The adapter both handles use has one authorization.
+        $second = $this->handle()->setAuthorization($this->database->getAuthorization());
+        foreach ([null, $second] as $other) {
             $this->embed(static fn (Database $database): array => $page($database, 'token', $other));
             $refused = null;
             try {
@@ -748,7 +750,8 @@ class StoredValueCacheTest extends TestCase
                 return $value;
             },
         );
-        $other = $this->handle();
+        // The adapter both handles use has one authorization.
+        $other = $this->handle()->setAuthorization($this->database->getAuthorization());
         $audits = fn (): int => $this->database->count('parents', [Query::equal('name', ['audit'])]);
 
         $this->embed(static fn (): Document => $other->getDocument('children', 'c1'));

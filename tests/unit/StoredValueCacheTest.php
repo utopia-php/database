@@ -799,7 +799,7 @@ class StoredValueCacheTest extends TestCase
                 $secret ??= $value;
 
                 return $value;
-            }, static fn (mixed $value, Document $document): string => $document::class.' '.$document->getId());
+            }, static fn (mixed $value, Document $document): string => $document::class.' '.$document->getId().' '.($document instanceof MappedDocument ? $document->builtAs : ''));
             $child = $database->getDocument('children', 'c1');
             $token = $child->getAttribute('token');
             $child->setAttribute('$id', 'renamed');
@@ -809,7 +809,7 @@ class StoredValueCacheTest extends TestCase
         });
         $this->database->getDocument('teams', 'p1');
 
-        $this->assertSame(MappedDocument::class.' c1', $secret);
+        $this->assertSame(MappedDocument::class.' c1 c1', $secret);
     }
 
     public function testAFilterThatWritesNothingNewDoesNotUpdate(): void

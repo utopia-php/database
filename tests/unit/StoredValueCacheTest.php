@@ -706,22 +706,81 @@ class StoredValueCacheTest extends TestCase
     public function testAFilterCannotPageByAnEncryptedAttribute(): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));
-        $page = static function (Database $database, string $attribute): array {
+        $page = static function (Database $database, string $attribute, ?Database $other = null): array {
             [$first] = $database->find('children', [Query::orderAsc($attribute), Query::limit(1)]);
 
-            return $database->find('children', [Query::orderAsc($attribute), Query::cursorAfter($first)]);
+            return ($other ?? $database)->find('children', [Query::orderAsc($attribute), Query::cursorAfter($first)]);
         };
 
         $this->embed(static fn (Database $database): array => $page($database, 'parent'));
         $this->assertCount(1, self::tokens($this->database->getDocument('teams', 'p1')));
         $this->assertCount(1, $page($this->database, 'token'));
 
-        $this->embed(static fn (Database $database): array => $page($database, 'token'));
-        try {
-            $this->database->getDocument('teams', 'p1');
-            $this->fail('The cursor must be refused');
-        } catch (OrderException $exception) {
-            $this->assertSame('Cannot use a cursor ordered by encrypted attribute "token" while a filter decodes a document. Page after the read has returned.', $exception->getMessage());
+        foreach ([null, $this->handle()] as $other) {
+            $this->embed(static fn (Database $database): array => $page($database, 'token', $other));
+            $refused = null;
+            try {
+                $this->database->getDocument('teams', 'p1');
+            } catch (OrderException $exception) {
+                $refused = $exception->getMessage();
+            }
+            $this->assertSame('Cannot use a cursor ordered by encrypted attribute "token" while a filter decodes a document. Page after the read has returned.', $refused);
+        }
+    }
+
+    public function testTheEncryptDecodeWritesInAReadOfAFilter(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'p1']));
+        // The row it writes embeds children too, whose tokens it does not write a row for.
+        /** @var ArrayObject<int, string> $writing */
+        $writing = new ArrayObject();
+        Database::addFilter(
+            'encrypt',
+            static fn (mixed $value): mixed => $value,
+            static function (mixed $value, Document $document, Database $database, string $attribute) use ($writing): mixed {
+                if ($attribute === 'token' && $writing->count() === 0) {
+                    $writing->append('audit');
+                    $database->createDocument('parents', new Document(['name' => 'audit', 'secret' => 'read']));
+                    $writing->exchangeArray([]);
+                }
+
+                return $value;
+            },
+        );
+        $other = $this->handle();
+        $audits = fn (): int => $this->database->count('parents', [Query::equal('name', ['audit'])]);
+
+        $this->embed(static fn (): Document => $other->getDocument('children', 'c1'));
+        $this->database->getDocument('teams', 'p1');
+        $this->assertSame(1, $audits());
+
+        $this->embed(static fn (Database $database): array => $database->find('plain', [
+            Query::join('children', 'child', [Query::on('name', 'child.parent')]),
+            Query::select(['$id', 'child.token']),
+        ]));
+        $this->database->getDocument('teams', 'p1');
+        $this->assertSame(3, $audits());
+    }
+
+    public function testWhatAReplacedBuiltInFilterEmbedsIsCachedAsStored(): void
+    {
+        Database::addFilter(
+            'linestring',
+            static fn (mixed $value): null => null,
+            static fn (mixed $value, Document $document, Database $database): array => [$database->getDocument('children', 'c1')],
+        );
+        $this->database->createCollection(Collection::create('replaced', attributes: [
+            Attribute::string('children', 1024, filters: ['linestring']),
+        ], permissions: [Permission::read(Role::any()), Permission::create(Role::any())]));
+        $this->database->createDocument('replaced', new Document(['$id' => 'r1']));
+        $this->store->clear();
+
+        foreach (['miss', 'hit'] as $read) {
+            $this->assertSame(['child-one'], self::tokens($this->database->getDocument('replaced', 'r1')), $read);
+            $json = $this->json('replaced', 'r1');
+            $this->assertStringNotContainsString('child-one', $json);
+            $this->assertStringContainsString('wrapped('.\base64_encode('child-one').')', $json);
         }
     }
 

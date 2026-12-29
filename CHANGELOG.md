@@ -26,8 +26,8 @@
   filter decodes a document: attribute "<attribute>" is encrypted. Write after the read has returned.` Do that: collect
   what to write in the filter, and write it once the read has returned. The decode of `encrypt` itself is not refused.
 - **Breaking:** while a filter decodes a document, a cursor for a read ordered by an attribute with the `encrypt` filter
-  throws `Exception\Order`: `Cannot use a cursor ordered by encrypted attribute "<attribute>" while a filter decodes a
-  document. Page after the read has returned.`
+  throws `Exception\Order`, through any `Database`: `Cannot use a cursor ordered by encrypted attribute "<attribute>"
+  while a filter decodes a document. Page after the read has returned.`
 - Every document is cached under a new field, so the first read of each after an upgrade is a miss.
 - `withCache()` no longer caches a result whose callback decoded an attribute with the `encrypt` filter, through any
   `Database`, nor inside a filter. Its entries have a new key, so each is read again once.

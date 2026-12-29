@@ -2108,7 +2108,7 @@ class Database
      */
     private function assertCursorIsDecoded(Document $collection, array $orderAttributes): void
     {
-        if ($this->deferral()->get() === null) {
+        if (! self::decoding()->get()) {
             return;
         }
 
@@ -2287,7 +2287,7 @@ class Database
                 } elseif ($active !== []) {
                     $stored = $value;
                     $decode = fn (): array => $this->decodeNodes($active, $value, $document, $key, $collection->getId());
-                    if (\Utopia\Database\Cache\Encrypted::canReturnDocuments($active)) {
+                    if (self::canReturnDocuments($active)) {
                         $embedding[] = $key;
                         [$value, $failed] = self::decoding()->with(true, fn (): array => $this->deferral()->with($encrypted, $decode));
                     } else {
@@ -2336,6 +2336,23 @@ class Database
         $encrypted->keep($document, $collection->getId(), $deferred);
 
         return ['attributes' => $deferred, 'embedding' => $embedding];
+    }
+
+    /**
+     * Whether one of the filters is the application's, so may return documents it read. One that replaces a built-in
+     * filter is: only the built-in ones are declared in this file.
+     *
+     * @param  list<string>  $filters
+     */
+    private static function canReturnDocuments(array $filters): bool
+    {
+        foreach ($filters as $filter) {
+            if (Filter::tryFrom($filter) === null || ! \str_starts_with(self::$filters[$filter]['signature'] ?? '', __FILE__.':')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -3576,7 +3593,11 @@ class Database
         foreach ($nodes as $index => $node) {
             foreach ($filters as $filter) {
                 $encoded = $node;
-                $node = $this->decodeAttribute($filter, $node, $document, $attribute, $collection);
+                $decode = fn (): mixed => $this->decodeAttribute($filter, $node, $document, $attribute, $collection);
+                // The decode of `encrypt` may write, also when a filter made the read.
+                $node = $filter === \Utopia\Database\Cache\Encrypted::FILTER && self::decoding()->get()
+                    ? self::decoding()->with(false, $decode)
+                    : $decode();
                 $failed = $failed || ($node === false && $encoded !== false && $encoded !== null);
             }
             $nodes[$index] = $node;

@@ -4,7 +4,6 @@ namespace Utopia\Database\Cache;
 
 use SplObjectStorage;
 use Utopia\Database\Document;
-use Utopia\Database\Filter;
 
 /**
  * The values of `encrypt` filters a read left as they are stored, so the document it returns can be cached before they
@@ -26,22 +25,6 @@ final class Encrypted
     private array $values = [];
 
     private bool $cacheable = true;
-
-    /**
-     * Whether one of the filters is the application's, so may return documents it read.
-     *
-     * @param  list<string>  $filters
-     */
-    public static function canReturnDocuments(array $filters): bool
-    {
-        foreach ($filters as $filter) {
-            if (Filter::tryFrom($filter) === null) {
-                return true;
-            }
-        }
-
-        return false;
-    }
 
     /**
      * Keep the attributes the document holds as stored, to find them where a filter returns it.

@@ -1547,6 +1547,10 @@ trait Documents
      */
     public function createPrepared(array $documents): void
     {
+        foreach ($documents as [$collection]) {
+            $this->assertWritable($collection);
+        }
+
         $this->withInvalidationScope(function () use ($documents): void {
             $collections = [];
             foreach ($documents as [$collection, $document]) {

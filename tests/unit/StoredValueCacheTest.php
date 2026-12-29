@@ -624,6 +624,35 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('new', $this->database->getDocument('children', 'c1')->getAttribute('token'));
     }
 
+    public function testAFilterCannotWriteWhatWasPreparedBeforeTheRead(): void
+    {
+        $plain = $this->database->getCollection('plain');
+        $children = $this->database->getCollection('children');
+        $prepared = [
+            [$plain, $this->database->prepareCreate($plain, new Document(['$id' => 'y', 'name' => 'new']))],
+            [$children, $this->database->prepareCreate($children, new Document(['$id' => 'c3', 'parent' => 'p1', 'token' => 'new']))],
+        ];
+        $before = $this->rows();
+        $this->embed(static function (Database $database) use ($prepared): null {
+            $database->createPrepared($prepared);
+
+            return null;
+        });
+
+        try {
+            $this->database->getDocument('teams', 'p1');
+            $this->fail('The write must be refused');
+        } catch (DatabaseException $exception) {
+            $this->assertSame(self::REFUSED, $exception->getMessage());
+        }
+        $this->assertEquals($before, $this->rows());
+        $this->assertTrue($this->database->getDocument('plain', 'y')->isEmpty());
+
+        // Once the read has ended, they can be written.
+        $this->database->createPrepared($prepared);
+        $this->assertSame('new', $this->database->getDocument('children', 'c3')->getAttribute('token'));
+    }
+
     public function testAFilterCannotWriteInAChildCoroutine(): void
     {
         if (! \extension_loaded('swoole')) {

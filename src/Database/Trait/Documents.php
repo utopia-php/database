@@ -4706,9 +4706,8 @@ trait Documents
     }
 
     /**
-     * Execute a callback behind a version-protected cache-aside lookup. Documents of a collection with an `encrypt`
-     * attribute, or that embed such documents, are not cached: the callback gets their values decoded. Nor is a result
-     * whose callback read encrypted values through a join.
+     * Execute a callback behind a version-protected cache-aside lookup. The result is not cached when the
+     * callback decoded values of an `encrypt` filter, nor inside a filter.
      *
      * @template T
      * @param  callable(): T  $callback
@@ -4721,7 +4720,8 @@ trait Documents
         callable $callback,
         ?string $hash = '',
     ): mixed {
-        if ($hash === null || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
+        // A running filter reads encrypted values as stored, and a cached result would not say which these are.
+        if ($hash === null || $this->deferral()->get() !== null || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
             return $callback();
         }
 
@@ -4844,22 +4844,14 @@ trait Documents
             return $callback();
         }
 
-        $outer = $this->joinedReads()->get();
-        $joined = new Encrypted();
-        try {
-            $callbackValue = $this->joinedReads()->with($joined, $callback);
-        } finally {
-            if (! $joined->isCacheable()) {
-                // The callback of an enclosing withCache() may return these values too.
-                $outer?->preventCaching();
-            }
-        }
+        $reads = $this->decryptedReads()->get() ?? new Encrypted();
+        $callbackValue = $this->decryptedReads()->with($reads, $callback);
 
-        if ($callbackValue !== false && $joined->isCacheable()) {
+        if ($callbackValue !== false && $reads->isCacheable()) {
             try {
                 $encoded = $this->encodeCacheValue($callbackValue);
 
-                if ($encoded !== false && ! $this->hasEncrypted($encoded['value'])) {
+                if ($encoded !== false) {
                     $this->cache->saveWithLease($physicalKey, $encoded, '', $version);
                 }
             } catch (Throwable $error) {
@@ -4869,44 +4861,6 @@ trait Documents
 
         /** @var T $callbackValue */
         return $callbackValue;
-    }
-
-    /**
-     * Whether a value has a document, at any depth, of a collection with an `encrypt` attribute, or of one not found.
-     */
-    private function hasEncrypted(mixed $value): bool
-    {
-        if ($value instanceof Document) {
-            $value = \iterator_to_array($value);
-        }
-        if (! \is_array($value)) {
-            return false;
-        }
-
-        $name = $value[Document::COLLECTION] ?? null;
-        $data = [];
-        if (\is_string($name) && $name !== '') {
-            $collection = $this->silent(fn () => $this->findCollection($name));
-            if ($collection === null) {
-                return true;
-            }
-            foreach ($collection->attributes() as $attribute) {
-                if (\in_array(Encrypted::FILTER, $attribute->filters, true)) {
-                    return true;
-                }
-                if ($attribute->filters !== [] && ! Encrypted::canReturnDocuments($attribute->filters)) {
-                    $data[$attribute->key] = true;
-                }
-            }
-        }
-
-        foreach ($value as $key => $item) {
-            if (! isset($data[$key]) && $this->hasEncrypted($item)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

@@ -731,8 +731,21 @@ class StoredValueCacheTest extends TestCase
             $this->assertSame('', $this->store->all($name.'-list#'), $name);
         }
 
+        $this->database->withCache('token', fn (): mixed => $this->database->getDocument('children', 'c1')->getAttribute('token'));
+        $this->assertSame('', $this->store->all('token#'));
+
         $this->database->withCache('plain', fn (): Document => $this->database->getDocument('plain', 'x'));
         $this->assertStringContainsString('plain-value', $this->store->all('plain#'));
+    }
+
+    public function testACallerOwnedCacheIsNotUsedInsideAFilter(): void
+    {
+        $this->embed(static fn (Database $database): array => $database->withCache('rows', static fn (): array => $database->find('children')));
+
+        foreach (['teams', 'parents'] as $name) {
+            $this->assertSame(['child-one', 'child-two'], self::tokens($this->database->getDocument($name, 'p1')), $name);
+        }
+        $this->assertSame('', $this->store->all('rows#'));
     }
 
     public function testACallerOwnedCacheOfAnotherVersionIsNotServed(): void

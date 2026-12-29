@@ -2136,24 +2136,24 @@ class Database
     }
 
     /**
-     * Told when a callback of withCache() reads encrypted values through a join, null outside one.
+     * Told when the callback of a withCache() decodes encrypted values, null outside one.
      *
      * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
      */
-    private ?Value $joinedReads = null;
+    private ?Value $decryptedReads = null;
 
     /**
      * @return Value<\Utopia\Database\Cache\Encrypted|null>
      */
-    private function joinedReads(): Value
+    private function decryptedReads(): Value
     {
-        if ($this->joinedReads === null) {
-            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $joinedReads */
-            $joinedReads = new Value(null);
-            $this->joinedReads = $joinedReads;
+        if ($this->decryptedReads === null) {
+            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $decryptedReads */
+            $decryptedReads = new Value(null);
+            $this->decryptedReads = $decryptedReads;
         }
 
-        return $this->joinedReads;
+        return $this->decryptedReads;
     }
 
     /**
@@ -2354,6 +2354,10 @@ class Database
      */
     private function decrypt(Document $document, array $places, string $collection): Document
     {
+        if ($places !== []) {
+            $this->decryptedReads()->get()?->preventCaching();
+        }
+
         /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
         $done = new \SplObjectStorage();
         foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
@@ -2441,12 +2445,6 @@ class Database
             $joined = $this->castAfterDocument($collection, $joined);
             $joined = $this->casting($collection, $joined);
             $joined = $this->decode($collection, $joined, $keys);
-
-            foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
-                if (\in_array($attribute->key, $keys, true) && \in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true)) {
-                    $this->joinedReads()->get()?->preventCaching();
-                }
-            }
 
             foreach ($keys as $key) {
                 $document->setAttribute($alias.'.'.$key, $joined->getAttribute($key));

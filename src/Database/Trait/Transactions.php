@@ -240,6 +240,26 @@ trait Transactions
     }
 
     /**
+     * Run what a write does, in a filter too: a write encodes what it read, so it reads decoded values, and the
+     * document the filter runs for is not cached.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    private function withDecodedReads(callable $callback): mixed
+    {
+        $deferral = $this->deferral()->get();
+        if ($deferral === null) {
+            return $callback();
+        }
+        $deferral->preventCaching();
+
+        return $this->deferral()->with(null, fn () => $this->readAsStored()->with($deferral, $callback));
+    }
+
+    /**
      * Keep all nested mutation tombstones blocked, and purge every written document
      * again, once the outer transaction has committed or rolled back. Document purge
      * events queued in the scope fire after a commit, even when the invalidation after it
@@ -255,12 +275,8 @@ trait Transactions
      */
     private function withInvalidationScope(callable $callback): mixed
     {
-        $deferral = $this->deferral()->get();
-        if ($deferral !== null) {
-            // A write encodes what it read, so a filter that writes reads decoded values, which are not cached.
-            $deferral->preventCaching();
-
-            return $this->deferral()->with(null, fn () => $this->readAsStored()->with($deferral, fn () => $this->withInvalidationScope($callback)));
+        if ($this->deferral()->get() !== null) {
+            return $this->withDecodedReads(fn () => $this->withInvalidationScope($callback));
         }
 
         $context = $this->getEventContext();

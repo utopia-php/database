@@ -678,6 +678,52 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('E:E:value', $row->getAttribute('token'));
     }
 
+    /**
+     * @return array<string, array{Closure(Database, callable(Document): void): mixed}>
+     */
+    public static function partialWrites(): array
+    {
+        return [
+            'a bulk update' => [static fn (Database $database, callable $onNext): int => $database->updateDocuments('children', new Document(['parent' => 'moved']), [Query::equal('$id', ['c1'])], onNext: $onNext)],
+            'an upsert' => [static fn (Database $database, callable $onNext): int => $database->upsertDocuments('children', [new Document(['$id' => 'c1', 'parent' => 'moved'])], onNext: $onNext)],
+            'an upsert in batches' => [static fn (Database $database, callable $onNext): int => $database->upsertDocuments('children', [new Document(['$id' => 'c1', 'parent' => 'moved']), new Document(['$id' => 'c3', 'parent' => 'moved'])], 1, $onNext)],
+        ];
+    }
+
+    /**
+     * @param  Closure(Database, callable(Document): void): mixed  $write
+     */
+    #[DataProvider('partialWrites')]
+    public function testAWriteInAFilterThatLeavesAnEncryptedValueOutKeepsIt(Closure $write): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->embed(static function (Database $database) use ($write): array {
+            $given = [];
+            $write($database, static function (Document $document) use (&$given): void {
+                if ($document->getId() === 'c1') {
+                    $given[] = $document;
+                }
+            });
+
+            return $given;
+        });
+
+        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
+        $this->assertSame([], $this->store->fields(':teams:p1'));
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $this->assertSame('moved', $row->getAttribute('parent'));
+        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+    }
+
+    public function testADocumentThatEmbedsItselfIsDecoded(): void
+    {
+        Database::addFilter('children', static fn (mixed $value): null => null, static fn (mixed $value, Document $document): Document => $document);
+
+        [$document] = $this->database->find('parents');
+        $this->assertSame($document, $document->getAttribute('children'));
+        $this->assertSame('own-value', $document->getAttribute('secret'));
+    }
+
     public function testAWriteInAnEncodeFilterWritesBackWhatWasRead(): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));

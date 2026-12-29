@@ -2353,12 +2353,12 @@ trait Documents
                 $new[] = Query::cursorAfter($last);
             }
 
-            $batch = $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
+            $batch = $this->withDecodedReads(fn () => $this->silent(fn () => $this->skipQueryHooks(fn () => $this->fetch(
                 $collection,
                 array_merge($new, $queries),
                 PermissionType::Update,
                 false,
-            )));
+            ))));
 
             if (empty($batch)) {
                 break;
@@ -2801,7 +2801,7 @@ trait Documents
     ): void {
         $identities = [];
         foreach ($batches as $input) {
-            $stored = $this->findDocumentsToUpsert($collection, $input, lock: false);
+            $stored = $this->withDecodedReads(fn (): array => $this->findDocumentsToUpsert($collection, $input, lock: false));
             foreach ($input as $document) {
                 $old = $stored[$this->upsertKey($document)] ?? new Document();
                 $identities[] = $this->getDocumentIdentity($old->isEmpty() ? $document : $old);

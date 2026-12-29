@@ -594,7 +594,7 @@ class StoredValueCacheTest extends TestCase
             'a write in the filter of another write' => [static function (Database $database) use ($changed): Document {
                 Database::addFilter('children', static fn (mixed $value): Document => $database->updateDocument('children', 'c1', $changed()), static fn (): null => null);
 
-                return $database->createDocument('teams', new Document(['$id' => 'p3', 'name' => 'team']));
+                return $database->createDocument('teams', new Document(['$id' => 'p3', 'name' => 'team', 'children' => 'given']));
             }],
         ];
     }

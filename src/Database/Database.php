@@ -1912,6 +1912,7 @@ class Database
      */
     public function encode(Document $collection, Document $document, bool $applyDefaults = true): Document
     {
+        $this->decodeReadAsStored($collection, $document);
         $known = [];
 
         foreach (Collection::fromDocument($collection)->attributesWith($this->internalAttributes()) as $attribute) {
@@ -2049,7 +2050,7 @@ class Database
         $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
 
         return $outer === null
-            ? $this->decrypt($document, $encrypted->find($document, $deferred))
+            ? $this->decrypt($document, $encrypted->find($document, $deferred), $collection->getId())
             : $document;
     }
 
@@ -2072,6 +2073,63 @@ class Database
         }
 
         return $this->deferral;
+    }
+
+    /**
+     * What the filter that makes the running write read as stored, null when none does.
+     *
+     * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
+     */
+    private ?Value $readAsStored = null;
+
+    /**
+     * @return Value<\Utopia\Database\Cache\Encrypted|null>
+     */
+    private function readAsStored(): Value
+    {
+        if ($this->readAsStored === null) {
+            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $readAsStored */
+            $readAsStored = new Value(null);
+            $this->readAsStored = $readAsStored;
+        }
+
+        return $this->readAsStored;
+    }
+
+    /**
+     * Decode, in place, what a document to write holds as stored because a running filter read it so. The write would
+     * encode it once more, and see it as a change.
+     *
+     * @throws DatabaseException
+     */
+    private function decodeReadAsStored(Document $collection, Document $document): void
+    {
+        $encrypted = $this->deferral()->get() ?? $this->readAsStored()->get();
+        if ($encrypted === null) {
+            return;
+        }
+
+        foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+            if (! \in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true) || ! $document->offsetExists($attribute->key)) {
+                continue;
+            }
+
+            $value = $document->getAttribute($attribute->key);
+            $nodes = $attribute->array && \is_array($value) ? $value : [$value];
+            $found = false;
+            foreach ($nodes as $index => $node) {
+                $source = \is_string($node) ? $encrypted->sourceOf($node) : null;
+                if ($source !== null) {
+                    $encrypted->preventCaching();
+                    [$decoded] = $this->deferral()->with(null, fn (): array => $this->decodeNodes($source['filters'], [$node], $source['document'], $source['attribute'], $source['collection']));
+                    $nodes[$index] = $decoded[0];
+                    $found = true;
+                }
+            }
+            if ($found) {
+                $document->setAttribute($attribute->key, $attribute->array && \is_array($value) ? $nodes : $nodes[0]);
+            }
+        }
     }
 
     /**
@@ -2258,8 +2316,16 @@ class Database
 
         $document->setUndecoded($undecoded);
 
-        // A filter may have removed one, and a selection leaves out the ones only decoded for a relationship.
-        $deferred = \array_filter($deferred, static fn (string $key): bool => $document->offsetExists($key), ARRAY_FILTER_USE_KEY);
+        foreach (\array_keys($deferred) as $key) {
+            // A filter may have removed one, and a selection leaves out the ones only decoded for a relationship.
+            if (! $document->offsetExists($key)) {
+                unset($deferred[$key]);
+            } elseif ($document->getAttribute($key) !== $filteredValue[$key]) {
+                // The filter of another attribute gave it a value, which is not stored anywhere.
+                unset($deferred[$key]);
+                $encrypted->preventCaching();
+            }
+        }
         $encrypted->keep($document, $collection->getId(), $deferred);
 
         return ['attributes' => $deferred, 'embedding' => $embedding];
@@ -2279,15 +2345,16 @@ class Database
      * Decode the values a document holds as stored, in place.
      *
      * @param  list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>  $places  Where they are
+     * @param  string  $collection  The document's own
      *
      * @throws DatabaseException
      */
-    private function decrypt(Document $document, array $places): Document
+    private function decrypt(Document $document, array $places, string $collection): Document
     {
         /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
         $done = new \SplObjectStorage();
         foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
-            $this->decryptPath($document, $path, $attributes, $done);
+            $this->decryptPath($document, $path, $attributes, $done, $path === [] ? $collection : null);
         }
 
         return $document;
@@ -2298,11 +2365,12 @@ class Database
      * @param  list<int|string>  $path
      * @param  array<string, array{filters: list<string>, array: bool}>  $attributes
      * @param  \SplObjectStorage<Document, null>  $done
+     * @param  string|null  $collection  Of the document at the path, null when the document says so
      * @return Document|array<mixed>
      *
      * @throws DatabaseException
      */
-    private function decryptPath(Document|array $node, array $path, array $attributes, \SplObjectStorage $done): Document|array
+    private function decryptPath(Document|array $node, array $path, array $attributes, \SplObjectStorage $done, ?string $collection = null): Document|array
     {
         if ($path !== []) {
             $segment = \array_shift($path);
@@ -2329,7 +2397,7 @@ class Database
         $undecoded = $document->getUndecoded();
         foreach ($attributes as $key => ['filters' => $filters, 'array' => $array]) {
             $stored = $document->getAttribute($key);
-            [$nodes, $failed] = $this->decodeNodes($filters, $array && \is_array($stored) ? $stored : [$stored], $document, $key, $document->getCollection());
+            [$nodes, $failed] = $this->decodeNodes($filters, $array && \is_array($stored) ? $stored : [$stored], $document, $key, $collection ?? $document->getCollection());
             $value = $array ? $nodes : $nodes[0];
             if ($failed) {
                 $undecoded[$key] = $stored;
@@ -3481,6 +3549,11 @@ class Database
         }
 
         throw new NotFoundException("Filter \"{$filter}\" not found for attribute \"{$attribute}\"");
+    }
+
+    private function isFilter(string $name): bool
+    {
+        return $this->codecs?->has($name) || \array_key_exists($name, self::$filters);
     }
 
     /**

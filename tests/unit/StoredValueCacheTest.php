@@ -491,6 +491,7 @@ class StoredValueCacheTest extends TestCase
             'a document it does not hold' => [static fn (array $places): array => [...$places, ['path' => ['children', 2], 'attributes' => ['token' => ['filters' => ['encrypt'], 'array' => false]]]]],
             'an attribute it does not hold' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['other' => ['filters' => ['encrypt'], 'array' => false]]]]],
             'filters that are not names' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['token' => ['filters' => ['encrypt', 1], 'array' => false]]]]],
+            'a filter that is not known' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['token' => ['filters' => ['encrypt', 'unknown'], 'array' => false]]]]],
             'other filters' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['token' => ['filters' => ['json'], 'array' => false]]]]],
             'a place twice' => [static fn (array $places): array => [...$places, ...$places]],
         ];
@@ -557,6 +558,87 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
     }
 
+    /**
+     * @return array<string, array{Closure(Database, Document): mixed}>
+     */
+    public static function writes(): array
+    {
+        return [
+            'an update' => [static fn (Database $database, Document $child): Document => $database->updateDocument('children', 'c1', $child)],
+            'an update of a copy' => [static fn (Database $database, Document $child): Document => $database->updateDocument('children', 'c1', new Document($child->getArrayCopy()))],
+            'an update in a transaction' => [static fn (Database $database, Document $child): mixed => $database->withTransaction(static fn (): Document => $database->updateDocument('children', 'c1', $child))],
+            'a bulk update' => [static fn (Database $database, Document $child): int => $database->updateDocuments('children', new Document(['parent' => 'moved', 'token' => $child->getAttribute('token')]), [Query::equal('$id', ['c1'])])],
+            'an upsert' => [static fn (Database $database, Document $child): Document => $database->upsertDocument('children', $child)],
+        ];
+    }
+
+    /**
+     * @param  Closure(Database, Document): mixed  $write
+     */
+    #[DataProvider('writes')]
+    public function testAFilterWritesBackWhatItRead(Closure $write): void
+    {
+        $this->embed(static function (Database $database) use ($write): array {
+            $child = $database->getDocument('children', 'c1');
+            $write($database, $child->setAttribute('parent', 'moved'));
+
+            return [$database->getDocument('children', 'c1')];
+        });
+
+        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
+        $this->assertSame([], $this->store->fields(':teams:p1'));
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $this->assertSame('moved', $row->getAttribute('parent'));
+        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+    }
+
+    public function testAFilterWritesWhatItReadToAnotherDocument(): void
+    {
+        $this->embed(static function (Database $database): array {
+            $token = $database->getDocument('children', 'c1')->getAttribute('token');
+            $database->createDocument('parents', new Document(['$id' => 'copy', 'secret' => $token, 'codes' => ['new', $token]]));
+
+            return [];
+        });
+
+        $this->database->getDocument('teams', 'p1');
+        $copy = $this->database->getDocument('parents', 'copy');
+        $this->assertSame('child-one', $copy->getAttribute('secret'));
+        $this->assertSame(['new', 'child-one'], $copy->getAttribute('codes'));
+    }
+
+    public function testAFilterThatWritesNothingNewDoesNotUpdate(): void
+    {
+        $before = $this->database->getDocument('children', 'c1')->getUpdatedAt();
+        $this->embed(static fn (Database $database): Document => $database->updateDocument('children', 'c1', $database->getDocument('children', 'c1')));
+
+        $this->database->getDocument('teams', 'p1');
+        $this->assertSame($before, $this->database->getDocument('children', 'c1')->getUpdatedAt());
+    }
+
+    public function testAValueAnotherFilterReplacedIsKeptAndNotCached(): void
+    {
+        Database::addFilter('children', static fn (mixed $value): null => null, static function (mixed $value, Document $document): null {
+            $document->setAttribute('secret', 'replaced');
+
+            return null;
+        });
+        $this->store->clear();
+
+        foreach (['read', 'read again'] as $read) {
+            $this->assertSame('replaced', $this->database->getDocument('parents', 'p1')->getAttribute('secret'), $read);
+        }
+        $this->assertSame([], $this->store->fields(':parents:p1'));
+    }
+
+    public function testAnEncryptFilterIsToldTheCollection(): void
+    {
+        Database::addFilter('encrypt', static fn (mixed $value): mixed => $value, static fn (mixed $value, Document $document, Database $database, string $attribute, string $collection): string => $collection.'.'.$attribute);
+
+        $decoded = $this->database->decode($this->database->getCollection('children'), new Document(['$id' => 'c1', 'token' => 'stored']));
+        $this->assertSame('children.token', $decoded->getAttribute('token'));
+    }
+
     public function testAJoinedValueInAFilterIsNotCached(): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));
@@ -615,11 +697,8 @@ class StoredValueCacheTest extends TestCase
 
     public function testACallerOwnedCacheOfAnotherVersionIsNotServed(): void
     {
-        $this->database->withCache('own', fn (): array => ['a' => 1]);
-        [$key] = $this->store->keys('own#');
-        $this->assertStringEndsWith(':2:', $key);
-        $this->store->purge($key);
-        $this->store->save(\substr($key, 0, -2), ['value' => [['$id' => 'x', 'child.token' => 'older-value']]], '');
+        $this->store->save('own#epoch', 'older', '');
+        $this->store->save('own#older:', ['value' => [['$id' => 'x', 'child.token' => 'older-value']]], '');
 
         self::$decoded = [];
         $this->database->withCache('own', static function (): string {

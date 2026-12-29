@@ -126,7 +126,7 @@ final class WithCacheTest extends TestCase
         }
         if ($failure === 'purge') {
             $cache->save(self::KEY.'#epoch', 'fixed');
-            $cache->save(self::KEY.'#fixed:', 'not a cache entry');
+            $cache->save(self::KEY.'#fixed:2:', 'not a cache entry');
         }
 
         $value = null;

@@ -858,7 +858,7 @@ trait Documents
 
             $outer = $this->deferral()->get();
             if ($outer === null) {
-                $this->decrypt($document, $encryptedPlaces);
+                $this->decrypt($document, $encryptedPlaces, $collection->getId());
             } else {
                 $outer->keepAt($document, $encryptedPlaces);
             }
@@ -996,7 +996,7 @@ trait Documents
             $copy = $places === [] ? $document->getArrayCopy() : Encrypted::toCacheArray($document);
         }
         if ($outer === null) {
-            $this->decrypt($document, $places);
+            $this->decrypt($document, $places, $collection->getId());
         }
         if (! empty($joins)) {
             $document = $this->decodeJoins($document, $joinedByAlias);
@@ -1108,7 +1108,7 @@ trait Documents
                 }
             }
         }
-        $places = Encrypted::fromCacheEntry($entry[self::DOCUMENT_CACHE_ENCRYPTED] ?? null, $document, $expected);
+        $places = Encrypted::fromCacheEntry($entry[self::DOCUMENT_CACHE_ENCRYPTED] ?? null, $document, $expected, $this->isFilter(...));
 
         return $places === null ? null : [$document, $places];
     }
@@ -1916,6 +1916,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->decodeReadAsStored($collection, $document);
         $preparation = $this->nestedPreparation(lock: true);
         $newUpdatedAt = $document->getUpdatedAt();
         $hasOperators = false;
@@ -2666,6 +2667,7 @@ trait Documents
             if ($document->getId() === '') {
                 $document->setAttribute(Document::ID, Id::unique());
             }
+            $this->decodeReadAsStored($collection, $document);
         }
         $given = $documents;
         $hasRelationships = self::relationshipAttributes($collection) !== [];

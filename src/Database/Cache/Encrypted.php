@@ -22,7 +22,7 @@ final class Encrypted
 {
     public const string FILTER = 'encrypt';
 
-    /** @var array<string, array<string, array<string, list<array{stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
+    /** @var array<string, array<string, array<string, list<array{document: Document, stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
     private array $values = [];
 
     private bool $cacheable = true;
@@ -51,7 +51,7 @@ final class Encrypted
     public function keep(Document $document, string $collection, array $attributes): void
     {
         foreach ($attributes as $key => $attribute) {
-            $this->values[$collection][$document->getId()][$key][] = ['stored' => $document->getAttribute($key), ...$attribute];
+            $this->values[$collection][$document->getId()][$key][] = ['document' => $document, 'stored' => $document->getAttribute($key), ...$attribute];
         }
     }
 
@@ -77,6 +77,28 @@ final class Encrypted
             }
             $this->keep($node, $node->getCollection(), $attributes);
         }
+    }
+
+    /**
+     * Where a value was read as stored, null when it was not.
+     *
+     * @return array{collection: string, document: Document, attribute: string, filters: list<string>}|null
+     */
+    public function sourceOf(string $value): ?array
+    {
+        foreach ($this->values as $collection => $documents) {
+            foreach ($documents as $attributes) {
+                foreach ($attributes as $key => $reads) {
+                    foreach ($reads as ['document' => $document, 'stored' => $stored, 'filters' => $filters]) {
+                        if ($stored === $value || (\is_array($stored) && \in_array($value, $stored, true))) {
+                            return ['collection' => $collection, 'document' => $document, 'attribute' => $key, 'filters' => $filters];
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -202,13 +224,14 @@ final class Encrypted
 
     /**
      * The places a cached copy says it holds values as stored at, or null when it does not say so for every one of its
-     * own, or names one it does not hold.
+     * own, or names one it does not hold, or a filter that is not known.
      *
      * @param  array<mixed>  $document
      * @param  list<string>  $expected  The document's own attributes with an `encrypt` filter
+     * @param  callable(string): bool  $isFilter
      * @return list<Place>|null
      */
-    public static function fromCacheEntry(mixed $places, array $document, array $expected): ?array
+    public static function fromCacheEntry(mixed $places, array $document, array $expected, callable $isFilter): ?array
     {
         if (! \is_array($places) || ! \array_is_list($places)) {
             return null;
@@ -246,7 +269,7 @@ final class Encrypted
                 }
                 $names = [];
                 foreach ($filters as $filter) {
-                    if (! \is_string($filter)) {
+                    if (! \is_string($filter) || ! $isFilter($filter)) {
                         return null;
                     }
                     $names[] = $filter;

@@ -22,7 +22,7 @@ final class Encrypted
 {
     public const string FILTER = 'encrypt';
 
-    /** @var array<string, array<string, array<string, list<array{document: Document, stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
+    /** @var array<string, array<string, array<string, list<array{class: class-string<Document>, row: array<string, mixed>, stored: mixed, filters: list<string>, array: bool}>>>> By collection, document and attribute. */
     private array $values = [];
 
     private bool $cacheable = true;
@@ -58,9 +58,9 @@ final class Encrypted
 
         // As it was read: what a filter does to it later does not change how the value decodes. A clone would follow a
         // document that embeds itself without end.
-        $source = $document::fromArray(\iterator_to_array($document));
+        $row = \iterator_to_array($document);
         foreach ($attributes as $key => $attribute) {
-            $this->values[$collection][$document->getId()][$key][] = ['document' => $source, 'stored' => $document->getAttribute($key), ...$attribute];
+            $this->values[$collection][$document->getId()][$key][] = ['class' => $document::class, 'row' => $row, 'stored' => $document->getAttribute($key), ...$attribute];
         }
     }
 
@@ -103,7 +103,7 @@ final class Encrypted
                         if ($read['stored'] !== $value && ! (\is_array($read['stored']) && \in_array($value, $read['stored'], true))) {
                             continue;
                         }
-                        $source = ['collection' => $name, 'document' => $read['document'], 'attribute' => $key, 'filters' => $read['filters']];
+                        $source = ['collection' => $name, 'document' => $read['class']::fromArray($read['row']), 'attribute' => $key, 'filters' => $read['filters']];
                         if ([(string) $name, (string) $document, (string) $key] === [$collection, $id, $attribute]) {
                             return [$source];
                         }

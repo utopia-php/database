@@ -724,6 +724,16 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('own-value', $document->getAttribute('secret'));
     }
 
+    public function testAReadDoesNotTakeAnArrayForADocument(): void
+    {
+        $theirs = ['$collection' => 'external', '$permissions' => [7]];
+        $this->embed(static fn (): array => $theirs);
+
+        [$document] = $this->database->find('parents');
+        $this->assertSame($theirs, $document->getAttribute('children'));
+        $this->assertSame('own-value', $document->getAttribute('secret'));
+    }
+
     public function testAWriteInAnEncodeFilterWritesBackWhatWasRead(): void
     {
         $this->open(new SQLite(new PDO('sqlite::memory:')));

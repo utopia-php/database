@@ -3,18 +3,24 @@
 namespace Tests\Unit;
 
 use Closure;
+use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
+use Swoole\Coroutine;
 use Utopia\Cache\Cache;
+use Utopia\Database\Adapter;
 use Utopia\Database\Adapter\Memory;
+use Utopia\Database\Adapter\SQLite;
 use Utopia\Database\Attribute;
 use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
-use Utopia\Database\Relationship;
 use Utopia\Database\Role;
+
+use function Swoole\Coroutine\run;
 
 class StoredValueCacheTest extends TestCase
 {
@@ -23,7 +29,7 @@ class StoredValueCacheTest extends TestCase
 
     private bool $defaultsRegistered;
 
-    private Memory $adapter;
+    private Adapter $adapter;
 
     private StoredValueCache $store;
 
@@ -37,7 +43,6 @@ class StoredValueCacheTest extends TestCase
     {
         $this->filters = FilterRegistry::filters();
         $this->defaultsRegistered = FilterRegistry::defaultsRegistered();
-        FilterRegistry::forgetEmbedding();
 
         Database::addFilter(
             'encrypt',
@@ -60,7 +65,12 @@ class StoredValueCacheTest extends TestCase
         );
         self::$decoded = [];
 
-        $this->adapter = new Memory();
+        $this->open(new Memory());
+    }
+
+    private function open(Adapter $adapter): void
+    {
+        $this->adapter = $adapter;
         $this->store = new StoredValueCache();
         $this->database = $this->handle();
         $this->database->create();
@@ -72,6 +82,7 @@ class StoredValueCacheTest extends TestCase
             Attribute::string('settings', 1024, filters: ['json', 'encrypt']),
             Attribute::string('codes', 1024, array: true, filters: ['encrypt']),
             Attribute::string('children', 1024, filters: ['children']),
+            Attribute::string('data', 4096, filters: ['json']),
         ], permissions: $permissions));
         $this->database->createCollection(Collection::create('children', attributes: [
             Attribute::string('parent'),
@@ -105,7 +116,6 @@ class StoredValueCacheTest extends TestCase
     protected function tearDown(): void
     {
         FilterRegistry::restore($this->filters, $this->defaultsRegistered);
-        FilterRegistry::forgetEmbedding();
     }
 
     private function handle(): Database
@@ -117,33 +127,30 @@ class StoredValueCacheTest extends TestCase
     }
 
     /**
-     * The field of a document read whole, without a prefix.
+     * The only entry of a document.
+     *
+     * @return array<mixed>
      */
-    private function field(string $collection, string $id): string
+    private function entry(string $collection, string $id): array
     {
-        return \md5($this->database->getCacheKeys($collection, $id)[2]);
+        $fields = $this->store->fields(':'.$collection.':'.$id);
+        self::assertCount(1, $fields);
+
+        return $this->store->entry(':'.$collection.':'.$id, $fields[0]);
+    }
+
+    private function json(string $collection, string $id): string
+    {
+        return \json_encode($this->entry($collection, $id), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
     /**
-     * Save a copy as a version that caches every value decoded does.
-     *
-     * @param  array<string, mixed>  $document
+     * @param  array<mixed>  $entry
      */
-    private function plant(string $collection, string $id, array $document): void
+    private function replaceEntry(string $collection, string $id, array $entry): void
     {
-        $this->database->getDocument($collection, $id);
-        $field = $this->field($collection, $id);
-        $entry = \json_decode($this->store->entry(':'.$collection.':'.$id, '(encrypted:)?'), true);
-        $data = \is_array($entry) ? $entry['data'] ?? null : null;
-        self::assertIsArray($data);
-        unset($data['stored']);
-        $key = \strtolower($this->database->getCacheKeys($collection, $id)[1]);
-        $this->store->save($key, [...$data, 'field' => $field, 'document' => $document], $field);
-        if ($collection !== 'parents') {
-            $this->store->purge($key, 'encrypted:'.$field);
-        }
-        FilterRegistry::forgetEmbedding();
-        self::assertContains($field, $this->store->fields(':'.$collection.':'.$id));
+        [$field] = $this->store->fields(':'.$collection.':'.$id);
+        $this->store->save(\strtolower($this->database->getCacheKeys($collection, $id)[1]), $entry, $field);
     }
 
     /**
@@ -160,14 +167,14 @@ class StoredValueCacheTest extends TestCase
     }
 
     /**
-     * @param  Closure(Database): array<mixed>  $result
+     * @param  Closure(Database): mixed  $result
      */
     private function embed(Closure $result): void
     {
         Database::addFilter(
             'children',
             static fn (mixed $value): null => null,
-            static fn (mixed $value, Document $document, Database $database): array => $database->getAuthorization()->skip(static fn (): array => $result($database)),
+            static fn (mixed $value, Document $document, Database $database): mixed => $database->getAuthorization()->skip(static fn (): mixed => $result($database)),
         );
         $this->store->clear();
     }
@@ -200,6 +207,14 @@ class StoredValueCacheTest extends TestCase
     }
 
     /**
+     * @return array<string>
+     */
+    private static function decoded(): array
+    {
+        return self::$decoded;
+    }
+
+    /**
      * @return array<mixed>
      */
     private static function values(Document $document): array
@@ -220,7 +235,7 @@ class StoredValueCacheTest extends TestCase
     {
         $this->database->getDocument('parents', 'p1');
 
-        $entry = $this->store->entry(':parents:p1', 'encrypted:');
+        $entry = $this->json('parents', 'p1');
         foreach (['own-value', 'json-value', 'code-one', 'code-two', 'child-one', 'child-two'] as $value) {
             $this->assertStringNotContainsString($value, $entry);
             if ($value !== 'json-value') {
@@ -230,50 +245,33 @@ class StoredValueCacheTest extends TestCase
         $this->assertStringContainsString('visible', $entry);
     }
 
-    public function testASingleEmbeddedDocumentIsCachedAsStored(): void
-    {
-        Database::addFilter(
-            'children',
-            static fn (mixed $value): null => null,
-            static fn (mixed $value, Document $document, Database $database): Document => $database->getAuthorization()->skip(
-                fn (): Document => $database->findOne('children', [Query::equal('parent', [$document->getId()])])
-            ),
-        );
-
-        foreach (['fill', 'hit'] as $read) {
-            $child = $this->database->getDocument('parents', 'p1')->getAttribute('children');
-            $this->assertInstanceOf(Document::class, $child, $read);
-            $this->assertSame('child-one', $child->getAttribute('token'), $read);
-        }
-
-        $entry = $this->store->entry(':parents:p1', 'encrypted:');
-        $this->assertStringNotContainsString('child-one', $entry);
-        $this->assertStringContainsString(\base64_encode('child-one'), $entry);
-    }
-
     /**
      * Other implementations read and write the same entries.
      */
     public function testWhereStoredValuesAreListed(): void
     {
         $this->database->getDocument('parents', 'p1');
+        $this->database->getDocument('plain', 'x');
 
-        $entry = \json_decode($this->store->entry(':parents:p1', 'encrypted:'), true);
-        $entry = \is_array($entry) ? $entry['data'] ?? null : null;
-        $this->assertIsArray($entry);
-        $this->assertSame(['epoch', 'field', 'document', 'stored'], \array_keys($entry));
+        $entry = $this->entry('parents', 'p1');
+        $this->assertSame(['epoch', 'field', 'document', 'encrypted'], \array_keys($entry));
         $this->assertSame(
             '[{"path":[],"attributes":{"secret":{"filters":["encrypt"],"array":false},"settings":{"filters":["json","encrypt"],"array":false},"codes":{"filters":["encrypt"],"array":true}}},'
             .'{"path":["children",0],"attributes":{"token":{"filters":["encrypt"],"array":false}}},'
             .'{"path":["children",1],"attributes":{"token":{"filters":["encrypt"],"array":false}}}]',
-            \json_encode($entry['stored']),
+            \json_encode($entry['encrypted']),
         );
+        $this->assertSame([], $this->entry('plain', 'x')['encrypted']);
     }
 
     public function testACachedReadAnswersAsTheReadThatFilledIt(): void
     {
         $expected = ['visible', 'own-value', ['host' => 'json-value'], ['code-one', 'code-two'], ['child-one', 'child-two']];
-        $this->assertSame($expected, self::values($this->database->getDocument('parents', 'p1')));
+        self::$decoded = [];
+        $order = ['parents.secret@p1', 'parents.settings@p1', 'parents.codes@p1', 'parents.codes@p1', 'children.token@c1', 'children.token@c2'];
+        $filled = $this->database->getDocument('parents', 'p1');
+        $this->assertSame($expected, self::values($filled));
+        $this->assertSame($order, self::decoded());
 
         // Gone from the database: only the cache can answer.
         $this->removeRows(['parents' => ['p1'], 'children' => ['c1', 'c2']]);
@@ -281,11 +279,8 @@ class StoredValueCacheTest extends TestCase
         $hit = $this->handle()->getDocument('parents', 'p1');
 
         $this->assertSame($expected, self::values($hit));
-        $this->assertSame(
-            ['parents.secret@p1', 'parents.settings@p1', 'parents.codes@p1', 'parents.codes@p1', 'children.token@c1', 'children.token@c2'],
-            self::$decoded,
-        );
-        $this->assertSame(\json_encode($hit), \json_encode($this->handle()->getDocument('parents', 'p1')));
+        $this->assertSame($order, self::decoded());
+        $this->assertSame(\json_encode($filled), \json_encode($hit));
     }
 
     public function testACachedReadWithoutPermissionDecodesNothing(): void
@@ -301,102 +296,78 @@ class StoredValueCacheTest extends TestCase
     public function testSelectionsAreCachedAsStored(): void
     {
         $queries = [Query::select(['secret'])];
-        $this->assertSame('own-value', $this->database->getDocument('parents', 'p1', $queries)->getAttribute('secret'));
-        $this->assertStringContainsString(\base64_encode('own-value'), $this->store->entry(':parents:p1', 'encrypted:'));
-        $this->assertStringNotContainsString('own-value', $this->store->entry(':parents:p1', 'encrypted:'));
-        $this->assertSame('own-value', $this->database->getDocument('parents', 'p1', $queries)->getAttribute('secret'));
+        foreach (['fill', 'hit'] as $read) {
+            $document = $this->database->getDocument('parents', 'p1', $queries);
+            $this->assertSame('own-value', $document->getAttribute('secret'), $read);
+            $this->assertFalse($document->offsetExists('codes'), $read);
+        }
+        $this->assertStringContainsString(\base64_encode('own-value'), $this->json('parents', 'p1'));
+        $this->assertStringNotContainsString('own-value', $this->json('parents', 'p1'));
     }
 
-    public function testOtherCollectionsKeepTheirFields(): void
-    {
-        $this->database->getDocument('plain', 'x');
-
-        $this->assertSame([$this->field('plain', 'x')], $this->store->fields(':plain:x'));
-        $this->assertStringNotContainsString('stored', $this->store->entry(':plain:x', ''));
-        $this->assertSame('', $this->database->getCacheFieldPrefix($this->database->getCollection('plain')));
-    }
-
-    public function testEachVersionReadsItsOwnFieldAndAWriteRemovesBoth(): void
+    public function testAReadThatSkipsTheFilterIsCachedApart(): void
     {
         $this->database->getDocument('parents', 'p1');
-        $new = $this->store->fields(':parents:p1');
-        $this->assertSame(['encrypted:'.$this->field('parents', 'p1')], $new);
 
-        $this->plant('parents', 'p1', ['$id' => 'p1', '$permissions' => [], 'secret' => 'older-value']);
-        $this->assertSame('own-value', $this->handle()->getDocument('parents', 'p1')->getAttribute('secret'));
-
-        $this->database->updateDocument('parents', 'p1', new Document(['secret' => 'changed']));
-        $this->assertSame([], $this->store->fields(':parents:p1'));
-        $this->assertSame('changed', $this->database->getDocument('parents', 'p1')->getAttribute('secret'));
+        foreach (['fill', 'hit'] as $read) {
+            $secret = $this->database->skipFilters(fn (): mixed => $this->database->getDocument('parents', 'p1')->getAttribute('secret'), ['encrypt']);
+            $this->assertSame('wrapped('.\base64_encode('own-value').')', $secret, $read);
+            $this->assertSame('own-value', $this->database->getDocument('parents', 'p1')->getAttribute('secret'), $read);
+        }
     }
 
     /**
-     * @return array<string, array{bool}>
+     * What a filter may give of the rows it reads, and the token of the first.
+     *
+     * @return array<string, array{Closure(Database): mixed, Closure(mixed): mixed}>
      */
-    public static function processes(): array
+    public static function shapes(): array
     {
-        return ['a process that read nothing yet' => [true], 'one that saw the collection embed values' => [false]];
+        $token = static fn (mixed $child): mixed => \is_array($child) || $child instanceof Document ? $child['token'] : null;
+        $first = static fn (mixed $value): mixed => \is_array($value) ? $token($value[0]) : null;
+
+        return [
+            'one document' => [static fn (Database $database): Document => $database->findOne('children'), $token],
+            'a document read by id' => [static fn (Database $database): Document => $database->getDocument('children', 'c1'), $token],
+            'array copies' => [static fn (Database $database): array => \array_map(static fn (Document $child): array => $child->getArrayCopy(), $database->find('children')), $first],
+            'documents built anew' => [static fn (Database $database): array => \array_map(static fn (Document $child): Document => new Document($child->getArrayCopy()), $database->find('children')), $first],
+            'deeper than a cached copy is rebuilt' => [
+                static fn (Database $database): array => [['nested' => ['rows' => $database->find('children')]]],
+                static fn (mixed $value): mixed => \is_array($value) && \is_array($value[0]) && \is_array($value[0]['nested']) ? $first($value[0]['nested']['rows']) : null,
+            ],
+            'the same document twice' => [
+                static function (Database $database): array {
+                    $child = $database->findOne('children');
+
+                    return [$child, $child];
+                },
+                static fn (mixed $value): mixed => \is_array($value) && $token($value[0]) === $token($value[1]) ? $token($value[0]) : null,
+            ],
+        ];
     }
 
-    #[DataProvider('processes')]
-    public function testACollectionThatOnlyEmbedsEncryptedValuesIsCachedAsStored(bool $fresh): void
+    /**
+     * @param  Closure(Database): mixed  $embed
+     * @param  Closure(mixed): mixed  $token
+     */
+    #[DataProvider('shapes')]
+    public function testWhatAFilterGivesIsCachedAsStored(Closure $embed, Closure $token): void
     {
-        $read = function () use ($fresh): mixed {
-            if ($fresh) {
-                FilterRegistry::forgetEmbedding();
-            }
+        $this->embed($embed);
 
-            return self::tokens($this->handle()->getDocument('teams', 'p1'));
-        };
-
-        $this->assertSame(['child-one', 'child-two'], $read());
-        $this->assertSame(['encrypted:'.$this->field('teams', 'p1')], $this->store->fields(':teams:p1'));
-        $this->assertStringNotContainsString('child-one', $this->store->entry(':teams:p1', 'encrypted:'));
-
-        $this->removeRows(['teams' => ['p1'], 'children' => ['c1', 'c2']]);
-        $this->assertSame(['child-one', 'child-two'], $read());
-    }
-
-    public function testADecodedEntryOfAnotherVersionIsNotServed(): void
-    {
-        $child = ['$id' => 'c1', '$collection' => 'children', '$permissions' => [], 'token' => 'older-value'];
-        $entry = ['$id' => 'p1', '$collection' => 'teams', '$permissions' => [], 'name' => 'team'];
-
-        foreach (['a list' => [$child], 'one document' => $child] as $shape => $children) {
-            FilterRegistry::forgetEmbedding();
-            $this->store->clear();
-            $this->plant('teams', 'p1', [...$entry, 'children' => $children]);
-
-            $this->assertSame(['child-one', 'child-two'], self::tokens($this->database->getDocument('teams', 'p1')), $shape);
-            $this->assertStringNotContainsString('child-one', $this->store->entry(':teams:p1', 'encrypted:'), $shape);
+        foreach (['fill', 'hit', 'hit again'] as $read) {
+            $this->assertSame('child-one', $token($this->database->getDocument('teams', 'p1')->getAttribute('children')), $read);
         }
-    }
-
-    public function testADecodedEntryOfAnotherVersionWithNothingEncryptedIsServed(): void
-    {
-        $this->plant('teams', 'p2', ['$id' => 'p2', '$collection' => 'teams', '$permissions' => [], 'name' => 'planted', 'children' => []]);
-
-        $this->assertSame('planted', $this->database->getDocument('teams', 'p2')->getAttribute('name'));
-    }
-
-    public function testADocumentThatEmbedsNothingKeepsItsFieldUntilItDoes(): void
-    {
-        $this->assertSame([], self::tokens($this->database->getDocument('teams', 'p2')));
-        $this->assertSame([$this->field('teams', 'p2')], $this->store->fields(':teams:p2'));
-
-        $this->database->createDocument('children', new Document(['$id' => 'c3', 'parent' => 'p2', 'token' => 'child-three']));
-        $this->database->purgeCachedDocument('teams', 'p2');
-
-        foreach (['fill', 'hit'] as $read) {
-            $this->assertSame(['child-three'], self::tokens($this->database->getDocument('teams', 'p2')), $read);
-        }
-        $this->assertSame(['encrypted:'.$this->field('teams', 'p2')], $this->store->fields(':teams:p2'));
-        $this->assertStringNotContainsString('child-three', $this->store->entry(':teams:p2', 'encrypted:'));
+        $this->assertStringNotContainsString('child-one', $this->json('teams', 'p1'));
+        $this->assertStringContainsString(\base64_encode('child-one'), $this->json('teams', 'p1'));
     }
 
     public function testValuesEmbeddedThroughAnotherDocumentAreCachedAsStored(): void
     {
         $this->addGroups();
+        // The nested read of a warm child is a hit.
+        $this->embed(static fn (Database $database): array => [$database->getDocument('children', 'c1'), $database->getDocument('children', 'c2')]);
+        $this->database->getDocument('children', 'c1');
 
         foreach (['fill', 'hit'] as $read) {
             $teams = $this->database->getDocument('groups', 'g1')->getAttribute('teams');
@@ -405,88 +376,214 @@ class StoredValueCacheTest extends TestCase
             $this->assertSame(['child-one', 'child-two'], self::tokens($teams[0]), $read);
         }
 
-        $entry = $this->store->entry(':groups:g1', 'encrypted:');
+        $entry = $this->json('groups', 'g1');
         $this->assertStringNotContainsString('child-one', $entry);
         $this->assertStringContainsString('"path":["teams",0,"children",1]', $entry);
-        $this->assertSame(['encrypted:'.$this->field('groups', 'g1')], $this->store->fields(':groups:g1'));
     }
 
-    public function testADecodedEntryIsNotServedForAValueDeepInIt(): void
+    public function testAnEmbeddedDocumentReadThroughTheCacheIsCachedAsStored(): void
     {
         $this->addGroups();
-        $child = ['$id' => 'c1', '$collection' => 'children', '$permissions' => [], 'token' => 'older-value'];
-        $team = ['$id' => 'p1', '$collection' => 'teams', '$permissions' => [], 'children' => [$child]];
-        $this->plant('groups', 'g1', ['$id' => 'g1', '$collection' => 'groups', '$permissions' => [], 'teams' => [$team]]);
+        Database::addFilter(
+            'teams',
+            static fn (mixed $value): null => null,
+            static fn (mixed $value, Document $document, Database $database): Document => $database->getDocument('teams', 'p1'),
+        );
+        $warm = $this->database->getDocument('teams', 'p1');
 
-        $teams = $this->database->getDocument('groups', 'g1')->getAttribute('teams');
-
-        $this->assertIsArray($teams);
-        $this->assertInstanceOf(Document::class, $teams[0]);
-        $this->assertSame(['child-one', 'child-two'], self::tokens($teams[0]));
-    }
-
-    public function testDocumentsWithoutEncryptedValuesAreEmbeddedInTheOldField(): void
-    {
-        $this->embed(static fn (Database $database): array => $database->find('plain'));
-
-        $this->database->getDocument('teams', 'p1');
-
-        $this->assertSame([$this->field('teams', 'p1')], $this->store->fields(':teams:p1'));
-    }
-
-    public function testEmbeddedValuesNotKnownAsStoredAreNotCached(): void
-    {
-        $results = [
-            'array copies' => static fn (Database $database): array => \array_map(static fn (Document $child): array => $child->getArrayCopy(), $database->find('children')),
-            'documents built anew' => static fn (Database $database): array => \array_map(static fn (Document $child): Document => new Document($child->getArrayCopy()), $database->find('children')),
-            'a changed value' => static fn (Database $database): array => \array_map(static fn (Document $child): Document => $child->setAttribute('token', 'copied-value'), $database->find('children')),
-            'deeper than a cached copy is rebuilt' => static fn (Database $database): array => [['nested' => $database->find('children')]],
-            'an unknown collection' => static fn (): array => [new Document(['$id' => 'c1', '$collection' => 'elsewhere', 'token' => 'copied-value'])],
-        ];
-
-        foreach ($results as $name => $result) {
-            FilterRegistry::forgetEmbedding();
-            $this->embed($result);
-            $this->database->getDocument('teams', 'p1');
-            $this->database->getDocument('parents', 'p1');
-
-            $this->assertSame([], $this->store->fields(':teams:p1'), $name);
-            $this->assertSame([], $this->store->fields(':parents:p1'), $name);
+        foreach (['fill', 'hit'] as $read) {
+            $team = $this->database->getDocument('groups', 'g1')->getAttribute('teams');
+            $this->assertInstanceOf(Document::class, $team);
+            $this->assertSame(self::tokens($warm), self::tokens($team), $read);
         }
+        $this->assertStringNotContainsString('child-one', $this->json('groups', 'g1'));
+        $this->assertStringNotContainsString('child-one', $this->json('teams', 'p1'));
+    }
+
+    public function testReadsOutsideAFilterAreDecoded(): void
+    {
+        $this->assertSame('child-one', $this->database->getDocument('children', 'c1')->getAttribute('token'));
+        $this->assertSame(['child-one', 'child-two'], self::tokens($this->database->find('teams', [Query::equal('$id', ['p1'])])[0]));
+
+        Database::addFilter('children', static fn (mixed $value): null => null, static fn (): never => throw new RuntimeException('failed'));
+        try {
+            $this->database->getDocument('teams', 'p2');
+            $this->fail('The filter must throw');
+        } catch (RuntimeException) {
+        }
+
+        $this->assertSame(['child-one', 'child-two'], \array_map(static fn (Document $child): mixed => $child->getAttribute('token'), $this->database->find('children')));
+    }
+
+    public function testReadsInAnotherCoroutineAreDecoded(): void
+    {
+        if (! \extension_loaded('swoole')) {
+            $this->markTestSkipped('Swoole is not loaded');
+        }
+
+        $sibling = null;
+        $read = null;
+        $this->embed(static function (Database $database): array {
+            Coroutine::sleep(0.02);
+
+            return $database->find('children');
+        });
+        run(function () use (&$sibling, &$read): void {
+            Coroutine::create(function () use (&$read): void {
+                $read = self::tokens($this->database->getDocument('teams', 'p1'));
+            });
+            Coroutine::create(function () use (&$sibling): void {
+                Coroutine::sleep(0.005);
+                $sibling = $this->database->getDocument('children', 'c1')->getAttribute('token');
+            });
+        });
+
+        $this->assertSame('child-one', $sibling);
+        $this->assertSame(['child-one', 'child-two'], $read);
+        $this->assertStringNotContainsString('child-one', $this->json('teams', 'p1'));
+    }
+
+    public function testAUsersDataIsLeftAlone(): void
+    {
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $data = [
+            'same row' => ['$id' => 'c1', '$collection' => 'children', 'token' => $row->getAttribute('token')],
+            'another row' => ['$id' => 'c7', '$collection' => 'children', 'token' => 'wrapped('.\base64_encode('theirs').')'],
+            'unknown' => ['$id' => 'c1', '$collection' => 'elsewhere', 'token' => 'wrapped(dGhlaXJz)'],
+        ];
+        $this->database->updateDocument('parents', 'p1', new Document(['data' => $data]));
+        self::$decoded = [];
+
+        foreach (['fill', 'hit'] as $read) {
+            $document = $this->database->getDocument('parents', 'p1');
+            $this->assertSame(\json_encode($data), \json_encode($document->getAttribute('data')), $read);
+            $this->assertSame(['child-one', 'child-two'], self::tokens($document), $read);
+        }
+        $this->assertCount(12, self::decoded());
+    }
+
+    public function testAUsersDataInAnEmbeddedRowIsLeftAlone(): void
+    {
+        $theirs = ['$id' => 'c7', '$collection' => 'children', 'token' => 'wrapped('.\base64_encode('theirs').')'];
+        $this->embed(static fn (Database $database): array => [...$database->find('children'), $theirs, new Document($theirs)]);
+
+        foreach (['fill', 'hit'] as $read) {
+            $children = $this->database->getDocument('teams', 'p1')->getAttribute('children');
+            $this->assertIsArray($children);
+            $this->assertSame([\json_encode($theirs), \json_encode($theirs)], [\json_encode($children[2]), \json_encode($children[3])], $read);
+        }
+    }
+
+    /**
+     * @return array<string, array{Closure(array<mixed>): mixed}>
+     */
+    public static function records(): array
+    {
+        $own = ['path' => [], 'attributes' => ['secret' => ['filters' => ['encrypt'], 'array' => false], 'settings' => ['filters' => ['json', 'encrypt'], 'array' => false], 'codes' => ['filters' => ['encrypt'], 'array' => true]]];
+
+        return [
+            'missing' => [static fn (): null => null],
+            'not a list' => [static fn (): string => 'children'],
+            'empty' => [static fn (): array => []],
+            'without an attribute of its own' => [static fn (): array => [['path' => [], 'attributes' => ['secret' => $own['attributes']['secret']]]]],
+            'a place that is not one' => [static fn (array $places): array => [...$places, 'children']],
+            'a place without attributes' => [static fn (array $places): array => [...$places, ['path' => ['children']]]],
+            'a document it does not hold' => [static fn (array $places): array => [...$places, ['path' => ['children', 2], 'attributes' => ['token' => ['filters' => ['encrypt'], 'array' => false]]]]],
+            'an attribute it does not hold' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['other' => ['filters' => ['encrypt'], 'array' => false]]]]],
+            'filters that are not names' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['token' => ['filters' => ['encrypt', 1], 'array' => false]]]]],
+            'other filters' => [static fn (): array => [$own, ['path' => ['children', 0], 'attributes' => ['token' => ['filters' => ['json'], 'array' => false]]]]],
+            'a place twice' => [static fn (array $places): array => [...$places, ...$places]],
+        ];
+    }
+
+    /**
+     * @param  Closure(array<mixed>): mixed  $change
+     */
+    #[DataProvider('records')]
+    public function testAnEntryThatDoesNotSayWhereItsStoredValuesAreIsAMiss(Closure $change): void
+    {
+        $expected = self::values($this->database->getDocument('parents', 'p1'));
+        $entry = $this->entry('parents', 'p1');
+        $places = $entry['encrypted'];
+        $this->assertIsArray($places);
+        $document = $entry['document'];
+        $this->assertIsArray($document);
+
+        $changed = $change($places);
+        $this->replaceEntry('parents', 'p1', [...\array_diff_key($entry, ['encrypted' => true]), 'document' => [...$document, 'name' => 'planted'], ...($changed === null ? [] : ['encrypted' => $changed])]);
+
+        $this->assertSame($expected, self::values($this->database->getDocument('parents', 'p1')));
+        $this->assertSame($entry, $this->entry('parents', 'p1'));
+    }
+
+    public function testEachVersionReadsItsOwnFieldAndAWriteRemovesBoth(): void
+    {
+        foreach (['parents' => 'p1', 'plain' => 'x'] as $name => $id) {
+            $this->database->getDocument($name, $id);
+            [, $key, $hashKey] = $this->database->getCacheKeys($name, $id);
+            $older = \md5($hashKey);
+            $this->assertNotSame([$older], $this->store->fields(':'.$name.':'.$id));
+
+            $this->store->save(\strtolower($key), [...$this->entry($name, $id), 'field' => $older, 'document' => ['$id' => $id, 'name' => 'older']], $older);
+            $this->assertCount(2, $this->store->fields(':'.$name.':'.$id));
+            $this->assertNotSame('older', $this->handle()->getDocument($name, $id)->getAttribute('name'));
+
+            $this->database->updateDocument($name, $id, new Document(['name' => 'changed']));
+            $this->assertSame([], $this->store->fields(':'.$name.':'.$id));
+            $this->assertSame('changed', $this->database->getDocument($name, $id)->getAttribute('name'));
+        }
+    }
+
+    public function testAnEmbeddedValueTheFilterChangedIsNotDecoded(): void
+    {
+        $this->embed(static fn (Database $database): array => \array_map(static fn (Document $child): Document => $child->setAttribute('token', 'replaced'), $database->find('children')));
+
+        foreach (['fill', 'hit'] as $read) {
+            $this->assertSame(['replaced', 'replaced'], self::tokens($this->database->getDocument('teams', 'p1')), $read);
+        }
+    }
+
+    public function testAFilterThatWritesKeepsTheStoredValues(): void
+    {
+        $this->embed(static function (Database $database): array {
+            $database->updateDocument('children', 'c1', new Document(['parent' => 'moved']));
+
+            return [$database->getDocument('children', 'c1')];
+        });
+
+        $this->assertSame(['child-one'], self::tokens($this->database->getDocument('teams', 'p1')));
+        $this->assertSame([], $this->store->fields(':teams:p1'));
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+    }
+
+    public function testAJoinedValueInAFilterIsNotCached(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->embed(static fn (Database $database): array => $database->find('plain', [
+            Query::join('children', 'child', [Query::on('name', 'child.parent')]),
+            Query::select(['$id', 'child.token']),
+        ]));
+        $this->database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'p1']));
+
+        $rows = $this->database->getDocument('teams', 'p1')->getAttribute('children');
+        $this->assertIsArray($rows);
+        $this->assertInstanceOf(Document::class, $rows[0]);
+        $this->assertSame('child-one', $rows[0]->getAttribute('child.token'));
+        $this->assertSame([], $this->store->fields(':teams:p1'));
     }
 
     public function testAMappedTypeIsCachedAsStored(): void
     {
         $this->database->setDocumentType('teams', MappedDocument::class);
         $this->database->setDocumentType('children', MappedDocument::class);
-        $teams = $this->database->getCollection('teams');
 
-        $this->assertInstanceOf(MappedDocument::class, $this->database->getDocument('teams', 'p1'));
-        $this->assertStringNotContainsString('child-one', $this->store->entry(':teams:p1', 'encrypted:'));
-        $this->assertNotSame('', $this->store->entry(':teams:p1', 'encrypted:'));
-
-        $written = [
-            'find' => $this->database->find('teams', [Query::equal('$id', ['p1'])])[0],
-            'update' => $this->database->updateDocument('teams', 'p1', new Document(['name' => 'renamed'])),
-        ];
-        foreach ($written as $source => $document) {
-            $form = $this->database->toCacheForm($teams, $document);
-            $this->assertNotNull($form, $source);
-            $this->assertCount(2, $form['stored'], $source);
-            $this->assertStringNotContainsString('child-one', \json_encode($form, JSON_THROW_ON_ERROR), $source);
+        foreach (['fill', 'hit'] as $read) {
+            $document = $this->database->getDocument('teams', 'p1');
+            $this->assertInstanceOf(MappedDocument::class, $document);
+            $this->assertSame(['child-one', 'child-two'], self::tokens($document), $read);
         }
-
-        $created = $this->database->createDocument('children', new Document(['$id' => 'c9', 'parent' => 'x', 'token' => 'created-value']));
-        $form = $this->database->toCacheForm($this->database->getCollection('children'), $created);
-        $this->assertNotNull($form);
-        $this->assertStringNotContainsString('created-value', \json_encode($form, JSON_THROW_ON_ERROR));
-    }
-
-    public function testADocumentReadElsewhereIsNotCached(): void
-    {
-        $document = new Document($this->database->getDocument('parents', 'p1')->getArrayCopy());
-
-        $this->assertNull($this->database->toCacheForm($this->database->getCollection('parents'), $document));
+        $this->assertStringNotContainsString('child-one', $this->json('teams', 'p1'));
     }
 
     public function testAValueDecodedFromNullIsDecodedAgain(): void
@@ -499,23 +596,6 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('default 0', $this->database->getDocument('parents', 'p3')->getAttribute('secret'));
         self::$decoded[] = 'changed';
         $this->assertSame('default 1', $this->database->getDocument('parents', 'p3')->getAttribute('secret'));
-    }
-
-    public function testAnObjectChangedInPlaceIsNotCached(): void
-    {
-        $collection = $this->database->getCollection('parents');
-        $this->database->updateDocument('parents', 'p1', new Document(['settings' => ['owner' => ['$id' => 'o1', 'note' => 'before']]]));
-
-        foreach (['fill', 'hit'] as $read) {
-            $document = $this->database->getDocument('parents', 'p1');
-            $this->assertNotNull($this->database->toCacheForm($collection, $document), $read);
-
-            $settings = $document->getAttribute('settings');
-            $this->assertIsArray($settings);
-            $this->assertInstanceOf(Document::class, $settings['owner']);
-            $settings['owner']->setAttribute('note', 'after');
-            $this->assertNull($this->database->toCacheForm($collection, $document), $read);
-        }
     }
 
     public function testACallerOwnedCacheHoldsNoEncryptedValue(): void
@@ -531,16 +611,6 @@ class StoredValueCacheTest extends TestCase
         $this->assertStringContainsString('plain-value', $this->store->all('plain#'));
     }
 
-    public function testRelatedCollectionsShareThePrefix(): void
-    {
-        $this->database->createCollection(Collection::create('books', attributes: [Attribute::string('title')]));
-        $this->assertSame('', $this->database->getCacheFieldPrefix($this->database->getCollection('books')));
-
-        $this->database->createRelationship('books', Relationship::manyToOne('children', key: 'child'));
-
-        $this->assertSame('encrypted:', $this->database->getCacheFieldPrefix($this->database->getCollection('books')));
-    }
-
     public function testAValueThatCannotBeDecodedIsKeptByAnUpdate(): void
     {
         $collection = $this->database->getCollection('parents');
@@ -554,25 +624,5 @@ class StoredValueCacheTest extends TestCase
 
         $row = $this->adapter->getDocument($collection, 'p1');
         $this->assertSame(['renamed', 'damaged'], [$row->getAttribute('name'), $row->getAttribute('secret')]);
-    }
-
-    public function testAListKeepsItsFormOutsideTheDocumentCache(): void
-    {
-        $collection = $this->database->getCollection('parents');
-        [$document] = $this->database->find('parents');
-        $form = $this->database->toCacheForm($collection, $document);
-
-        $this->assertNotNull($form);
-        $this->assertStringNotContainsString('child-one', \json_encode($form) ?: '');
-        $this->assertSame('encrypted:', $this->database->getCacheFieldPrefix($collection));
-        $this->assertSame(self::values($document), self::values($this->database->fromCacheForm('parents', $form['document'], $form['stored'])));
-    }
-
-    public function testAChangedValueIsNotCached(): void
-    {
-        $collection = $this->database->getCollection('parents');
-        $document = $this->database->getDocument('parents', 'p1')->setAttribute('secret', 'masked');
-
-        $this->assertNull($this->database->toCacheForm($collection, $document));
     }
 }

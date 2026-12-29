@@ -255,6 +255,14 @@ trait Transactions
      */
     private function withInvalidationScope(callable $callback): mixed
     {
+        $deferral = $this->deferral()->get();
+        if ($deferral !== null) {
+            // A write encodes what it read, so a filter that writes reads decoded values, which are not cached.
+            $deferral->refuse();
+
+            return $this->deferral()->with(null, fn () => $this->withInvalidationScope($callback));
+        }
+
         $context = $this->getEventContext();
         $outer = ! isset($this->queryCacheMutations[$context]);
         if ($outer) {

@@ -28,14 +28,6 @@ final class FilterRegistry extends Database
         self::$defaultFiltersRegistered = $defaultsRegistered;
     }
 
-    /**
-     * As in a process that has read nothing yet.
-     */
-    public static function forgetEmbedding(): void
-    {
-        self::$embedding = [];
-    }
-
     public static function clear(): void
     {
         self::restore([], false);

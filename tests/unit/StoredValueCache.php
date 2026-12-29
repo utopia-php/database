@@ -17,7 +17,7 @@ final class StoredValueCache extends HashAwareMemoryCache
         $fields = [];
         foreach (\array_keys($this->store) as $stored) {
             [$key, $field] = \explode("\0", (string) $stored) + ['', ''];
-            if (\str_ends_with($key, $suffix) && \preg_match('/^(encrypted:)?[0-9a-f]{32}$/', $field) === 1) {
+            if (\str_ends_with($key, $suffix) && \preg_match('/^[0-9a-f]{32}$/', $field) === 1) {
                 $fields[] = $field;
             }
         }
@@ -25,16 +25,19 @@ final class StoredValueCache extends HashAwareMemoryCache
         return $fields;
     }
 
-    public function entry(string $suffix, string $prefix): string
+    /**
+     * @return array<mixed>
+     */
+    public function entry(string $suffix, string $field): array
     {
         foreach ($this->store as $stored => $entry) {
-            [$key, $field] = \explode("\0", (string) $stored) + ['', ''];
-            if (\str_ends_with($key, $suffix) && \preg_match('/^'.$prefix.'[0-9a-f]{32}$/', $field) === 1) {
-                return \json_encode($entry, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            [$key, $name] = \explode("\0", (string) $stored) + ['', ''];
+            if (\str_ends_with($key, $suffix) && $name === $field) {
+                return \is_array($entry['data'] ?? null) ? $entry['data'] : [];
             }
         }
 
-        return '';
+        return [];
     }
 
     /**

@@ -1813,10 +1813,10 @@ class Database
      * string $collection): the value, the document it belongs to, this database, the key of the attribute and the id
      * of its collection. A user-defined callback declaring fewer parameters ignores the rest.
      *
-     * The value of an attribute with the filter named `encrypt` is cached as it is stored, and decoded on every read of
-     * the cached document. The attributes without that filter are decoded by then, so its decode must not depend on
-     * how another attribute is stored. A filter that decodes to documents should return them as they were read: they
-     * are recognised by their `$collection`.
+     * The filter named `encrypt` is decoded last, once every other attribute of the document is, and its value is
+     * cached as it is stored. While the filters of a document run, the documents they read from this database keep
+     * their `encrypt` values as stored: these are decoded in what the filters returned, where a value is still under
+     * its attribute in a document or an array with the `$collection` and `$id` it was read with.
      *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
@@ -2044,6 +2044,51 @@ class Database
      */
     public function decode(Document $collection, Document $document, array $selections = []): Document
     {
+        $outer = $this->deferral()->get();
+        $encrypted = $outer ?? new \Utopia\Database\Cache\Encrypted();
+        $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
+
+        return $outer === null
+            ? $this->decrypt($document, $encrypted->locate($document, $deferred))
+            : $document;
+    }
+
+    /**
+     * What a running filter reads leaves its encrypted values to, null when none runs.
+     *
+     * @var Value<\Utopia\Database\Cache\Encrypted|null>|null
+     */
+    private ?Value $deferral = null;
+
+    /**
+     * @return Value<\Utopia\Database\Cache\Encrypted|null>
+     */
+    private function deferral(): Value
+    {
+        if ($this->deferral === null) {
+            /** @var Value<\Utopia\Database\Cache\Encrypted|null> $deferral */
+            $deferral = new Value(null);
+            $this->deferral = $deferral;
+        }
+
+        return $this->deferral;
+    }
+
+    /**
+     * Decode a document in place but for the values of `encrypt` filters, in what its filters read too. Returns its own
+     * attributes left as stored, and the names of the ones an application's filter decoded, which may embed others.
+     *
+     * The classes of the cache are named in full here: an import would move the lines of the default filters, which are
+     * part of every cache field.
+     *
+     * @param  array<string>  $selections
+     * @param  \Utopia\Database\Cache\Encrypted  $encrypted  Told of the values left as stored
+     * @return array{attributes: array<string, array{filters: list<string>, array: bool}>, embedding: list<string>}
+     *
+     * @throws DatabaseException
+     */
+    private function decodeDeferred(Document $collection, Document $document, array $selections, \Utopia\Database\Cache\Encrypted $encrypted): array
+    {
         $allAttributes = Collection::fromDocument($collection)->attributes();
 
         $attributes = [];
@@ -2094,7 +2139,8 @@ class Database
         $filtering = null;
         $disabledFilters = null;
         $undecoded = [];
-        $forms = [];
+        $deferred = [];
+        $embedding = [];
 
         $hasRelationshipSelections = false;
         if ($selectionsMap !== null && $relationshipKeys !== []) {
@@ -2143,18 +2189,24 @@ class Database
                 || $selectAll
                 || ($selectionsMap !== null && isset($selectionsMap[$key]));
 
-            $stored = $value;
-            $active = [];
-
             if ($filters !== [] && ($selected || $hasRelationshipSelections)) {
                 $filtering ??= $this->filtering()->get();
                 $disabledFilters ??= $this->filterExclusions()->get() ?? [];
+                $active = $filtering ? self::activeFilters($filters, $disabledFilters) : [];
 
-                if ($filtering) {
-                    $active = $disabledFilters === []
-                        ? $filters
-                        : \array_values(\array_filter($filters, static fn (string $filter): bool => ! isset($disabledFilters[$filter])));
-                    [$value, $failed] = $this->decodeNodes($active, $value, $document, $key, $collection->getId());
+                if (\in_array(\Utopia\Database\Cache\Encrypted::FILTER, $active, true)) {
+                    if ($value !== []) {
+                        $deferred[$key] = ['filters' => $active, 'array' => $array];
+                    }
+                } elseif ($active !== []) {
+                    $stored = $value;
+                    $decode = fn (): array => $this->decodeNodes($active, $value, $document, $key, $collection->getId());
+                    if (\Utopia\Database\Cache\Encrypted::mayEmbed($active)) {
+                        $embedding[] = $key;
+                        [$value, $failed] = $this->deferral()->with($encrypted, $decode);
+                    } else {
+                        [$value, $failed] = $decode();
+                    }
                     if ($failed) {
                         $undecoded[$key] = $array ? $stored : $stored[0];
                     }
@@ -2163,14 +2215,6 @@ class Database
 
             $resolved = $array ? $value : $value[0];
             $filteredValue[$key] = $resolved;
-
-            // Named in full: an import would move the lines of the default filters, which are part of every cache field.
-            if ($filters !== [] && \in_array(\Utopia\Database\Cache\Stored::FILTER, $filters, true)) {
-                $encrypted = $array ? $stored : $stored[0];
-                if (($encrypted !== null && $encrypted !== []) || ($resolved !== null && $resolved !== [])) {
-                    $forms[$key] = \Utopia\Database\Cache\Stored::form($encrypted, $resolved, $active, $array);
-                }
-            }
 
             if ($selected) {
                 $document->setAttribute($key, $resolved);
@@ -2191,9 +2235,90 @@ class Database
             }
         }
 
-        \Utopia\Database\Cache\Stored::remember($document, $forms);
+        $document->setUndecoded($undecoded);
 
-        return $document->setUndecoded($undecoded);
+        // A filter may have removed one, and a selection leaves out the ones only decoded for a relationship.
+        $deferred = \array_filter($deferred, static fn (string $key): bool => $document->offsetExists($key), ARRAY_FILTER_USE_KEY);
+        $encrypted->add($document, $collection->getId(), $deferred);
+
+        return ['attributes' => $deferred, 'embedding' => $embedding];
+    }
+
+    /**
+     * @param  array<string>  $filters
+     * @param  array<string, bool>  $disabled
+     * @return list<string>
+     */
+    private static function activeFilters(array $filters, array $disabled): array
+    {
+        return \array_values(\array_filter($filters, static fn (string $filter): bool => ! isset($disabled[$filter])));
+    }
+
+    /**
+     * Decode the values a document holds as stored, in place.
+     *
+     * @param  list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>  $places  Where they are
+     *
+     * @throws DatabaseException
+     */
+    private function decrypt(Document $document, array $places): Document
+    {
+        /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
+        $done = new \SplObjectStorage();
+        foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
+            $this->decryptAt($document, $path, $attributes, $done);
+        }
+
+        return $document;
+    }
+
+    /**
+     * @param  Document|array<mixed>  $node
+     * @param  list<int|string>  $path
+     * @param  array<string, array{filters: list<string>, array: bool}>  $attributes
+     * @param  \SplObjectStorage<Document, null>  $done
+     * @return Document|array<mixed>
+     *
+     * @throws DatabaseException
+     */
+    private function decryptAt(Document|array $node, array $path, array $attributes, \SplObjectStorage $done): Document|array
+    {
+        if ($path !== []) {
+            $segment = \array_shift($path);
+            $child = $node[$segment] ?? null;
+            if ($child instanceof Document) {
+                $this->decryptAt($child, $path, $attributes, $done);
+            } elseif (\is_array($child)) {
+                $node[$segment] = $this->decryptAt($child, $path, $attributes, $done);
+            }
+
+            return $node;
+        }
+
+        if ($node instanceof Document) {
+            if ($done->offsetExists($node)) {
+                return $node;
+            }
+            $done->offsetSet($node);
+        }
+
+        /** @var array<string, mixed> $row */
+        $row = $node;
+        $document = $node instanceof Document ? $node : new Document($row);
+        $undecoded = $document->getUndecoded();
+        foreach ($attributes as $key => ['filters' => $filters, 'array' => $array]) {
+            $stored = $document->getAttribute($key);
+            [$nodes, $failed] = $this->decodeNodes($filters, $array && \is_array($stored) ? $stored : [$stored], $document, $key, $document->getCollection());
+            $value = $array ? $nodes : $nodes[0];
+            if ($failed) {
+                $undecoded[$key] = $stored;
+            }
+            $document->setAttribute($key, $value);
+            $node[$key] = $value;
+        }
+        $document->setUndecoded($undecoded);
+
+        return $node;
     }
 
     /**
@@ -2208,6 +2333,14 @@ class Database
      */
     protected function decodeJoins(Document $document, array $collections): Document
     {
+        $outer = $this->deferral()->get();
+        if ($outer !== null) {
+            // The document has these values under another name than they were read with, so they are decoded now.
+            $outer->refuse();
+
+            return $this->deferral()->with(null, fn (): Document => $this->decodeJoins($document, $collections));
+        }
+
         foreach ($this->joinedRows($document, $collections) as $alias => $row) {
             $collection = $collections[$alias];
             $keys = \array_map(\strval(...), \array_keys($row));
@@ -2219,9 +2352,6 @@ class Database
 
             foreach ($keys as $key) {
                 $document->setAttribute($alias.'.'.$key, $joined->getAttribute($key));
-                if (\Utopia\Database\Cache\Stored::isRemembered($joined, $key)) {
-                    \Utopia\Database\Cache\Stored::refuse($document, $alias.'.'.$key);
-                }
             }
         }
 
@@ -3333,7 +3463,7 @@ class Database
      * @param  array<int|string, mixed>  $nodes
      * @return array{array<int|string, mixed>, bool}
      */
-    protected function decodeNodes(array $filters, array $nodes, Document $document, string $attribute, string $collection): array
+    private function decodeNodes(array $filters, array $nodes, Document $document, string $attribute, string $collection): array
     {
         $filters = \array_reverse($filters);
         $failed = false;

@@ -1818,7 +1818,7 @@ class Database
      * their `encrypt` values as stored: these are decoded in what the filters returned, where a value is still under
      * its attribute in a document or an array with the `$collection` and `$id` it was read with. They cannot write to
      * a collection that has such an attribute, nor page by one with a cursor: that throws. Do so after the read has
-     * returned.
+     * returned. The decode of `encrypt` itself, which gets decoded values from what it reads, is not held to this.
      *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.

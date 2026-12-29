@@ -4709,6 +4709,9 @@ trait Documents
      * Execute a callback behind a version-protected cache-aside lookup. The result is not cached when the
      * callback decoded values of an `encrypt` filter, nor inside a filter.
      *
+     * The callback must not decode such values in a coroutine whose parent has ended: that is not noticed, and a
+     * result holding them is cached decoded.
+     *
      * @template T
      * @param  callable(): T  $callback
      * @return T

@@ -2,6 +2,7 @@
 
 namespace Utopia\Database\Cache;
 
+use Swoole\Coroutine;
 use Utopia\Cache\Cache;
 use Utopia\Cache\Exception\Unavailable;
 
@@ -12,6 +13,14 @@ use Utopia\Cache\Exception\Unavailable;
  */
 final readonly class Mutation
 {
+    private const int ATTEMPTS = 16;
+
+    /** How many lost swaps are tried again at once: a few writers settle without waiting. */
+    private const int AT_ONCE = 4;
+
+    /** The longest pause after a later lost swap, in milliseconds. */
+    private const int PAUSE_CAP = 32;
+
     public function __construct(private Cache $cache)
     {
     }
@@ -42,7 +51,7 @@ final readonly class Mutation
         $unfinished = Unfinished::of($key);
         $record = $key.'#state';
         $optional = null;
-        for ($attempt = 0; $attempt < 16; $attempt++) {
+        for ($attempt = 0; $attempt < self::ATTEMPTS; $attempt++) {
             $snapshot = $this->cache->loadVersioned($record);
             $state = $snapshot['value'];
             $changed = $state === false;
@@ -91,6 +100,8 @@ final readonly class Mutation
                     return $optional;
                 }
                 if ($epoch === false) {
+                    $this->pause($attempt);
+
                     continue;
                 }
             } elseif ($changed) {
@@ -106,6 +117,8 @@ final readonly class Mutation
                     continue;
                 }
                 if ($epoch === false) {
+                    $this->pause($attempt);
+
                     continue;
                 }
             }
@@ -121,5 +134,24 @@ final readonly class Mutation
         }
 
         throw new Unavailable("Cache mutation record kept changing '{$record}'");
+    }
+
+    /**
+     * Past AT_ONCE lost swaps, waits a random time, its ceiling doubling with each further
+     * one up to the cap, so that the writers which met on the record spread out. Nothing
+     * follows the last attempt, so it does not wait.
+     */
+    private function pause(int $attempt): void
+    {
+        if ($attempt < self::AT_ONCE || $attempt + 1 === self::ATTEMPTS) {
+            return;
+        }
+        $milliseconds = \random_int(1, \max(1, \min(1 << ($attempt - self::AT_ONCE), self::PAUSE_CAP)));
+
+        if (\extension_loaded('swoole') && Coroutine::getCid() > 0) {
+            Coroutine::sleep($milliseconds / 1000);
+        } else {
+            \usleep($milliseconds * 1000);
+        }
     }
 }

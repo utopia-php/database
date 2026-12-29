@@ -1817,7 +1817,8 @@ class Database
      * cached as it is stored. While the filters of a document run, the documents they read from this database keep
      * their `encrypt` values as stored: these are decoded in what the filters returned, where a value is still under
      * its attribute in a document or an array with the `$collection` and `$id` it was read with. They cannot write to
-     * a collection that has such an attribute through this database: that throws. Write after the read has returned.
+     * a collection that has such an attribute, nor page by one with a cursor: that throws. Do so after the read has
+     * returned.
      *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
@@ -2076,6 +2077,49 @@ class Database
     }
 
     /**
+     * Whether a filter decodes a document. Shared by every database, as the filter may write through another one what
+     * it read through this one; each coroutine has its own.
+     *
+     * @var Value<bool>|null
+     */
+    private static ?Value $decoding = null;
+
+    /**
+     * @return Value<bool>
+     */
+    private static function decoding(): Value
+    {
+        if (self::$decoding === null) {
+            /** @var Value<bool> $decoding */
+            $decoding = new Value(false);
+            self::$decoding = $decoding;
+        }
+
+        return self::$decoding;
+    }
+
+    /**
+     * Refuse a cursor to page by an encrypted attribute while a filter decodes a document: the cursor holds its value
+     * as stored, and would be encoded once more.
+     *
+     * @param  array<string>  $orderAttributes
+     *
+     * @throws \Utopia\Database\Exception\Order
+     */
+    private function assertCursorIsDecoded(Document $collection, array $orderAttributes): void
+    {
+        if ($this->deferral()->get() === null) {
+            return;
+        }
+
+        foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
+            if (\in_array($attribute->key, $orderAttributes, true) && \in_array(\Utopia\Database\Cache\Encrypted::FILTER, $attribute->filters, true)) {
+                throw new \Utopia\Database\Exception\Order("Cannot use a cursor ordered by encrypted attribute \"{$attribute->key}\" while a filter decodes a document. Page after the read has returned.", attribute: $attribute->key);
+            }
+        }
+    }
+
+    /**
      * Refuse a write to a collection with encrypted attributes while a filter decodes a document: what the filter
      * read holds these values as stored, and the write would encode them once more.
      *
@@ -2083,7 +2127,7 @@ class Database
      */
     private function assertWritable(Document $collection): void
     {
-        if ($this->deferral()->get() === null) {
+        if (! self::decoding()->get()) {
             return;
         }
 
@@ -2245,7 +2289,7 @@ class Database
                     $decode = fn (): array => $this->decodeNodes($active, $value, $document, $key, $collection->getId());
                     if (\Utopia\Database\Cache\Encrypted::canReturnDocuments($active)) {
                         $embedding[] = $key;
-                        [$value, $failed] = $this->deferral()->with($encrypted, $decode);
+                        [$value, $failed] = self::decoding()->with(true, fn (): array => $this->deferral()->with($encrypted, $decode));
                     } else {
                         [$value, $failed] = $decode();
                     }

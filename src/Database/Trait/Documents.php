@@ -5065,6 +5065,7 @@ trait Documents
             }
 
             $this->assertCursorOrdersAreComparable($collection, $orderAttributes, $joinedCollections);
+            $this->assertCursorIsDecoded($collection, $orderAttributes);
 
             if ($joins === [] && ! $distinct && $this->validation()->get() && $cursor->getId() === '') {
                 throw new QueryException('Invalid query: Invalid cursor: '.(new UID($this->adapter->limits()->uidLength))->getDescription());

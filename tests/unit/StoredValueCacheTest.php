@@ -18,6 +18,7 @@ use Utopia\Database\Collection;
 use Utopia\Database\Database;
 use Utopia\Database\Document;
 use Utopia\Database\Exception as DatabaseException;
+use Utopia\Database\Exception\Order as OrderException;
 use Utopia\Database\Permission;
 use Utopia\Database\Query;
 use Utopia\Database\Role;
@@ -649,6 +650,78 @@ class StoredValueCacheTest extends TestCase
 
         $this->assertSame(self::REFUSED, $message);
         $this->assertEquals($before, $this->rows());
+    }
+
+    public function testAFilterCannotWriteThroughAnotherHandleWhatItRead(): void
+    {
+        $other = $this->handle();
+        $before = $this->rows();
+        $this->embed(static fn (Database $database): Document => $other->updateDocument('children', 'c1', new Document([
+            'token' => $database->getDocument('children', 'c2')->getAttribute('token'),
+        ])));
+
+        try {
+            $this->database->getDocument('teams', 'p1');
+            $this->fail('The write must be refused');
+        } catch (DatabaseException $exception) {
+            $this->assertSame(self::REFUSED, $exception->getMessage());
+        }
+        $this->assertEquals($before, $this->rows());
+    }
+
+    public function testAnotherCoroutineWritesWhileAFilterDecodes(): void
+    {
+        if (! \extension_loaded('swoole')) {
+            $this->markTestSkipped('Swoole is not loaded');
+        }
+
+        $decoding = false;
+        $during = null;
+        $this->embed(static function () use (&$decoding): null {
+            $decoding = true;
+            Coroutine::sleep(0.05);
+            $decoding = false;
+
+            return null;
+        });
+        run(function () use (&$decoding, &$during): void {
+            Coroutine::create(function (): void {
+                $this->database->getDocument('teams', 'p1');
+            });
+            Coroutine::create(function () use (&$decoding, &$during): void {
+                Coroutine::sleep(0.01);
+                $during = $decoding;
+                $this->database->updateDocument('children', 'c1', new Document(['token' => 'new']));
+                $this->handle()->updateDocument('children', 'c2', new Document(['token' => 'new']));
+            });
+        });
+
+        $this->assertTrue($during);
+        foreach (['c1', 'c2'] as $id) {
+            $this->assertSame('new', $this->database->getDocument('children', $id)->getAttribute('token'));
+        }
+    }
+
+    public function testAFilterCannotPageByAnEncryptedAttribute(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $page = static function (Database $database, string $attribute): array {
+            [$first] = $database->find('children', [Query::orderAsc($attribute), Query::limit(1)]);
+
+            return $database->find('children', [Query::orderAsc($attribute), Query::cursorAfter($first)]);
+        };
+
+        $this->embed(static fn (Database $database): array => $page($database, 'parent'));
+        $this->assertCount(1, self::tokens($this->database->getDocument('teams', 'p1')));
+        $this->assertCount(1, $page($this->database, 'token'));
+
+        $this->embed(static fn (Database $database): array => $page($database, 'token'));
+        try {
+            $this->database->getDocument('teams', 'p1');
+            $this->fail('The cursor must be refused');
+        } catch (OrderException $exception) {
+            $this->assertSame('Cannot use a cursor ordered by encrypted attribute "token" while a filter decodes a document. Page after the read has returned.', $exception->getMessage());
+        }
     }
 
     public function testAFilterWritesToACollectionWithoutEncryptedAttributes(): void

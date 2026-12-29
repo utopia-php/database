@@ -1813,6 +1813,11 @@ class Database
      * string $collection): the value, the document it belongs to, this database, the key of the attribute and the id
      * of its collection. A user-defined callback declaring fewer parameters ignores the rest.
      *
+     * The value of an attribute with the filter named `encrypt` is cached as it is stored, and decoded on every read of
+     * the cached document. The attributes without that filter are decoded by then, so its decode must not depend on
+     * how another attribute is stored. A filter that decodes to documents should return them as they were read: they
+     * are recognised by their `$collection`.
+     *
      * @param string $name The unique filter name.
      * @param callable $encode Callback to transform the value before storage.
      * @param callable $decode Callback to transform the value after retrieval.
@@ -1826,17 +1831,6 @@ class Database
             'decode' => $decode,
             'signature' => self::computeCallableSignature($encode) . ':' . self::computeCallableSignature($decode),
         ];
-    }
-
-    /**
-     * Set how the document cache holds what the filter of this name decodes, whichever filter is registered under it.
-     *
-     * A collection with an attribute using such a filter is cached under fields of its own, so set it before the
-     * first read, and alike in every process sharing the cache.
-     */
-    public static function setFilterCaching(string $name, Filter\Caching $caching): void
-    {
-        self::$filterCaching[$name] = $caching;
     }
 
     private static function computeCallableSignature(callable $callable): string
@@ -2100,7 +2094,7 @@ class Database
         $filtering = null;
         $disabledFilters = null;
         $undecoded = [];
-        $cacheForms = null;
+        $forms = [];
 
         $hasRelationshipSelections = false;
         if ($selectionsMap !== null && $relationshipKeys !== []) {
@@ -2170,11 +2164,11 @@ class Database
             $resolved = $array ? $value : $value[0];
             $filteredValue[$key] = $resolved;
 
-            if (self::$filterCaching !== [] && self::cachesStored($filters)) {
-                $cacheForms ??= [];
-                $form = self::cacheForm($active, $array ? $stored : $stored[0], $resolved, $array);
-                if ($form !== false) {
-                    $cacheForms[$key] = $form;
+            // Named in full: an import would move the lines of the default filters, which are part of every cache field.
+            if ($filters !== [] && \in_array(\Utopia\Database\Cache\Stored::FILTER, $filters, true)) {
+                $encrypted = $array ? $stored : $stored[0];
+                if (($encrypted !== null && $encrypted !== []) || ($resolved !== null && $resolved !== [])) {
+                    $forms[$key] = \Utopia\Database\Cache\Stored::form($encrypted, $resolved, $active, $array);
                 }
             }
 
@@ -2197,7 +2191,9 @@ class Database
             }
         }
 
-        return $document->setUndecoded($undecoded)->setCacheForms($cacheForms);
+        \Utopia\Database\Cache\Stored::remember($document, $forms);
+
+        return $document->setUndecoded($undecoded);
     }
 
     /**
@@ -2223,6 +2219,9 @@ class Database
 
             foreach ($keys as $key) {
                 $document->setAttribute($alias.'.'.$key, $joined->getAttribute($key));
+                if (\Utopia\Database\Cache\Stored::isRemembered($joined, $key)) {
+                    \Utopia\Database\Cache\Stored::refuse($document, $alias.'.'.$key);
+                }
             }
         }
 

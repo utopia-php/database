@@ -710,6 +710,7 @@ class WithCacheTest extends TestCase
         $database->createCollection(Collection::create(id: 'parents', permissions: [
             Permission::read(Role::any()),
         ], documentSecurity: false));
+        $database->createCollection(Collection::create(id: 'children'));
 
         $queries = [
             Query::limit(25),

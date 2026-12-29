@@ -17,6 +17,7 @@ use Utopia\Database\Cache\Epoch;
 use Utopia\Database\Cache\Mutation;
 use Utopia\Database\Cache\Repeater;
 use Utopia\Database\Cache\Scope;
+use Utopia\Database\Cache\Stored;
 use Utopia\Database\Cache\Unpurged;
 use Utopia\Database\Capability;
 use Utopia\Database\Change;
@@ -42,7 +43,6 @@ use Utopia\Database\Exception\Schema as SchemaException;
 use Utopia\Database\Exception\Structure as StructureException;
 use Utopia\Database\Exception\Timeout as TimeoutException;
 use Utopia\Database\Exception\Type as TypeException;
-use Utopia\Database\Filter\Caching;
 use Utopia\Database\Hook\Lifecycle;
 use Utopia\Database\Hook\Preparation;
 use Utopia\Database\Hook\Queries;
@@ -118,8 +118,10 @@ trait Documents
 
     private const string DOCUMENT_CACHE_CHECKED_AT = 'checkedAt';
 
-    /** @var array<string, Caching> How the document cache holds what each filter decodes, by filter name. */
-    protected static array $filterCaching = [];
+    private const int EMBEDDING_LIMIT = 1024;
+
+    /** @var array<string, true> Ids of collections seen to embed encrypted values, so a read asks for their field first. */
+    protected static array $embedding = [];
 
     private int $cacheWriterTimeout = Scope::WRITER_TIMEOUT;
 
@@ -799,7 +801,17 @@ trait Documents
         $definition = $collection->getId() === self::METADATA;
         // The cache lower-cases keys; the hash key keeps the id's case, so casings an adapter tells apart keep separate fields.
         // A global collection's definition has one key for every tenant, and each tenant has its own collection epoch.
-        $field = $this->getCacheFieldPrefix($collection).\md5($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey);
+        $field = \md5($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey);
+        // Nothing is cached of a collection with relationships, so what those embed does not matter here.
+        $encryptedField = $definition || $relationships !== [] ? $field : $this->getCacheFieldPrefix($collection).$field;
+        $mayEmbed = false;
+        if ($encryptedField !== $field) {
+            if (isset(self::$embedding[$collection->getId()]) || Stored::profile($collection)['encrypted'] !== []) {
+                $field = $encryptedField;
+            } else {
+                $mayEmbed = true;
+            }
+        }
 
         // Collection definitions are cacheable because every schema mutation
         // persists the definition through updateMetadata(), which writes the
@@ -831,6 +843,12 @@ trait Documents
                 }
             } elseif ($epoch !== null) {
                 [$cached, $cachedForms] = $this->loadCachedDocument($documentKey, $field, $epoch) ?? [null, []];
+                if ($mayEmbed && ($cached === null || $this->isEncryptedInCache($collection, $cached))) {
+                    [$cached, $cachedForms] = $this->loadCachedDocument($documentKey, $encryptedField, $epoch) ?? [null, []];
+                    if ($cached !== null) {
+                        self::rememberEmbedding($collection->getId());
+                    }
+                }
             }
         } catch (Exception $e) {
             $cacheFailed = true;
@@ -966,7 +984,7 @@ trait Documents
 
         // Convert to custom document type if mapped
         if (isset($this->documentTypes[$collection->getId()])) {
-            $document = $this->newDocument($collection->getId(), $document->getArrayCopy());
+            $document = $this->convertDocument($collection->getId(), $document);
         }
 
         $document->setAttribute(Document::COLLECTION, $collection->getId());
@@ -997,8 +1015,12 @@ trait Documents
 
         try {
             if ($fillEpoch !== null && empty($relationships)) {
-                $form = $this->toCacheForm($collection, $document);
+                $form = $this->cacheForms()->take($collection, $document);
                 if ($form !== null) {
+                    if ($mayEmbed && $form['embeds']) {
+                        self::rememberEmbedding($collection->getId());
+                        $field = $encryptedField;
+                    }
                     $this->saveCachedDocument($documentKey, $field, $fillEpoch, $form['document'], $form['stored'], $version);
                 }
             } elseif ($fillDefinition) {
@@ -1106,49 +1128,67 @@ trait Documents
     }
 
     /**
-     * What the cache fields of a collection's documents start with: they are told apart when the collection has
-     * values the cache holds as stored, so a process that does not decode them never reads them.
+     * What the cache fields of a collection's documents start with: they are told apart when a document may have an
+     * encrypted value, which the cache holds as stored, so a process that does not decode them never reads them. That
+     * is a collection with an attribute using the `encrypt` filter, one with a filter of the application, which may
+     * embed documents that have such values, and one related to either.
+     *
+     * The document cache holds a document of the last two kinds that embeds no such value without the prefix.
      */
     public function getCacheFieldPrefix(Document $collection): string
     {
-        if (self::$filterCaching === []) {
-            return '';
-        }
+        $seen = [$collection->getId() => true];
 
-        foreach (Collection::fromDocument($collection)->attributes() as $attribute) {
-            if (self::cachesStored($attribute->filters)) {
-                return self::DOCUMENT_CACHE_STORED_PREFIX;
-            }
-        }
-
-        return '';
+        return $this->mayHaveEncrypted(Collection::fromDocument($collection), $seen)
+            ? self::DOCUMENT_CACHE_STORED_PREFIX
+            : '';
     }
 
     /**
-     * A document read from a collection as a cache may hold it: its array copy with the values of
-     * {@see Filter\Caching::Stored} filters as stored, in the documents it embeds too, and where they are. Null when
-     * it cannot be cached, as such a value is no longer the one decoded or the collection does not tell its fields apart.
+     * @param  array<string, true>  $seen  Ids of the collections looked at
+     */
+    private function mayHaveEncrypted(Collection $collection, array &$seen): bool
+    {
+        $profile = Stored::profile($collection);
+        if ($profile['encrypted'] !== [] || $profile['open']) {
+            return true;
+        }
+
+        foreach ($collection->attributes() as $attribute) {
+            $related = $attribute->relationship?->relatedCollection;
+            if ($related === null || isset($seen[$related])) {
+                continue;
+            }
+            $seen[$related] = true;
+            $definition = $this->silent(fn () => $this->findCollection($related));
+            if ($definition !== null && $this->mayHaveEncrypted($definition, $seen)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A document read from a collection as a cache may hold it, under a field starting with
+     * {@see getCacheFieldPrefix()}: its array copy with the values of `encrypt` filters as stored, in the documents it
+     * embeds too, and where they are. Null when it cannot be cached: such a value is not the one that was decoded, it
+     * was read through a join, or an embedded document's collection is not found.
      *
      * @return array{document: array<string, mixed>, stored: list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>}|null
      */
     public function toCacheForm(Document $collection, Document $document): ?array
     {
-        $copy = $document->getArrayCopy();
-        $stored = [];
-
-        if (! self::replaceDecoded($document, $copy, [], $stored)) {
-            return null;
-        }
-        if ($stored !== [] && $this->getCacheFieldPrefix($collection) === '') {
+        $form = $this->cacheForms()->take(Collection::fromDocument($collection), $document);
+        if ($form === null || ($form['stored'] !== [] && $this->getCacheFieldPrefix($collection) === '')) {
             return null;
         }
 
-        /** @var array<string, mixed> $copy */
-        return ['document' => $copy, 'stored' => $stored];
+        return ['document' => $form['document'], 'stored' => $form['stored']];
     }
 
     /**
-     * The document of {@see toCacheForm()}, its values decoded.
+     * The document of {@see toCacheForm()}, its values decoded. Check that it may be read first.
      *
      * @param  array<string, mixed>  $document
      * @param  array<mixed>  $stored
@@ -1163,100 +1203,40 @@ trait Documents
         return $document;
     }
 
-    /**
-     * @param  array<string>  $filters
-     */
-    private static function cachesStored(array $filters): bool
+    private function cacheForms(): Stored
     {
-        foreach ($filters as $filter) {
-            if (isset(self::$filterCaching[$filter])) {
-                return true;
-            }
-        }
-
-        return false;
+        return new Stored(fn (string $id): ?Collection => $this->silent(fn () => $this->findCollection($id)));
     }
 
     /**
-     * How the cache holds an attribute's value read through these filters: as stored, with what decodes it; as
-     * decoded (false); or not at all (null), when a filter returned something else than the documents it declares.
+     * Whether a copy cached without the prefix embeds encrypted values, decoded: another version may have saved it.
      *
-     * @param  array<string>  $filters
-     * @return array{stored: mixed, decoded: mixed, filters: list<string>, array: bool}|false|null
+     * @param  array<mixed>  $document
      */
-    private static function cacheForm(array $filters, mixed $stored, mixed $decoded, bool $array): array|false|null
+    private function isEncryptedInCache(Collection $collection, array $document): bool
     {
-        $form = false;
+        $document[Document::COLLECTION] = $collection->getId();
 
-        foreach ($filters as $filter) {
-            $caching = self::$filterCaching[$filter] ?? null;
-            if ($caching === Caching::Stored && $stored !== null && $stored !== []) {
-                return ['stored' => $stored, 'decoded' => $decoded, 'filters' => \array_values($filters), 'array' => $array];
-            }
-            if ($caching !== Caching::Embedded || $decoded === null) {
-                continue;
-            }
-            foreach (\is_array($decoded) ? $decoded : [$decoded] as $node) {
-                if (! $node instanceof Document || $node->getCacheForms() === null) {
-                    $form = null;
-                }
-            }
+        return $this->cacheForms()->isEncrypted($document);
+    }
+
+    private static function rememberEmbedding(string $collection): void
+    {
+        if (\count(self::$embedding) >= self::EMBEDDING_LIMIT) {
+            self::$embedding = [];
         }
-
-        return $form;
+        self::$embedding[$collection] = true;
     }
 
     /**
-     * Put the stored values of a document and the ones it embeds in its copy, and list where they are.
-     *
-     * @param  array<int|string, mixed>  $copy
-     * @param  list<int|string>  $path
-     * @param  list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>  $stored
+     * The document as the type mapped to its collection, with what is known of how its values were read.
      */
-    private static function replaceDecoded(Document $document, array &$copy, array $path, array &$stored): bool
+    private function convertDocument(string $collection, Document $document): Document
     {
-        $attributes = [];
+        $converted = $this->newDocument($collection, $document->getArrayCopy())->setUndecoded($document->getUndecoded());
+        Stored::carry($document, $converted);
 
-        foreach ($document->getCacheForms() ?? [] as $key => $form) {
-            if (! $document->offsetExists($key)) {
-                continue;
-            }
-            if ($form === null || $document->offsetGet($key) !== $form['decoded']) {
-                return false;
-            }
-            $copy[$key] = $form['stored'];
-            $attributes[$key] = ['filters' => $form['filters'], 'array' => $form['array']];
-        }
-
-        if ($attributes !== []) {
-            $stored[] = ['path' => $path, 'attributes' => $attributes];
-        }
-
-        foreach ($document as $key => $value) {
-            if (isset($attributes[$key]) || ! isset($copy[$key]) || ! \is_array($copy[$key])) {
-                continue;
-            }
-            if ($value instanceof Document) {
-                if (! self::replaceDecoded($value, $copy[$key], [...$path, $key], $stored)) {
-                    return false;
-                }
-
-                continue;
-            }
-            if (! \is_array($value)) {
-                continue;
-            }
-            foreach ($value as $index => $node) {
-                if (! $node instanceof Document || ! isset($copy[$key][$index]) || ! \is_array($copy[$key][$index])) {
-                    continue;
-                }
-                if (! self::replaceDecoded($node, $copy[$key][$index], [...$path, $key, $index], $stored)) {
-                    return false;
-                }
-            }
-        }
-
-        return true;
+        return $converted;
     }
 
     /**
@@ -1291,10 +1271,11 @@ trait Documents
                 if ($failed) {
                     $undecoded[$key] = $value;
                 }
-                $forms[$key] = ['stored' => $value, 'decoded' => $decoded, 'filters' => $filters, 'array' => $array];
+                $forms[$key] = Stored::form($value, $decoded, $filters, $array);
                 $node->setAttribute($key, $decoded);
             }
-            $node->setUndecoded($undecoded)->setCacheForms($forms);
+            $node->setUndecoded($undecoded);
+            Stored::remember($node, $forms);
         }
     }
 
@@ -1672,7 +1653,7 @@ trait Documents
         $document = $this->decode($collection, $document);
 
         if (isset($this->documentTypes[$collection->getId()])) {
-            $document = $this->newDocument($collection->getId(), $document->getArrayCopy());
+            $document = $this->convertDocument($collection->getId(), $document);
         }
 
         $document = $this->decorateDocument(Event::DocumentCreate, $collection, $document);
@@ -2364,7 +2345,7 @@ trait Documents
 
         // Convert to custom document type if mapped
         if (isset($this->documentTypes[$collection->getId()])) {
-            $document = $this->newDocument($collection->getId(), $document->getArrayCopy());
+            $document = $this->convertDocument($collection->getId(), $document);
         }
 
         $document = $this->decorateDocument(Event::DocumentUpdate, $collection, $document);
@@ -4875,7 +4856,8 @@ trait Documents
     }
 
     /**
-     * Execute a callback behind a version-protected cache-aside lookup.
+     * Execute a callback behind a version-protected cache-aside lookup. Documents of a collection with encrypted
+     * attributes, or embedding such documents, are not cached.
      *
      * @template T
      * @param  callable(): T  $callback
@@ -4950,9 +4932,16 @@ trait Documents
                             $decoded = false;
                         } else {
                             $documents = [];
+                            $forms = $this->cacheForms();
 
                             foreach ($payload as $item) {
                                 if (! \is_array($item)) {
+                                    $decoded = false;
+                                    break;
+                                }
+
+                                // Saved by a version that caches encrypted values decoded.
+                                if ($forms->isEncrypted($item)) {
                                     $decoded = false;
                                     break;
                                 }
@@ -5017,7 +5006,8 @@ trait Documents
             try {
                 $encoded = $this->encodeCacheValue($callbackValue);
 
-                if ($encoded !== false) {
+                // Its key is the caller's, so it cannot be told apart from one an older version reads as decoded.
+                if ($encoded !== false && ! $this->cacheForms()->isEncrypted($encoded['value'])) {
                     $this->cache->saveWithLease($physicalKey, $encoded, '', $version);
                 }
             } catch (Throwable $error) {
@@ -5402,9 +5392,7 @@ trait Documents
             }
 
             if ($hasCustomType) {
-                $node = $this->newDocument($collectionId, $node->getArrayCopy())
-                    ->setUndecoded($node->getUndecoded())
-                    ->setCacheForms($node->getCacheForms());
+                $node = $this->convertDocument($collectionId, $node);
             }
 
             if (! $node->isEmpty()) {

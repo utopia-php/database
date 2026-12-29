@@ -7,17 +7,17 @@
 - Callbacks registered with `Database::addFilter()` receive the attribute key and the collection id, on encode and
   decode: `fn ($value, $document, $database, $attribute, $collection)`. Callbacks that declare fewer parameters keep
   working. A subclass that overrides `encodeAttribute()` or `decodeAttribute()` must add the new parameters.
-- `Database::setFilterCaching($name, Caching::Stored)` makes the document cache hold the values of a filter as they are
-  stored, and decode them on every read. `Caching::Embedded` declares a filter that returns documents with such values,
-  which are held as stored too. Collections using either are cached under fields starting with `encrypted:`. All other
-  collections keep their fields.
 - `toCacheForm()`, `fromCacheForm()` and `getCacheFieldPrefix()` let an application that caches documents itself hold
-  them the same way.
+  their encrypted values as stored, as the document cache does.
 
 ### Changed
 
 - An attribute with the `encrypt` filter cannot be grouped by, selected in a distinct read, or aggregated other than
   with `count`: these read the stored ciphertext as if it were the value. The read throws `Exception\Query`.
+- The document cache holds the value of an attribute with the `encrypt` filter as it is stored, and decodes it on every
+  read, after the permission check. So do the rows a filter embeds from a collection with such an attribute. These
+  documents are cached under fields starting with `encrypted:`. All others keep their fields.
+- `withCache()` no longer caches documents of a collection with an `encrypt` attribute, or that embed such documents.
 
 ## 10.6.6
 

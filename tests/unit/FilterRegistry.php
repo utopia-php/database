@@ -3,7 +3,6 @@
 namespace Tests\Unit;
 
 use Utopia\Database\Database;
-use Utopia\Database\Filter\Caching;
 
 final class FilterRegistry extends Database
 {
@@ -30,19 +29,11 @@ final class FilterRegistry extends Database
     }
 
     /**
-     * @return array<string, Caching>
+     * As in a process that has read nothing yet.
      */
-    public static function caching(): array
+    public static function forgetEmbedding(): void
     {
-        return self::$filterCaching;
-    }
-
-    /**
-     * @param  array<string, Caching>  $caching
-     */
-    public static function restoreCaching(array $caching): void
-    {
-        self::$filterCaching = $caching;
+        self::$embedding = [];
     }
 
     public static function clear(): void

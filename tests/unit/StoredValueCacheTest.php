@@ -678,6 +678,31 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame('E:E:value', $row->getAttribute('token'));
     }
 
+    public function testAWriteInAnEncodeFilterWritesBackWhatWasRead(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $this->embed(static function (Database $database): array {
+            $token = $database->getDocument('children', 'c1')->getAttribute('token');
+            $written = false;
+            Database::addFilter('encrypt', static function (mixed $value) use ($database, $token, &$written): string {
+                if (! $written) {
+                    $written = true;
+                    $database->updateDocument('children', 'c1', new Document(['parent' => 'moved', 'token' => $token]));
+                }
+
+                return 'wrapped('.\base64_encode(\is_string($value) ? $value : '').')';
+            }, static fn (mixed $value): mixed => \is_string($value) ? \base64_decode(\substr($value, 8, -1)) : $value);
+            $database->updateDocument('children', 'c2', new Document(['token' => 'new']));
+
+            return [];
+        });
+        $this->database->getDocument('teams', 'p1');
+
+        $row = $this->adapter->getDocument($this->database->getCollection('children'), 'c1');
+        $this->assertSame('moved', $row->getAttribute('parent'));
+        $this->assertSame('wrapped('.\base64_encode('child-one').')', $row->getAttribute('token'));
+    }
+
     public function testAValueIsDecodedAsItsDocumentWasRead(): void
     {
         $secret = null;

@@ -27,6 +27,8 @@ final class Encrypted
 
     private bool $cacheable = true;
 
+    private ?Document $decoded = null;
+
     /**
      * Whether one of the filters is the application's, so may return documents it read.
      *
@@ -112,6 +114,28 @@ final class Encrypted
         }
 
         return $sources;
+    }
+
+    /**
+     * What the document to write next held as stored is decoded. A second pass could take a decoded value for the
+     * stored one of another document.
+     */
+    public function markDecoded(Document $document): void
+    {
+        $this->decoded = $document;
+    }
+
+    /**
+     * Whether the document was marked, once.
+     */
+    public function takeDecoded(Document $document): bool
+    {
+        if ($this->decoded !== $document) {
+            return false;
+        }
+        $this->decoded = null;
+
+        return true;
     }
 
     /**

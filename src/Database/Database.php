@@ -2107,7 +2107,7 @@ class Database
     private function decodeReadAsStored(Document $collection, Document $document, string $id): void
     {
         $encrypted = $this->deferral()->get() ?? $this->readAsStored()->get();
-        if ($encrypted === null) {
+        if ($encrypted === null || $encrypted->takeDecoded($document)) {
             return;
         }
 
@@ -2138,18 +2138,15 @@ class Database
     }
 
     /**
-     * Encode a document {@see decodeReadAsStored()} was called for. A second pass could take a decoded value for the
-     * stored one of another document.
+     * Encode a document {@see decodeReadAsStored()} was called for, without another call.
      *
      * @throws DatabaseException
      */
     private function encodeDecoded(Document $collection, Document $document, bool $applyDefaults = true): Document
     {
-        $encode = fn (): Document => $this->encode($collection, $document, $applyDefaults);
+        ($this->deferral()->get() ?? $this->readAsStored()->get())?->markDecoded($document);
 
-        return ($this->deferral()->get() ?? $this->readAsStored()->get()) === null
-            ? $encode()
-            : $this->deferral()->with(null, fn (): Document => $this->readAsStored()->with(null, $encode));
+        return $this->encode($collection, $document, $applyDefaults);
     }
 
     /**

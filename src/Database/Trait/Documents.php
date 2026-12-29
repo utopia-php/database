@@ -4741,7 +4741,7 @@ trait Documents
             return $callback();
         }
 
-        $physicalKey = $key.'#'.$epoch.':'.$hash;
+        $physicalKey = $key.'#'.$epoch.':'.self::DOCUMENT_CACHE_VERSION.':'.$hash;
 
         $shouldRefreshCache = false;
 
@@ -4757,8 +4757,7 @@ trait Documents
                 ? $cached['value']
                 : false;
 
-            // Saved by a version that cached decoded values.
-            if ($cachedValue !== false && ! $this->hasEncrypted($cachedValue)) {
+            if ($cachedValue !== false) {
                 $decoded = $cachedValue;
                 $collectionId = $cached['collection'] ?? null;
 
@@ -4843,8 +4842,16 @@ trait Documents
             return $callback();
         }
 
+        $outer = $this->joinedReads()->get();
         $joined = new Encrypted();
-        $callbackValue = $this->joinedReads()->with($joined, $callback);
+        try {
+            $callbackValue = $this->joinedReads()->with($joined, $callback);
+        } finally {
+            if (! $joined->isCacheable()) {
+                // The callback of an enclosing withCache() may return these values too.
+                $outer?->preventCaching();
+            }
+        }
 
         if ($callbackValue !== false && $joined->isCacheable()) {
             try {

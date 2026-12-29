@@ -848,7 +848,7 @@ class WithCacheTest extends TestCase
     {
         $epoch = 'test-epoch';
         $cache->save(\strtolower($key.'#epoch'), $epoch);
-        $cache->save(\strtolower($key.'#'.$epoch.':'.$hash), $value);
+        $cache->save(\strtolower($key.'#'.$epoch.':2:'.$hash), $value);
     }
 }
 

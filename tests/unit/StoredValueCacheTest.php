@@ -617,18 +617,17 @@ class StoredValueCacheTest extends TestCase
     {
         $this->database->withCache('own', fn (): array => ['a' => 1]);
         [$key] = $this->store->keys('own#');
-        $child = ['$id' => 'c1', '$collection' => 'children', 'token' => 'older-value'];
+        $this->assertStringEndsWith(':2:', $key);
+        $this->store->purge($key);
+        $this->store->save(\substr($key, 0, -2), ['value' => [['$id' => 'x', 'child.token' => 'older-value']]], '');
 
-        foreach ([['value' => $child], ['collection' => 'children', 'type' => 'documents', 'value' => [$child]]] as $entry) {
-            $this->store->save($key, $entry, '');
-            self::$decoded = [];
-            $this->database->withCache('own', static function (): string {
-                self::$decoded[] = 'read again';
+        self::$decoded = [];
+        $this->database->withCache('own', static function (): string {
+            self::$decoded[] = 'read again';
 
-                return 'fresh';
-            });
-            $this->assertSame(['read again'], self::decoded());
-        }
+            return 'fresh';
+        });
+        $this->assertSame(['read again'], self::decoded());
     }
 
     public function testACallerOwnedCacheHoldsNoJoinedEncryptedValue(): void
@@ -637,12 +636,13 @@ class StoredValueCacheTest extends TestCase
         $this->database->createDocument('plain', new Document(['$id' => 'y', 'name' => 'p1']));
 
         foreach (['parent' => true, 'token' => false] as $attribute => $cached) {
-            $rows = $this->database->withCache('joined-'.$attribute, fn (): array => $this->database->find('plain', [
+            $read = fn (): array => $this->database->withCache('joined-'.$attribute, fn (): array => $this->database->find('plain', [
                 Query::join('children', 'child', [Query::on('name', 'child.parent')]),
                 Query::select(['$id', 'child.'.$attribute]),
             ]));
-            $this->assertCount(2, $rows);
+            $this->assertCount(2, $this->database->withCache('outer-'.$attribute, $read));
             $this->assertSame($cached, $this->store->all('joined-'.$attribute.'#') !== '', $attribute);
+            $this->assertSame($cached, $this->store->all('outer-'.$attribute.'#') !== '', $attribute);
         }
     }
 

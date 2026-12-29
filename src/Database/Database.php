@@ -2100,8 +2100,8 @@ class Database
     }
 
     /**
-     * What a read now leaves its encrypted values to, null when it decodes them: outside a filter, and in the decode
-     * of `encrypt`, which may write what it reads.
+     * What a read now leaves its encrypted values to, null when it decodes them: outside a filter, and in the filters
+     * of an encrypted attribute, which may write what they read.
      */
     private function deferredTo(): ?\Utopia\Database\Cache\Encrypted
     {
@@ -2385,17 +2385,21 @@ class Database
      */
     private function decrypt(Document $document, array $places, string $collection): Document
     {
-        if ($places !== []) {
-            self::decryptedReads()->get()?->preventCaching();
+        if ($places === []) {
+            return $document;
         }
+        self::decryptedReads()->get()?->preventCaching();
 
-        /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
-        $done = new \SplObjectStorage();
-        foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
-            $this->decryptPath($document, $path, $attributes, $done, $path === [] ? $collection : null);
-        }
+        // The filters of an encrypted attribute may write, also when a filter made the read.
+        return self::decoding()->with(false, function () use ($document, $places, $collection): Document {
+            /** @var \SplObjectStorage<Document, null> $done A document a filter embedded twice is decoded once. */
+            $done = new \SplObjectStorage();
+            foreach ($places as ['path' => $path, 'attributes' => $attributes]) {
+                $this->decryptPath($document, $path, $attributes, $done, $path === [] ? $collection : null);
+            }
 
-        return $document;
+            return $document;
+        });
     }
 
     /**
@@ -3603,11 +3607,7 @@ class Database
         foreach ($nodes as $index => $node) {
             foreach ($filters as $filter) {
                 $encoded = $node;
-                $decode = fn (): mixed => $this->decodeAttribute($filter, $node, $document, $attribute, $collection);
-                // The decode of `encrypt` may write, also when a filter made the read.
-                $node = $filter === \Utopia\Database\Cache\Encrypted::FILTER && self::decoding()->get()
-                    ? self::decoding()->with(false, $decode)
-                    : $decode();
+                $node = $this->decodeAttribute($filter, $node, $document, $attribute, $collection);
                 $failed = $failed || ($node === false && $encoded !== false && $encoded !== null);
             }
             $nodes[$index] = $node;

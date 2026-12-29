@@ -806,6 +806,54 @@ class StoredValueCacheTest extends TestCase
         $this->assertSame(['child-two', 'child-two', 'child-two'], $audits());
     }
 
+    public function testAnotherFilterOfAnEncryptedAttributeWritesInAReadOfAFilter(): void
+    {
+        $this->open(new SQLite(new PDO('sqlite::memory:')));
+        $first = $this->database;
+        $writes = false;
+        Database::addFilter('audited', static fn (mixed $value): mixed => $value, static function (mixed $value, Document $document, Database $database) use (&$writes, $first): mixed {
+            if ($writes) {
+                $writes = false;
+                $database->createDocument('children', new Document([
+                    'parent' => 'audit',
+                    'token' => $first->getDocument('children', 'c2')->getAttribute('token'),
+                ]));
+            }
+
+            return $value;
+        });
+        $this->database->createCollection(Collection::create('chained', attributes: [
+            Attribute::string('token', 1024, filters: ['audited', 'encrypt']),
+        ], permissions: [Permission::read(Role::any()), Permission::create(Role::any())]));
+        $this->database->createDocument('chained', new Document(['$id' => 'x', 'token' => 'chained-value']));
+        // The adapter both handles use has one authorization.
+        $other = $this->handle()->setAuthorization($this->database->getAuthorization());
+
+        $this->embed(static fn (): Document => $other->getDocument('chained', 'x'));
+        $writes = true;
+        $this->database->getDocument('teams', 'p1');
+
+        $audits = $this->database->find('children', [Query::equal('parent', ['audit'])]);
+        $this->assertSame(['child-two'], \array_map(static fn (Document $row): mixed => $row->getAttribute('token'), $audits));
+    }
+
+    public function testACallerOwnedCacheOfAnotherHandleHoldsNothingReadInAFilter(): void
+    {
+        $other = $this->handle()->setAuthorization($this->database->getAuthorization());
+        $token = static fn (Database $database): mixed => $other->withCache(
+            'token',
+            static fn (): mixed => $database->getDocument('children', 'c1')->getAttribute('token'),
+        );
+        $this->embed(static function (Database $database) use ($token): null {
+            $token($database);
+
+            return null;
+        });
+        $this->database->getDocument('teams', 'p1');
+
+        $this->assertSame('child-one', $token($this->database));
+    }
+
     #[TestWith([false], 'both callbacks')]
     #[TestWith([true], 'the decode only')]
     public function testWhatAReplacedBuiltInFilterEmbedsIsCachedAsStored(bool $keepsEncode): void

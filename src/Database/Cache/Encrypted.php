@@ -58,7 +58,7 @@ final class Encrypted
 
         // As it was read: what a filter does to it later does not change how the value decodes. A clone would follow a
         // document that embeds itself without end.
-        $source = new Document(\iterator_to_array($document));
+        $source = $document::fromArray(\iterator_to_array($document));
         foreach ($attributes as $key => $attribute) {
             $this->values[$collection][$document->getId()][$key][] = ['document' => $source, 'stored' => $document->getAttribute($key), ...$attribute];
         }

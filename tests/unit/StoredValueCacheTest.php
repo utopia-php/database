@@ -751,6 +751,7 @@ class StoredValueCacheTest extends TestCase
 
     public function testAValueIsDecodedAsItsDocumentWasRead(): void
     {
+        $this->database->setDocumentType('children', MappedDocument::class);
         $secret = null;
         $this->embed(static function (Database $database) use (&$secret): array {
             // The document it creates has the filter too.
@@ -761,7 +762,7 @@ class StoredValueCacheTest extends TestCase
                 $secret ??= $value;
 
                 return $value;
-            }, static fn (mixed $value, Document $document): string => 'of '.$document->getId());
+            }, static fn (mixed $value, Document $document): string => $document::class.' '.$document->getId());
             $child = $database->getDocument('children', 'c1');
             $token = $child->getAttribute('token');
             $child->setAttribute('$id', 'renamed');
@@ -771,7 +772,7 @@ class StoredValueCacheTest extends TestCase
         });
         $this->database->getDocument('teams', 'p1');
 
-        $this->assertSame('of c1', $secret);
+        $this->assertSame(MappedDocument::class.' c1', $secret);
     }
 
     public function testAFilterThatWritesNothingNewDoesNotUpdate(): void

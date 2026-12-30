@@ -13,6 +13,7 @@ use Utopia\Database\Adapter\Feature;
 use Utopia\Database\Adapter\ReadWritePool;
 use Utopia\Database\Aggregation;
 use Utopia\Database\Attribute;
+use Utopia\Database\Cache\Encrypted;
 use Utopia\Database\Cache\Epoch;
 use Utopia\Database\Cache\Mutation;
 use Utopia\Database\Cache\Repeater;
@@ -106,6 +107,11 @@ trait Documents
     private const string DOCUMENT_CACHE_FIELD = 'field';
 
     private const string DOCUMENT_CACHE_VALUE = 'document';
+
+    private const string DOCUMENT_CACHE_ENCRYPTED = 'encrypted';
+
+    /** Part of every field: versions that cache another form neither read nor overwrite each other's copies. */
+    private const string DOCUMENT_CACHE_VERSION = '2';
 
     private const string DOCUMENT_CACHE_COLLECTION_EPOCH = 'collectionEpoch';
 
@@ -791,7 +797,7 @@ trait Documents
         $definition = $collection->getId() === self::METADATA;
         // The cache lower-cases keys; the hash key keeps the id's case, so casings an adapter tells apart keep separate fields.
         // A global collection's definition has one key for every tenant, and each tenant has its own collection epoch.
-        $field = \md5($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey);
+        $field = \md5(self::DOCUMENT_CACHE_VERSION.':'.($definition ? $hashKey.':'.\json_encode($this->adapter->getTenant()) : $hashKey));
 
         // Collection definitions are cacheable because every schema mutation
         // persists the definition through updateMetadata(), which writes the
@@ -811,6 +817,7 @@ trait Documents
         $fillEpoch = $inTransaction ? null : $epoch;
         $fillDefinition = $cacheable && $definition && ! $inTransaction;
         $cached = null;
+        $encryptedPlaces = [];
         $collectionEpoch = null;
         $cacheFailed = false;
         try {
@@ -821,7 +828,7 @@ trait Documents
                     $collectionEpoch = $entry[self::DOCUMENT_CACHE_COLLECTION_EPOCH] ?? null;
                 }
             } elseif ($epoch !== null) {
-                $cached = $this->loadCachedDocument($documentKey, $field, $epoch);
+                [$cached, $encryptedPlaces] = $this->loadCachedDocument($collection, $documentKey, $field, $epoch) ?? [null, []];
             }
         } catch (Exception $e) {
             $cacheFailed = true;
@@ -847,6 +854,13 @@ trait Documents
                 ]))) {
                     return $this->newDocument($collection->getId(), []);
                 }
+            }
+
+            $outer = $this->deferredTo();
+            if ($outer === null) {
+                $this->decrypt($document, $encryptedPlaces, $collection->getId());
+            } else {
+                $outer->keepAt($document, $encryptedPlaces);
             }
 
             $document = $this->decorateDocument(Event::DocumentRead, $collection, $document);
@@ -926,7 +940,7 @@ trait Documents
 
             try {
                 if ($fillEpoch !== null && empty($relationships) && $missing) {
-                    $this->saveCachedDocument($documentKey, $field, $fillEpoch, [self::CACHE_EMPTY_MARKER => true], $version);
+                    $this->saveCachedDocument($documentKey, $field, $fillEpoch, [self::CACHE_EMPTY_MARKER => true], [], $version);
                 } elseif ($fillDefinition) {
                     $this->saveCachedDefinition($documentKey, $field, [self::CACHE_EMPTY_MARKER => true], [], $version);
                 }
@@ -970,7 +984,20 @@ trait Documents
         }
 
         $document = $this->casting($collection, $document);
-        $document = $this->decode($collection, $document, $selections);
+        $outer = $this->deferredTo();
+        $encrypted = $outer ?? new Encrypted();
+        $deferred = $this->decodeDeferred($collection, $document, $selections, $encrypted);
+        $copy = null;
+        $places = [];
+        if ($outer === null || $fillEpoch !== null) {
+            $places = $encrypted->find($document, $deferred);
+        }
+        if ($fillEpoch !== null && empty($relationships) && $encrypted->isCacheable()) {
+            $copy = $places === [] ? $document->getArrayCopy() : Encrypted::toCacheArray($document);
+        }
+        if ($outer === null) {
+            $this->decrypt($document, $places, $collection->getId());
+        }
         if (! empty($joins)) {
             $document = $this->decodeJoins($document, $joinedByAlias);
             foreach ($outerJoinIds as $outerJoinId) {
@@ -985,8 +1012,8 @@ trait Documents
         }
 
         try {
-            if ($fillEpoch !== null && empty($relationships)) {
-                $this->saveCachedDocument($documentKey, $field, $fillEpoch, $document->getArrayCopy(), $version);
+            if ($fillEpoch !== null && $copy !== null) {
+                $this->saveCachedDocument($documentKey, $field, $fillEpoch, $copy, $places, $version);
             } elseif ($fillDefinition) {
                 $this->saveCachedDefinition(
                     $documentKey,
@@ -1047,12 +1074,12 @@ trait Documents
     }
 
     /**
-     * What a read under $epoch may serve from a document's cache slot: its copy, the absence
-     * marker, or null when the slot holds nothing for this read.
+     * What a read under $epoch may serve from a document's cache slot: its copy with the places of the values it
+     * holds as stored, the absence marker, or null when the slot holds nothing for this read.
      *
-     * @return array<mixed>|null
+     * @return array{array<mixed>, list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>}|null
      */
-    private function loadCachedDocument(string $documentKey, string $field, string $epoch): ?array
+    private function loadCachedDocument(Collection $collection, string $documentKey, string $field, string $epoch): ?array
     {
         $entry = $this->cache->load($documentKey, self::TTL, $field);
         if (! \is_array($entry)) {
@@ -1068,18 +1095,35 @@ trait Documents
             return null;
         }
 
-        return $document;
+        if (isset($document[self::CACHE_EMPTY_MARKER])) {
+            return [$document, []];
+        }
+
+        $expected = [];
+        if ($this->filtering()->get()) {
+            $disabled = $this->filterExclusions()->get() ?? [];
+            foreach ($collection->attributes() as $attribute) {
+                if (\in_array(Encrypted::FILTER, self::activeFilters($attribute->filters, $disabled), true)) {
+                    $expected[] = $attribute->key;
+                }
+            }
+        }
+        $places = Encrypted::fromCacheEntry($entry[self::DOCUMENT_CACHE_ENCRYPTED] ?? null, $document, $expected, $this->isFilter(...));
+
+        return $places === null ? null : [$document, $places];
     }
 
     /**
      * @param  array<mixed>  $document
+     * @param  list<array{path: list<int|string>, attributes: array<string, array{filters: list<string>, array: bool}>}>  $places  Where it holds values as stored
      */
-    private function saveCachedDocument(string $documentKey, string $field, string $epoch, array $document, string $version): void
+    private function saveCachedDocument(string $documentKey, string $field, string $epoch, array $document, array $places, string $version): void
     {
         $this->cache->saveWithLease($documentKey, [
             self::DOCUMENT_CACHE_EPOCH => $epoch,
             self::DOCUMENT_CACHE_FIELD => $field,
             self::DOCUMENT_CACHE_VALUE => $document,
+            self::DOCUMENT_CACHE_ENCRYPTED => $places,
         ], $field, $version);
     }
 
@@ -1404,6 +1448,7 @@ trait Documents
         $this->assertCreateTenancy($collection);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $document = $this->prepareDocument($collection, $document);
         $preparation = $this->nestedPreparation(lock: true);
@@ -1484,6 +1529,7 @@ trait Documents
     public function prepareCreate(Document $collection, Document $document): Document
     {
         $this->assertCreateTenancy($collection->getId());
+        $this->assertWritable($collection);
 
         return $this->prepareDocument($collection, $document);
     }
@@ -1501,6 +1547,10 @@ trait Documents
      */
     public function createPrepared(array $documents): void
     {
+        foreach ($documents as [$collection]) {
+            $this->assertWritable($collection);
+        }
+
         $this->withInvalidationScope(function () use ($documents): void {
             $collections = [];
             foreach ($documents as [$collection, $document]) {
@@ -1722,6 +1772,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         if ($collection->getId() !== self::METADATA) {
             if (! $this->authorization->isValid(new Input(PermissionType::Create, $collection->getPermissionsByType(PermissionType::Create)))) {
                 throw new AuthorizationException($this->authorization->getDescription());
@@ -1872,6 +1923,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         $preparation = $this->nestedPreparation(lock: true);
         $newUpdatedAt = $document->getUpdatedAt();
         $hasOperators = false;
@@ -2201,6 +2253,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         foreach ($this->roundOperators($collection, $updates) as $key) {
             $updates->removeAttribute($key);
@@ -2615,6 +2668,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         $time = DateTime::now();
         $created = 0;
         $updated = 0;
@@ -3526,6 +3580,7 @@ trait Documents
         $this->assertPositiveChange($value);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
         $numericAttribute = $this->numericAttribute($collection, $attribute);
         $declared = $numericAttribute ?? $this->declaredAttribute($collection, $attribute);
 
@@ -3662,6 +3717,7 @@ trait Documents
         $this->assertPositiveChange($value);
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $numericAttribute = $this->numericAttribute($collection, $attribute);
         $declared = $numericAttribute ?? $this->declaredAttribute($collection, $attribute);
@@ -3779,6 +3835,7 @@ trait Documents
     public function deleteDocument(string $collection, string $id): bool
     {
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $cacheTarget = $collection->getId() === self::METADATA
             ? new Document([Document::ID => $id, Document::COLLECTION => self::METADATA])
@@ -3928,6 +3985,7 @@ trait Documents
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        $this->assertWritable($collection);
 
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
         $skipAuth = $this->authorization->isValid(new Input(PermissionType::Delete, $collection->getPermissionsByType(PermissionType::Delete)));
@@ -4660,7 +4718,11 @@ trait Documents
     }
 
     /**
-     * Execute a callback behind a version-protected cache-aside lookup.
+     * Execute a callback behind a version-protected cache-aside lookup. The result is not cached when the
+     * callback decoded values of an `encrypt` filter, nor inside a filter.
+     *
+     * The callback must not decode such values in a coroutine whose parent has ended, nor return a document read
+     * before the call: that is not noticed, and a result holding them is cached decoded.
      *
      * @template T
      * @param  callable(): T  $callback
@@ -4673,7 +4735,8 @@ trait Documents
         callable $callback,
         ?string $hash = '',
     ): mixed {
-        if ($hash === null || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
+        // A running filter reads encrypted values as stored, and a cached result would not say which these are.
+        if ($hash === null || self::decoding()->get() || $this->adapter->inTransaction() || ! $this->cache->supportsVersioning()) {
             return $callback();
         }
 
@@ -4695,7 +4758,7 @@ trait Documents
             return $callback();
         }
 
-        $physicalKey = $key.'#'.$epoch.':'.$hash;
+        $physicalKey = $key.'#'.$epoch.':'.self::DOCUMENT_CACHE_VERSION.':'.$hash;
 
         $shouldRefreshCache = false;
 
@@ -4796,9 +4859,10 @@ trait Documents
             return $callback();
         }
 
-        $callbackValue = $callback();
+        $reads = self::decryptedReads()->get() ?? new Encrypted();
+        $callbackValue = self::decryptedReads()->with($reads, $callback);
 
-        if ($callbackValue !== false) {
+        if ($callbackValue !== false && $reads->isCacheable()) {
             try {
                 $encoded = $this->encodeCacheValue($callbackValue);
 
@@ -4815,7 +4879,7 @@ trait Documents
     }
 
     /**
-     * @return array<string, mixed>|false
+     * @return array{collection?: string|null, type?: string, value: mixed}|false
      */
     private function encodeCacheValue(mixed $value): array|false
     {
@@ -5005,6 +5069,7 @@ trait Documents
             }
 
             $this->assertCursorOrdersAreComparable($collection, $orderAttributes, $joinedCollections);
+            $this->assertCursorIsDecoded($collection, $orderAttributes);
 
             if ($joins === [] && ! $distinct && $this->validation()->get() && $cursor->getId() === '') {
                 throw new QueryException('Invalid query: Invalid cursor: '.(new UID($this->adapter->limits()->uidLength))->getDescription());

@@ -17,6 +17,21 @@
 
 - An attribute with the `encrypt` filter cannot be grouped by, selected in a distinct read, or aggregated other than
   with `count`: these read the stored ciphertext as if it were the value. The read throws `Exception\Query`.
+- The document cache holds the value of an attribute with the `encrypt` filter as it is stored, and decodes it on every
+  read, after the permission check. So do the rows a filter embeds. While the filters of a document run, the documents
+  they read from the same `Database` hold these values as stored; they are decoded once all of its filters have run.
+- **Breaking:** while a filter decodes a document, a write to a collection that has an attribute with the `encrypt`
+  filter throws, through any `Database`, and writes nothing: a create, update, upsert, increase, decrease or delete,
+  bulk ones too, also in a transaction the filter opens. The message is `Cannot write to collection "<collection>" while a
+  filter decodes a document: attribute "<attribute>" is encrypted. Write after the read has returned.` Do that: collect
+  what to write in the filter, and write it once the read has returned. The decode of `encrypt` itself is not refused, nor
+  that of another filter of the same attribute: what they read is decoded.
+- **Breaking:** while a filter decodes a document, a cursor for a read ordered by an attribute with the `encrypt` filter
+  throws `Exception\Order`, through any `Database`: `Cannot use a cursor ordered by encrypted attribute "<attribute>"
+  while a filter decodes a document. Page after the read has returned.`
+- Every document is cached under a new field, so the first read of each after an upgrade is a miss.
+- `withCache()` no longer caches a result whose callback decoded an attribute with the `encrypt` filter, through any
+  `Database`, nor inside a filter. Its entries have a new key, so each is read again once.
 
 ## 10.6.6
 

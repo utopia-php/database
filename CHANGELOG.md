@@ -6,6 +6,7 @@
 
 - Many writers of one collection at once are less likely to make a write fail with `Cache mutation record kept changing`:
   after four lost swaps of the record, a writer waits a short random time before it tries again.
+- A JSON attribute value whose `$id` is not a string reads back as the array it was stored as.
 
 ### Added
 

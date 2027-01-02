@@ -11592,6 +11592,59 @@ trait DocumentTests
         }
     }
 
+    /**
+     * A json value whose $id is null is stored as an array and reads back as that array, cold and cached.
+     */
+    public function testJsonValueWithANullIdStaysReadable(): void
+    {
+        /** @var Database $database */
+        $database = $this->getDatabase();
+        $collection = 'json_null_id';
+
+        $database->createCollection(Collection::create(
+            id: $collection,
+            attributes: [
+                Attribute::string(key: 'name', size: 64),
+                Attribute::string(key: 'prefs', size: 1024, filters: [Filter::Json]),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any()),
+                Permission::update(Role::any()),
+                Permission::delete(Role::any()),
+            ],
+            documentSecurity: false,
+        ));
+
+        try {
+            $values = [
+                'top' => ['$id' => null, 'theme' => 'dark'],
+                'nested' => ['outer' => ['$id' => null, 'theme' => 'dark']],
+            ];
+
+            foreach ($values as $id => $prefs) {
+                $database->createDocument($collection, new Document(['$id' => $id, 'name' => 'Ada', 'prefs' => []]));
+                $updated = $database->updateDocument($collection, $id, new Document(['prefs' => $prefs]));
+                $this->assertSame($prefs, $updated->getAttribute('prefs'), $id);
+
+                foreach (['cold', 'cached'] as $read) {
+                    $this->assertSame($prefs, $database->getDocument($collection, $id)->getAttribute('prefs'), "{$id}, {$read}");
+                }
+            }
+
+            $this->assertCount(2, $database->find($collection));
+
+            foreach ($values as $id => $prefs) {
+                $renamed = $database->updateDocument($collection, $id, new Document(['name' => 'Grace']));
+                $this->assertSame('Grace', $renamed->getAttribute('name'), $id);
+                $this->assertSame($prefs, $renamed->getAttribute('prefs'), $id);
+                $this->assertTrue($database->deleteDocument($collection, $id), $id);
+            }
+        } finally {
+            $database->deleteCollection($collection);
+        }
+    }
+
     public function testSkipDuplicatesNeverGrantsAnExistingDocument(): void
     {
         $database = $this->getDatabase();

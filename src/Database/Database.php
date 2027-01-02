@@ -380,12 +380,12 @@ class Database
                 }
 
                 /** @var array<string, mixed> $decoded */
-                if (array_key_exists(Document::ID, $decoded)) {
+                if (\is_string($decoded[Document::ID] ?? null)) {
                     return Document::fromStorage($decoded);
                 }
 
                 $decoded = array_map(static function ($item) {
-                    if (! is_array($item) || ! array_key_exists(Document::ID, $item)) {
+                    if (! is_array($item) || ! \is_string($item[Document::ID] ?? null)) {
                         return $item;
                     }
                     /** @var array<string, mixed> $item */

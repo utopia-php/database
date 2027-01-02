@@ -73,6 +73,59 @@ final class DefaultFilterDecodeTest extends TestCase
     }
 
     /**
+     * @return array<string, array{\Closure(): Adapter, array<string, mixed>}>
+     */
+    public static function jsonValuesWithANullId(): array
+    {
+        $cases = [];
+        foreach (self::adapters() as $name => [$adapter]) {
+            $cases["{$name} at the top level"] = [$adapter, [Document::ID => null, 'theme' => 'dark']];
+            $cases["{$name} one level down"] = [$adapter, ['outer' => [Document::ID => null, 'theme' => 'dark']]];
+        }
+
+        return $cases;
+    }
+
+    /**
+     * The write takes a null $id for no $id and stores the value as an array, so it reads back as that array.
+     *
+     * @param  \Closure(): Adapter  $adapter
+     * @param  array<string, mixed>  $value
+     */
+    #[DataProvider('jsonValuesWithANullId')]
+    public function testJsonAttributeHoldingANullIdStaysReadable(\Closure $adapter, array $value): void
+    {
+        $database = $this->database($adapter());
+        $database->createCollection(Collection::create(
+            id: self::COLLECTION,
+            attributes: [
+                Attribute::string(key: 'name', size: 64),
+                Attribute::string(key: 'payload', size: 1024, filters: [Filter::Json]),
+            ],
+            permissions: [
+                Permission::create(Role::any()),
+                Permission::read(Role::any()),
+                Permission::update(Role::any()),
+                Permission::delete(Role::any()),
+            ],
+        ));
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'other', 'name' => 'Ada', 'payload' => []]));
+        $database->createDocument(self::COLLECTION, new Document([Document::ID => 'null_id', 'name' => 'Ada', 'payload' => []]));
+
+        $updated = $database->updateDocument(self::COLLECTION, 'null_id', new Document(['payload' => $value]));
+
+        $this->assertSame($value, $updated->getAttribute('payload'));
+        $this->assertSame($value, $database->getDocument(self::COLLECTION, 'null_id')->getAttribute('payload'));
+        $this->assertCount(2, $database->find(self::COLLECTION));
+
+        $renamed = $database->updateDocument(self::COLLECTION, 'null_id', new Document(['name' => 'Grace']));
+        $this->assertSame('Grace', $renamed->getAttribute('name'));
+        $this->assertSame($value, $renamed->getAttribute('payload'));
+
+        $this->assertTrue($database->deleteDocument(self::COLLECTION, 'null_id'));
+    }
+
+    /**
      * @return array<string, array{\Closure(): Adapter, ColumnType, string}>
      */
     public static function spatialFilters(): array

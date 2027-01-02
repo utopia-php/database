@@ -115,7 +115,7 @@ services:
       retries: 3
 
   mongo:
-    image: mongo:8.0.14
+    image: mongo:9.0.9
     container_name: utopia-mongo
     profiles: [mongo]
     entrypoint: ["/entrypoint.sh"]

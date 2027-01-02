@@ -68,6 +68,40 @@ final class PDOStatementTest extends TestCase
         $this->assertTrue($statement->execute());
     }
 
+    /**
+     * pdo_pgsql reports inTransaction() as true once the connection is gone (PQTRANS_UNKNOWN):
+     * a statement that ran outside a transaction must still be retried.
+     */
+    public function testExecuteRetriedWhenTheDeadHandleReportsATransaction(): void
+    {
+        $lost = false;
+        $pdo = $this->getMockBuilder(PDO::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['inTransaction', 'prepareNative', 'reconnect'])
+            ->getMock();
+        $pdo->method('inTransaction')->willReturnCallback(function () use (&$lost): bool {
+            return $lost;
+        });
+
+        $first = $this->statementMock();
+        $first->expects($this->once())
+            ->method('execute')
+            ->willReturnCallback(function () use (&$lost): bool {
+                $lost = true;
+                throw new PDOException('SSL error: unexpected eof while reading');
+            });
+
+        $second = $this->statementMock();
+        $second->expects($this->once())->method('execute')->willReturn(true);
+
+        $pdo->expects($this->once())->method('reconnect');
+        $pdo->expects($this->once())->method('prepareNative')->with('SELECT 1', [])->willReturn($second);
+
+        $statement = new PDOStatement($pdo, $first, 'SELECT 1');
+
+        $this->assertTrue($statement->execute());
+    }
+
     public function testExecuteRethrowsAndDoesNotReconnectInsideTransaction(): void
     {
         $pdo = $this->pdoMock(inTransaction: true);
